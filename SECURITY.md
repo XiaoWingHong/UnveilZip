@@ -1,0 +1,36 @@
+# Security Policy
+
+## Supported Versions
+
+| Version | Supported |
+| --- | --- |
+| `2.x` (Rust) | Yes |
+| `1.x` (Legacy Python) | Security fixes discontinued; upgrade to `2.x` |
+
+## Reporting a Vulnerability
+
+UnveilZip parses untrusted binary archives downloaded from the internet, so parser safety and extraction isolation are treated seriously.
+
+Please report suspected vulnerabilities privately using **GitHub Security Advisories**:
+`https://github.com/your-username/unveilzip/security/advisories/new`
+
+Include:
+- Affected UnveilZip version and Windows build.
+- Minimal reproduction steps or a small synthetic proof-of-concept archive (no live malware).
+- Observed impact (for example: path write outside destination directory, symlink follow, unbounded memory/disk amplification, vault key exposure, or IPC spoofing).
+
+Please allow reasonable time to validate and release a patch before public disclosure.
+
+## Security Model & Built-in Defenses
+
+UnveilZip is designed around the assumption that input files may be malformed or adversarial:
+
+- **Offline execution:** The desktop app embeds its HTML, CSS, and translations in the binary, serves them through a local `wry` custom protocol, and blocks WebView2 navigation away from that origin.
+- **Path-traversal isolation (Zip Slip):** Member paths are normalized before writing. Rooted paths, drive prefixes, and `..` segments are rejected when `block_zip_slip` is enabled (on by default). Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`) are prefixed with `_`.
+- **Symlink & hard-link refusal:** Symbolic links in ZIP archives and symlinks discovered in external `7z.exe` output (`-snl -snh`) are skipped rather than promoted.
+- **Staged atomic promotion:** Files unpack into a temporary staging folder first and are only moved into the destination directory after extraction passes checks.
+- **Resource exhaustion guards:** Extraction aborts and deletes staged files if written output exceeds `max_total_uncompressed_bytes` (default 16 GiB) or if the expansion ratio crosses `max_compression_ratio` (default `100×`) once at least `min_ratio_check_bytes` (default 10 MiB) have been written.
+- **Mark-of-the-Web (MOTW) propagation:** When enabled (default), NTFS `Zone.Identifier` alternate data streams from source parts are copied onto extracted files so Windows Defender and SmartScreen continue evaluating untrusted downloads.
+- **Vault storage:** On Windows, `vault.json` is encrypted with current-user DPAPI (`CryptProtectData` with application entropy). When a master passphrase is configured, plaintext is first encrypted with AES-256-GCM using a 256-bit key derived via PBKDF2-HMAC-SHA256 (600,000 iterations, random 128-bit salt, random 96-bit nonce), then DPAPI-wrapped on Windows. Background extraction workers use a read-only vault snapshot so disk encryption cannot be downgraded; key bytes are zeroized on drop.
+- **Local IPC authentication:** Single-instance forwarding listens strictly on `127.0.0.1` on an ephemeral port and validates a random 128-bit hex token using constant-time byte comparison, capping reads at 1 MiB.
+- **Non-Windows CLI note:** POSIX environments do not provide Windows DPAPI; avoid storing sensitive passwords in the vault on Linux/macOS without setting a master passphrase.

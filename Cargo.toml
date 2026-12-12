@@ -1,0 +1,53 @@
+[package]
+name = "unveilzip"
+version = "2.0.0"
+edition = "2021"
+authors = ["UnveilZip Contributors"]
+description = "Fast native Windows desktop utility to auto-detect, reassemble, and recursively unpack disguised and nested archives."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/your-username/unveilzip"
+keywords = ["windows", "archive", "zip", "7z", "polyglot"]
+categories = ["compression", "filesystem", "gui"]
+
+[[bin]]
+name = "unveilzip"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+zip = { version = "2.2", default-features = false, features = ["deflate", "aes-crypto", "time"] }
+sevenz-rust = { version = "0.6", default-features = false, features = ["aes256", "compress"] }
+crc32fast = "1.4"
+encoding_rs = "0.8"
+aes-gcm = "0.10"
+pbkdf2 = { version = "0.12", features = ["hmac"] }
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+regex = "1.11"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[target.'cfg(windows)'.dependencies]
+tao = "0.30"
+wry = "0.47"
+rfd = { version = "0.15", default-features = false }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Dwm",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Memory",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

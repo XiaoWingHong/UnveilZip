@@ -1,0 +1,809 @@
+use crate::models::{
+    ArchiveJob, ArchiveMember, EngineSettings, RISKY_EXTENSIONS, WINDOWS_RESERVED_STEMS,
+};
+use crate::streams::open_raw_stream;
+use crate::win32::{long_path, write_zone_identifier};
+use sevenz_rust::{Password, SevenZReader};
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const AES_7Z_METHOD_ID: &[u8] = &[0x06, 0xF1, 0x07, 0x01];
+
+pub fn find_seven_zip(configured: &str) -> Option<String> {
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+        return Some(trimmed.to_string());
+    }
+    let candidates: &[&str] = &[
+        r"C:\Program Files\7-Zip\7z.exe",
+        r"C:\Program Files (x86)\7-Zip\7z.exe",
+        "7z.exe",
+        "7z",
+        "7zz",
+    ];
+    for cand in candidates {
+        let p = Path::new(cand);
+        if p.is_absolute() {
+            if p.is_file() {
+                return Some(cand.to_string());
+            }
+        } else if let Some(found) = which_in_path(cand) {
+            return Some(found.to_string_lossy().into_owned());
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for rel in ["7z.exe", "bin/7z.exe", "vendor/7z.exe"] {
+                let p = dir.join(rel);
+                if p.is_file() {
+                    return Some(p.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn which_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+pub fn is_risky_filename(name: &str) -> bool {
+    let lower = name.trim_end_matches(&['/', '\\'][..]).to_ascii_lowercase();
+    RISKY_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
+}
+
+pub fn sanitize_member_relpath(
+    raw_name: &str,
+    block_zip_slip: bool,
+) -> (Option<PathBuf>, bool, bool) {
+    let normalized = raw_name.replace('\\', "/");
+    if normalized.is_empty() {
+        return (None, false, false);
+    }
+    let has_drive = normalized.len() >= 2
+        && normalized.as_bytes()[0].is_ascii_alphabetic()
+        && normalized.as_bytes()[1] == b':';
+    let is_rooted = normalized.starts_with('/');
+    let mut parts: Vec<String> = Vec::new();
+    let mut escaped = has_drive || is_rooted;
+
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            escaped = true;
+            continue;
+        }
+        let mut clean = seg.replace(':', "_");
+        clean = clean.trim_end_matches(&[' ', '.'][..]).to_string();
+        if clean.is_empty() {
+            clean = "_".to_string();
+        }
+        let stem_upper = clean.split('.').next().unwrap_or("").to_ascii_uppercase();
+        if WINDOWS_RESERVED_STEMS.contains(&stem_upper.as_str()) {
+            clean = format!("_{clean}");
+        }
+        parts.push(clean);
+    }
+
+    if escaped && block_zip_slip {
+        return (None, true, is_risky_filename(raw_name));
+    }
+    if parts.is_empty() {
+        return (None, escaped, false);
+    }
+    let mut rel = PathBuf::new();
+    for p in parts {
+        rel.push(p);
+    }
+    (Some(rel), escaped, is_risky_filename(raw_name))
+}
+
+#[derive(Debug)]
+pub enum Builtin7zInspect {
+    Ready {
+        members: Vec<ArchiveMember>,
+        header_encrypted: bool,
+        matched_password: Option<String>,
+        matched_label: Option<String>,
+    },
+    Locked {
+        members: Vec<ArchiveMember>,
+        header_encrypted: bool,
+    },
+    Unsupported(String),
+    Error(String),
+}
+
+fn is_password_error_msg(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("password")
+        || low.contains("decrypt")
+        || low.contains("maybe bad")
+        || low.contains("badterminatedstreamsinfo")
+        || low.contains("bad terminated")
+        || low.contains("checksum")
+        || low.contains("crc")
+        || low.contains("corrupt")
+        || low.contains("aes")
+}
+
+fn is_unsupported_codec_msg(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("unsupported")
+        || low.contains("not supported")
+        || low.contains("unknown method")
+        || low.contains("unsupportedcompressionmethod")
+}
+
+fn reader_has_aes_folder<R: Read + Seek>(reader: &SevenZReader<R>) -> bool {
+    reader.archive().folders.iter().any(|folder| {
+        folder
+            .coders
+            .iter()
+            .any(|coder| coder.decompression_method_id() == AES_7Z_METHOD_ID)
+    })
+}
+
+fn build_members_from_reader<R: Read + Seek>(
+    reader: &SevenZReader<R>,
+    encrypted_hint: bool,
+    settings: &EngineSettings,
+) -> Vec<ArchiveMember> {
+    let mut out = Vec::new();
+    for entry in &reader.archive().files {
+        if entry.is_anti_item {
+            continue;
+        }
+        let name = entry.name().to_string();
+        let (_, is_zip_slip, is_risky) = sanitize_member_relpath(&name, settings.block_zip_slip);
+        out.push(ArchiveMember {
+            raw_name_bytes: name.as_bytes().to_vec(),
+            display_name: name.clone(),
+            utf8_flag: true,
+            compressed_size: 0,
+            uncompressed_size: entry.size(),
+            is_dir: entry.is_directory(),
+            is_encrypted: encrypted_hint && !entry.is_directory() && entry.has_stream(),
+            is_aes: encrypted_hint && !entry.is_directory() && entry.has_stream(),
+            is_zip_slip,
+            is_risky_ext: is_risky,
+            is_symlink: false,
+        });
+    }
+    out
+}
+
+fn verify_7z_stream_password(job: &ArchiveJob, pw: &str) -> Result<(), (bool, bool, String)> {
+    let stream = open_raw_stream(&job.parts, job.archive_offset, false);
+    let len = stream.total_size;
+    let mut reader = SevenZReader::new(stream, len, Password::from(pw)).map_err(|e| {
+        let s = e.to_string();
+        (is_password_error_msg(&s), is_unsupported_codec_msg(&s), s)
+    })?;
+
+    let target_name = reader
+        .archive()
+        .files
+        .iter()
+        .filter(|f| !f.is_directory() && f.has_stream() && !f.is_anti_item)
+        .min_by_key(|f| f.size())
+        .map(|f| (f.name().to_string(), f.size()));
+
+    let Some((target, size)) = target_name else {
+        return Ok(());
+    };
+
+    // Only stream-verify entries up to 16 MiB inline; larger single entries read up to 256 KiB header check.
+    let cap = if size <= 16 * 1024 * 1024 {
+        size
+    } else {
+        256 * 1024
+    };
+    let mut buf = [0u8; 16384];
+    let res = reader.for_each_entries(|entry, r| {
+        if entry.name() != target {
+            return Ok(true);
+        }
+        let mut read_total = 0u64;
+        loop {
+            let n = r.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            read_total += n as u64;
+            if read_total >= cap && size > 16 * 1024 * 1024 {
+                break;
+            }
+        }
+        Ok(false)
+    });
+
+    match res {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let s = e.to_string();
+            Err((is_password_error_msg(&s), is_unsupported_codec_msg(&s), s))
+        }
+    }
+}
+
+pub fn inspect_7z_builtin(
+    job: &ArchiveJob,
+    candidates: &[(String, String)],
+    settings: &EngineSettings,
+) -> Builtin7zInspect {
+    let stream = open_raw_stream(&job.parts, job.archive_offset, false);
+    let len = stream.total_size;
+    match SevenZReader::new(stream, len, Password::empty()) {
+        Ok(reader) => {
+            let has_aes = reader_has_aes_folder(&reader);
+            let members = build_members_from_reader(&reader, has_aes, settings);
+            drop(reader);
+
+            if !has_aes {
+                // Quick sanity check on codec support for first small file if present.
+                if let Err((_pw_err, unsup, msg)) = verify_7z_stream_password(job, "") {
+                    if unsup {
+                        return Builtin7zInspect::Unsupported(msg);
+                    }
+                }
+                return Builtin7zInspect::Ready {
+                    members,
+                    header_encrypted: false,
+                    matched_password: None,
+                    matched_label: None,
+                };
+            }
+
+            // Data encrypted (headers readable): try candidate passwords.
+            for (pw, label) in candidates {
+                match verify_7z_stream_password(job, pw) {
+                    Ok(()) => {
+                        return Builtin7zInspect::Ready {
+                            members,
+                            header_encrypted: false,
+                            matched_password: Some(pw.clone()),
+                            matched_label: Some(label.clone()),
+                        };
+                    }
+                    Err((_pw_err, true, msg)) => return Builtin7zInspect::Unsupported(msg),
+                    Err(_) => continue,
+                }
+            }
+            Builtin7zInspect::Locked {
+                members,
+                header_encrypted: false,
+            }
+        }
+        Err(e) => {
+            let err_str = e.to_string();
+            if is_unsupported_codec_msg(&err_str) {
+                return Builtin7zInspect::Unsupported(err_str);
+            }
+            // Likely encrypted header (-mhe=on); test candidates against reader open + sample stream.
+            for (pw, label) in candidates {
+                if pw.is_empty() {
+                    continue;
+                }
+                let s2 = open_raw_stream(&job.parts, job.archive_offset, false);
+                let l2 = s2.total_size;
+                if let Ok(reader) = SevenZReader::new(s2, l2, Password::from(pw.as_str())) {
+                    let members = build_members_from_reader(&reader, true, settings);
+                    drop(reader);
+                    match verify_7z_stream_password(job, pw) {
+                        Ok(()) => {
+                            return Builtin7zInspect::Ready {
+                                members,
+                                header_encrypted: true,
+                                matched_password: Some(pw.clone()),
+                                matched_label: Some(label.clone()),
+                            };
+                        }
+                        Err((_pw_err, true, msg)) => return Builtin7zInspect::Unsupported(msg),
+                        Err(_) => continue,
+                    }
+                }
+            }
+            if is_password_error_msg(&err_str) {
+                Builtin7zInspect::Locked {
+                    members: Vec::new(),
+                    header_encrypted: true,
+                }
+            } else {
+                Builtin7zInspect::Error(err_str)
+            }
+        }
+    }
+}
+
+pub fn extract_7z_builtin<F>(
+    job: &ArchiveJob,
+    stage_dir: &Path,
+    password: Option<&str>,
+    settings: &EngineSettings,
+    motw_raw: Option<&str>,
+    mut on_progress: F,
+) -> Result<(Vec<PathBuf>, usize), (bool, String)>
+where
+    F: FnMut(u8),
+{
+    let stream = open_raw_stream(&job.parts, job.archive_offset, false);
+    let total_compressed = stream.total_size.max(1);
+    let pw = password.map(Password::from).unwrap_or_else(Password::empty);
+    let mut reader = SevenZReader::new(stream, total_compressed, pw).map_err(|e| {
+        let msg = e.to_string();
+        (is_unsupported_codec_msg(&msg), msg)
+    })?;
+
+    let total_entries = reader
+        .archive()
+        .files
+        .iter()
+        .filter(|f| !f.is_anti_item)
+        .count()
+        .max(1);
+
+    let mut created: Vec<PathBuf> = Vec::new();
+    let mut blocked = 0usize;
+    let mut written_bytes = 0u64;
+    let mut idx = 0usize;
+    let mut bomb_error: Option<String> = None;
+
+    let res = reader.for_each_entries(|entry, r| {
+        if entry.is_anti_item {
+            return Ok(true);
+        }
+        idx += 1;
+        let (rel_opt, escaped, _risky) =
+            sanitize_member_relpath(entry.name(), settings.block_zip_slip);
+        if escaped && settings.block_zip_slip {
+            blocked += 1;
+            return Ok(true);
+        }
+        let Some(rel) = rel_opt else {
+            return Ok(true);
+        };
+        let target = stage_dir.join(&rel);
+        let lp = long_path(&target);
+        if entry.is_directory() {
+            fs::create_dir_all(&lp)?;
+            created.push(target);
+            on_progress(((idx * 80) / total_entries).min(80) as u8);
+            return Ok(true);
+        }
+        if let Some(parent) = lp.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out = File::create(&lp)?;
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = r.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+            written_bytes += n as u64;
+            if written_bytes > settings.max_total_uncompressed_bytes {
+                bomb_error = Some(format!(
+                    "Extraction aborted: output exceeds {} MB limit.",
+                    settings.max_total_uncompressed_bytes / (1024 * 1024)
+                ));
+                return Ok(false);
+            }
+            if written_bytes >= settings.min_ratio_check_bytes {
+                let ratio = written_bytes as f64 / total_compressed as f64;
+                if ratio > settings.max_compression_ratio {
+                    bomb_error = Some(format!(
+                        "Zip-bomb guard triggered: expansion ratio {ratio:.1}x exceeds {:.0}x.",
+                        settings.max_compression_ratio
+                    ));
+                    return Ok(false);
+                }
+            }
+        }
+        drop(out);
+        if settings.preserve_motw {
+            write_zone_identifier(&target, motw_raw);
+        }
+        created.push(target);
+        on_progress(((idx * 80) / total_entries).min(80) as u8);
+        Ok(true)
+    });
+
+    if let Some(err) = bomb_error {
+        return Err((false, err));
+    }
+    if let Err(e) = res {
+        let msg = e.to_string();
+        return Err((is_unsupported_codec_msg(&msg), msg));
+    }
+    Ok((created, blocked))
+}
+
+fn new_7z_command(exe: &str) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.stdin(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+struct CanonicalStaging {
+    dir: PathBuf,
+    entry_path: PathBuf,
+}
+
+impl Drop for CanonicalStaging {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn link_or_copy(src: &Path, dst: &Path, skip_offset: u64) -> io::Result<()> {
+    if skip_offset == 0 && fs::hard_link(src, dst).is_ok() {
+        return Ok(());
+    }
+    let mut inf = File::open(long_path(src))?;
+    if skip_offset > 0 {
+        inf.seek(io::SeekFrom::Start(skip_offset))?;
+    }
+    let mut out = File::create(long_path(dst))?;
+    io::copy(&mut inf, &mut out)?;
+    Ok(())
+}
+
+fn stage_canonical_volumes(job: &ArchiveJob) -> io::Result<CanonicalStaging> {
+    let parent = job
+        .parts
+        .first()
+        .and_then(|p| p.path.parent())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    let mut stage = parent.join(format!(".unveilzip_vol_{}", crate::models::new_id("v")));
+    if fs::create_dir_all(&stage).is_err() {
+        stage = std::env::temp_dir().join(format!("unveilzip_vol_{}", crate::models::new_id("v")));
+        fs::create_dir_all(&stage)?;
+    }
+
+    let fmt = job.archive_format.as_deref().unwrap_or("7z");
+    let mut entry_path = stage.join(format!("archive.{fmt}"));
+
+    if job.parts.len() == 1 {
+        link_or_copy(&job.parts[0].path, &entry_path, job.archive_offset)?;
+    } else if job.kind == "rar_volume" {
+        for (i, part) in job.parts.iter().enumerate() {
+            let name = format!("archive.part{:04}.rar", i + 1);
+            let dst = stage.join(&name);
+            link_or_copy(
+                &part.path,
+                &dst,
+                if i == 0 { job.archive_offset } else { 0 },
+            )?;
+            if i == 0 {
+                entry_path = dst;
+            }
+        }
+    } else {
+        for (i, part) in job.parts.iter().enumerate() {
+            let name = format!("archive.{fmt}.{:03}", i + 1);
+            let dst = stage.join(&name);
+            link_or_copy(
+                &part.path,
+                &dst,
+                if i == 0 { job.archive_offset } else { 0 },
+            )?;
+            if i == 0 {
+                entry_path = dst;
+            }
+        }
+    }
+
+    Ok(CanonicalStaging {
+        dir: stage,
+        entry_path,
+    })
+}
+
+fn parse_7z_slt(stdout: &str, settings: &EngineSettings) -> Vec<ArchiveMember> {
+    let mut members = Vec::new();
+    let mut in_entries = false;
+    let mut cur_path = String::new();
+    let mut cur_size = 0u64;
+    let mut cur_packed = 0u64;
+    let mut cur_is_dir = false;
+    let mut cur_encrypted = false;
+    let mut cur_is_symlink = false;
+    let mut has_block = false;
+
+    let flush = |members: &mut Vec<ArchiveMember>,
+                 path: &mut String,
+                 size: &mut u64,
+                 packed: &mut u64,
+                 is_dir: &mut bool,
+                 encrypted: &mut bool,
+                 is_symlink: &mut bool,
+                 has: &mut bool| {
+        if *has && !path.is_empty() {
+            let (_, is_zip_slip, is_risky) = sanitize_member_relpath(path, settings.block_zip_slip);
+            members.push(ArchiveMember {
+                raw_name_bytes: path.as_bytes().to_vec(),
+                display_name: path.clone(),
+                utf8_flag: true,
+                compressed_size: *packed,
+                uncompressed_size: *size,
+                is_dir: *is_dir,
+                is_encrypted: *encrypted,
+                is_aes: *encrypted,
+                is_zip_slip,
+                is_risky_ext: is_risky,
+                is_symlink: *is_symlink,
+            });
+        }
+        path.clear();
+        *size = 0;
+        *packed = 0;
+        *is_dir = false;
+        *encrypted = false;
+        *is_symlink = false;
+        *has = false;
+    };
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if !in_entries {
+            if line == "----------" {
+                in_entries = true;
+            }
+            continue;
+        }
+        if line.is_empty() {
+            flush(
+                &mut members,
+                &mut cur_path,
+                &mut cur_size,
+                &mut cur_packed,
+                &mut cur_is_dir,
+                &mut cur_encrypted,
+                &mut cur_is_symlink,
+                &mut has_block,
+            );
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(" = ") {
+            has_block = true;
+            match k {
+                "Path" => cur_path = v.to_string(),
+                "Size" => cur_size = v.trim().parse().unwrap_or(0),
+                "Packed Size" => cur_packed = v.trim().parse().unwrap_or(0),
+                "Folder" => cur_is_dir = v.trim() == "+",
+                "Encrypted" => cur_encrypted = v.trim() == "+",
+                "Symbolic Link" | "Hard Link" => {
+                    if !v.trim().is_empty() {
+                        cur_is_symlink = true;
+                    }
+                }
+                "Attributes" if v.starts_with('D') => {
+                    cur_is_dir = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    flush(
+        &mut members,
+        &mut cur_path,
+        &mut cur_size,
+        &mut cur_packed,
+        &mut cur_is_dir,
+        &mut cur_encrypted,
+        &mut cur_is_symlink,
+        &mut has_block,
+    );
+    members
+}
+
+pub fn test_7z_external(exe: &str, entry_path: &Path, password: &str) -> bool {
+    let pw_arg = format!("-p{password}");
+    let out = new_7z_command(exe)
+        .args(["t", "-y", "-bd", &pw_arg])
+        .arg(entry_path)
+        .output();
+    matches!(out, Ok(o) if o.status.success())
+}
+
+pub type External7zInspect = (
+    Vec<ArchiveMember>,
+    bool,
+    bool,
+    Option<String>,
+    Option<String>,
+);
+
+pub fn inspect_with_external_7z(
+    exe: &str,
+    job: &ArchiveJob,
+    candidates: &[(String, String)],
+    settings: &EngineSettings,
+) -> Result<External7zInspect, String> {
+    let staged = stage_canonical_volumes(job).map_err(|e| e.to_string())?;
+    let list_run = |pw: &str| {
+        let pw_arg = format!("-p{pw}");
+        new_7z_command(exe)
+            .args(["l", "-slt", "-y", "-bd", &pw_arg])
+            .arg(&staged.entry_path)
+            .output()
+    };
+
+    let out = list_run("").map_err(|e| e.to_string())?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    if out.status.success() {
+        let members = parse_7z_slt(&stdout, settings);
+        let any_enc = members.iter().any(|m| m.is_encrypted);
+        if !any_enc {
+            return Ok((members, false, false, None, None));
+        }
+        for (pw, label) in candidates {
+            if test_7z_external(exe, &staged.entry_path, pw) {
+                return Ok((members, false, false, Some(pw.clone()), Some(label.clone())));
+            }
+        }
+        return Ok((members, false, true, None, None));
+    }
+
+    let combined = format!("{stdout}\n{stderr}");
+    if is_password_error_msg(&combined) || combined.to_ascii_lowercase().contains("wrong password")
+    {
+        for (pw, label) in candidates {
+            if pw.is_empty() {
+                continue;
+            }
+            if let Ok(o2) = list_run(pw) {
+                if o2.status.success() && test_7z_external(exe, &staged.entry_path, pw) {
+                    let members = parse_7z_slt(&String::from_utf8_lossy(&o2.stdout), settings);
+                    return Ok((members, true, false, Some(pw.clone()), Some(label.clone())));
+                }
+            }
+        }
+        return Ok((Vec::new(), true, true, None, None));
+    }
+
+    Err(stderr
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("7-Zip inspection failed")
+        .to_string())
+}
+
+pub fn extract_with_external_7z(
+    exe: &str,
+    job: &ArchiveJob,
+    stage_dir: &Path,
+    password: Option<&str>,
+    settings: &EngineSettings,
+    motw_raw: Option<&str>,
+) -> Result<(Vec<PathBuf>, usize), String> {
+    let staged = stage_canonical_volumes(job).map_err(|e| e.to_string())?;
+    let raw_out = stage_dir
+        .parent()
+        .unwrap_or(stage_dir)
+        .join(format!(".unveilzip_7zraw_{}", crate::models::new_id("r")));
+    fs::create_dir_all(&raw_out).map_err(|e| e.to_string())?;
+
+    let pw_arg = format!("-p{}", password.unwrap_or(""));
+    let out_arg = format!("-o{}", raw_out.display());
+    let output = new_7z_command(exe)
+        .args(["x", "-y", "-bd", "-snl", "-snh", &pw_arg, &out_arg])
+        .arg(&staged.entry_path)
+        .output()
+        .map_err(|e| e.to_string())?;
+
+    if !output.status.success() {
+        let _ = fs::remove_dir_all(&raw_out);
+        let msg = String::from_utf8_lossy(&output.stderr);
+        return Err(msg
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("7-Zip extraction failed")
+            .to_string());
+    }
+
+    let total_compressed = job.total_bytes.max(1);
+    let mut created = Vec::new();
+    let mut blocked = 0usize;
+    let mut written_bytes = 0u64;
+    let mut stack = vec![raw_out.clone()];
+    let mut visited = HashSet::new();
+
+    while let Some(dir) = stack.pop() {
+        if !visited.insert(dir.clone()) {
+            continue;
+        }
+        let entries = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(_) => continue,
+        };
+        for item in entries.flatten() {
+            let p = item.path();
+            let meta = match fs::symlink_metadata(&p) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.file_type().is_symlink() {
+                blocked += 1;
+                continue;
+            }
+            let rel_raw = p
+                .strip_prefix(&raw_out)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .into_owned();
+            let (rel_opt, escaped, _) = sanitize_member_relpath(&rel_raw, settings.block_zip_slip);
+            if escaped && settings.block_zip_slip {
+                blocked += 1;
+                continue;
+            }
+            let Some(rel) = rel_opt else {
+                continue;
+            };
+            let dst = stage_dir.join(&rel);
+            if meta.is_dir() {
+                let _ = fs::create_dir_all(long_path(&dst));
+                created.push(dst);
+                stack.push(p);
+            } else {
+                written_bytes += meta.len();
+                if written_bytes > settings.max_total_uncompressed_bytes {
+                    let _ = fs::remove_dir_all(&raw_out);
+                    return Err("Extraction aborted: output exceeds max byte limit.".to_string());
+                }
+                if written_bytes >= settings.min_ratio_check_bytes
+                    && (written_bytes as f64 / total_compressed as f64)
+                        > settings.max_compression_ratio
+                {
+                    let _ = fs::remove_dir_all(&raw_out);
+                    return Err("Zip-bomb guard triggered during 7-Zip extraction.".to_string());
+                }
+                if let Some(par) = dst.parent() {
+                    let _ = fs::create_dir_all(long_path(par));
+                }
+                let moved = fs::rename(long_path(&p), long_path(&dst)).or_else(|_| {
+                    fs::copy(long_path(&p), long_path(&dst))?;
+                    let _ = fs::remove_file(long_path(&p));
+                    Ok::<(), io::Error>(())
+                });
+                if let Err(e) = moved {
+                    let _ = fs::remove_dir_all(&raw_out);
+                    return Err(e.to_string());
+                }
+                if settings.preserve_motw {
+                    write_zone_identifier(&dst, motw_raw);
+                }
+                created.push(dst);
+            }
+        }
+    }
+
+    let _ = fs::remove_dir_all(&raw_out);
+    Ok((created, blocked))
+}
