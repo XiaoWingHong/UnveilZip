@@ -388,10 +388,13 @@ pub fn inspect_job(
                 continue;
             };
             let raw_bytes = raw_f.name_raw().to_vec();
-            let source_name = raw_f.name().to_string();
+            let source_name = raw_f
+                .name()
+                .map(|n| n.into_owned())
+                .unwrap_or_else(|_| String::from_utf8_lossy(&raw_bytes).into_owned());
             let is_dir = raw_f.is_dir();
             let is_encrypted = raw_f.encrypted();
-            let is_aes = extra_has_winzip_aes(raw_f.extra_data().unwrap_or(&[]));
+            let is_aes = extra_has_winzip_aes(raw_f.extra_data().as_deref().unwrap_or(&[]));
             let is_symlink = raw_f
                 .unix_mode()
                 .map(|m| (m & 0o170000) == 0o120000)
@@ -802,7 +805,9 @@ where
                 .map_err(|e| format!("Failed to read entry: {e}"))?,
         };
         let effective_name = if display_name.is_empty() {
-            zf.name().to_string()
+            zf.name()
+                .map(|n| n.into_owned())
+                .unwrap_or_else(|_| String::from_utf8_lossy(zf.name_raw()).into_owned())
         } else {
             display_name
         };

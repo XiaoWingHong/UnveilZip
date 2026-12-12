@@ -17,24 +17,24 @@ path = "src/main.rs"
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-zip = { version = "2.2", default-features = false, features = ["deflate", "aes-crypto", "time"] }
+zip = { version = "9.9", default-features = false, features = ["deflate", "aes-crypto", "time"] }
 sevenz-rust = { version = "0.6", default-features = false, features = ["aes256", "compress"] }
 crc32fast = "1.4"
 encoding_rs = "0.8"
 aes-gcm = "0.10"
-pbkdf2 = { version = "0.12", features = ["hmac"] }
-hmac = "0.12"
-sha2 = "0.10"
+pbkdf2 = { version = "0.13", features = ["hmac"] }
+hmac = "0.13"
+sha2 = "0.11"
 base64 = "0.22"
 rand = "0.8"
 regex = "1.11"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [target.'cfg(windows)'.dependencies]
-tao = "0.30"
+tao = "0.37"
 wry = "0.47"
 rfd = { version = "0.15", default-features = false }
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Dwm",
