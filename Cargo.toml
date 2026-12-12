@@ -22,7 +22,7 @@ sevenz-rust = { version = "0.6", default-features = false, features = ["aes256",
 crc32fast = "1.4"
 encoding_rs = "0.8"
 aes-gcm = "0.10"
-pbkdf2 = { version = "0.12", features = ["hmac"] }
+pbkdf2 = { version = "0.13", features = ["hmac"] }
 hmac = "0.12"
 sha2 = "0.10"
 base64 = "0.22"
