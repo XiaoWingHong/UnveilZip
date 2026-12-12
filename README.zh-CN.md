@@ -7,8 +7,8 @@
 **快速、离线的 Windows 桌面工具，自动识别、重组并递归解压伪装文件与嵌套（套娃）压缩包。**
 
 <p>
-  <a href="https://github.com/your-username/unveilzip/actions/workflows/ci.yml"><img src="https://github.com/your-username/unveilzip/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/your-username/unveilzip/releases"><img src="https://img.shields.io/github/v/release/your-username/unveilzip?display_name=tag" alt="Release" /></a>
+  <a href="https://github.com/XiaoWingHong/unveilzip/actions/workflows/ci.yml"><img src="https://github.com/XiaoWingHong/unveilzip/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/XiaoWingHong/unveilzip/releases"><img src="https://img.shields.io/github/v/release/XiaoWingHong/unveilzip?display_name=tag" alt="Release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078d4.svg" alt="Platform: Windows 10/11 x64" />
   <img src="https://img.shields.io/badge/built%20with-Rust-orange.svg" alt="Built with Rust" />
@@ -54,7 +54,7 @@
 
 ## 安装与使用（Windows 10 / 11 x64）
 
-1. 前往 [Releases](https://github.com/your-username/unveilzip/releases) 下载 `UnveilZip-v<version>-windows-x64.zip`（或独立 `.exe`）。
+1. 前往 [Releases](https://github.com/XiaoWingHong/unveilzip/releases) 下载 `UnveilZip-v<version>-windows-x64.zip`（或独立 `.exe`）。
 2. 解压后将 `UnveilZip.exe` 放入任意目录（配置与 WebView2 数据保存在 `%LOCALAPPDATA%\UnveilZip\`，即使放进只读目录也可正常运行）。
 3. 双击运行 `UnveilZip.exe`。依赖 Windows 10/11 内置的 **Microsoft Edge WebView2 Runtime**；如缺失会在启动时弹出提示框引导安装。
 

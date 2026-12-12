@@ -6,7 +6,7 @@ authors = ["UnveilZip Contributors"]
 description = "Fast native Windows desktop utility to auto-detect, reassemble, and recursively unpack disguised and nested archives."
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/your-username/unveilzip"
+repository = "https://github.com/XiaoWingHong/unveilzip"
 keywords = ["windows", "archive", "zip", "7z", "polyglot"]
 categories = ["compression", "filesystem", "gui"]
 

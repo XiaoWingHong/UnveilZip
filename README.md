@@ -7,8 +7,8 @@
 **Fast, offline Windows desktop utility that detects, reorders, and recursively unpacks disguised and nested archives.**
 
 <p>
-  <a href="https://github.com/your-username/unveilzip/actions/workflows/ci.yml"><img src="https://github.com/your-username/unveilzip/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/your-username/unveilzip/releases"><img src="https://img.shields.io/github/v/release/your-username/unveilzip?display_name=tag" alt="Release" /></a>
+  <a href="https://github.com/XiaoWingHong/unveilzip/actions/workflows/ci.yml"><img src="https://github.com/XiaoWingHong/unveilzip/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/XiaoWingHong/unveilzip/releases"><img src="https://img.shields.io/github/v/release/XiaoWingHong/unveilzip?display_name=tag" alt="Release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078d4.svg" alt="Platform: Windows 10/11 x64" />
   <img src="https://img.shields.io/badge/built%20with-Rust-orange.svg" alt="Built with Rust" />
@@ -62,7 +62,7 @@ Shared files on forums and file hosts are often renamed with unrelated filenames
 
 ### Portable Download (Recommended)
 
-1. Download `UnveilZip-v<version>-windows-x64.zip` (or the standalone `.exe`) from the [Releases](https://github.com/your-username/unveilzip/releases) page.
+1. Download `UnveilZip-v<version>-windows-x64.zip` (or the standalone `.exe`) from the [Releases](https://github.com/XiaoWingHong/unveilzip/releases) page.
 2. Verify the download against `SHA256SUMS.txt` if desired:
    ```powershell
    Get-FileHash .\UnveilZip.exe -Algorithm SHA256
