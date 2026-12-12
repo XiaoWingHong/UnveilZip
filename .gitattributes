@@ -1,0 +1,34 @@
+# Normalize text files automatically and default to LF
+* text=auto eol=lf
+
+# Rust, docs, web assets, and CI configs
+*.rs text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.html text eol=lf
+*.css text eol=lf
+*.js text eol=lf
+
+# Windows scripts, resource scripts, and Inno Setup manifests
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.iss text eol=crlf
+*.rc text eol=crlf
+*.manifest text eol=lf
+
+# Binary assets
+*.ico binary
+*.png binary
+*.rgba binary
+*.exe binary
+*.res binary
+*.zip binary
+*.7z binary
+
+# Collapse generated lockfile noise in GitHub diffs
+Cargo.lock linguist-generated=true

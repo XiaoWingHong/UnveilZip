@@ -1,0 +1,1300 @@
+use crate::detector::{probe_file, LFH_SIG};
+use crate::models::{new_id, ArchiveJob, EngineSettings, FileProbe};
+use crate::streams::{open_raw_stream, open_spanned_zip_stream, VirtualSplitStream, CD_SIG};
+use crate::win32::long_path;
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
+
+const MAX_CRC_DISAMBIGUATE_BYTES: u64 = 128 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum NatChunk {
+    Num(u64),
+    Text(String),
+}
+
+fn natural_sort_key(p: &FileProbe) -> (Vec<NatChunk>, i64) {
+    let name = p
+        .path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let mut chunks = Vec::new();
+    let mut digits = String::new();
+    let mut text = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_digit() {
+            if !text.is_empty() {
+                chunks.push(NatChunk::Text(std::mem::take(&mut text)));
+            }
+            digits.push(ch);
+        } else {
+            if !digits.is_empty() {
+                chunks.push(NatChunk::Num(digits.parse::<u64>().unwrap_or(0)));
+                digits.clear();
+            }
+            text.push(ch);
+        }
+    }
+    if !digits.is_empty() {
+        chunks.push(NatChunk::Num(digits.parse::<u64>().unwrap_or(0)));
+    }
+    if !text.is_empty() {
+        chunks.push(NatChunk::Text(text));
+    }
+    (chunks, (p.mtime * 1000.0) as i64)
+}
+
+fn parse_cd_entries(buf: &[u8]) -> Vec<(u64, Vec<u8>, usize)> {
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    while pos + 46 <= buf.len() && buf[pos..pos + 4] == CD_SIG {
+        let name_len = u16::from_le_bytes([buf[pos + 28], buf[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([buf[pos + 30], buf[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([buf[pos + 32], buf[pos + 33]]) as usize;
+        let disk_start = u16::from_le_bytes([buf[pos + 34], buf[pos + 35]]) as usize;
+        let lfh_off =
+            u32::from_le_bytes([buf[pos + 42], buf[pos + 43], buf[pos + 44], buf[pos + 45]]) as u64;
+        if pos + 46 + name_len > buf.len() {
+            break;
+        }
+        out.push((
+            lfh_off,
+            buf[pos + 46..pos + 46 + name_len].to_vec(),
+            disk_start,
+        ));
+        pos += 46 + name_len + extra_len + comment_len;
+    }
+    out
+}
+
+pub fn verify_raw_zip_order(ordered: &[FileProbe], archive_offset: u64) -> (bool, usize) {
+    let tail = match ordered.last() {
+        Some(t) if t.has_zip_eocd => t,
+        _ => return (false, 0),
+    };
+    let (Some(cd_off), Some(cd_size), Some(eocd_off)) = (
+        tail.eocd_cd_offset,
+        tail.eocd_cd_size,
+        tail.eocd_file_offset,
+    ) else {
+        return (false, 0);
+    };
+    let mut stream = open_raw_stream(ordered, archive_offset, false);
+    let eocd_abs = stream
+        .total_size
+        .saturating_sub(tail.size.saturating_sub(eocd_off));
+    if cd_off.saturating_add(cd_size) != eocd_abs || cd_size > 64 * 1024 * 1024 {
+        return (false, 0);
+    }
+    if stream.seek(SeekFrom::Start(cd_off)).is_err() {
+        return (false, 0);
+    }
+    let mut cd = vec![0u8; cd_size as usize];
+    if stream.read_exact(&mut cd).is_err() {
+        return (false, 0);
+    }
+    let entries = parse_cd_entries(&cd);
+    if entries.is_empty() {
+        return (false, 0);
+    }
+    let mut matched = 0usize;
+    for (lfh_off, name_bytes, _) in entries {
+        let need = 30 + name_bytes.len();
+        if lfh_off.saturating_add(need as u64) > stream.total_size {
+            return (false, matched);
+        }
+        if stream.seek(SeekFrom::Start(lfh_off)).is_err() {
+            return (false, matched);
+        }
+        let mut hdr = vec![0u8; need];
+        if stream.read_exact(&mut hdr).is_err() {
+            return (false, matched);
+        }
+        if !hdr.starts_with(LFH_SIG) || &hdr[30..] != name_bytes.as_slice() {
+            return (false, matched);
+        }
+        matched += 1;
+    }
+    (true, matched)
+}
+
+pub fn verify_spanned_zip_order(ordered: &[FileProbe], archive_offset: u64) -> (bool, usize) {
+    if ordered.len() < 2 {
+        return (false, 0);
+    }
+    let tail = &ordered[ordered.len() - 1];
+    let (Some(cd_off), Some(cd_size)) = (tail.eocd_cd_offset, tail.eocd_cd_size) else {
+        return (false, 0);
+    };
+    if tail.eocd_disk_number as usize != ordered.len() - 1 {
+        return (false, 0);
+    }
+    let mut bases = Vec::with_capacity(ordered.len());
+    let mut cur = 0u64;
+    for (i, p) in ordered.iter().enumerate() {
+        let st = if i == 0 { archive_offset } else { 0 };
+        bases.push(cur);
+        cur = cur.saturating_add(p.size.saturating_sub(st));
+    }
+    let cd_disk = tail.eocd_cd_start_disk as usize;
+    if cd_disk >= bases.len() || cd_size > 64 * 1024 * 1024 {
+        return (false, 0);
+    }
+    let cd_abs = bases[cd_disk].saturating_add(cd_off);
+    let mut stream = open_raw_stream(ordered, archive_offset, false);
+    if cd_abs.saturating_add(cd_size) > stream.total_size {
+        return (false, 0);
+    }
+    if stream.seek(SeekFrom::Start(cd_abs)).is_err() {
+        return (false, 0);
+    }
+    let mut cd = vec![0u8; cd_size as usize];
+    if stream.read_exact(&mut cd).is_err() {
+        return (false, 0);
+    }
+    let entries = parse_cd_entries(&cd);
+    if entries.is_empty() {
+        return (false, 0);
+    }
+    let mut matched = 0usize;
+    for (lfh_off, name_bytes, disk_idx) in entries {
+        if disk_idx >= bases.len() {
+            return (false, matched);
+        }
+        let abs_off = bases[disk_idx].saturating_add(lfh_off);
+        let need = 30 + name_bytes.len();
+        if abs_off.saturating_add(need as u64) > stream.total_size {
+            return (false, matched);
+        }
+        if stream.seek(SeekFrom::Start(abs_off)).is_err() {
+            return (false, matched);
+        }
+        let mut hdr = vec![0u8; need];
+        if stream.read_exact(&mut hdr).is_err() {
+            return (false, matched);
+        }
+        if !hdr.starts_with(LFH_SIG) || &hdr[30..] != name_bytes.as_slice() {
+            return (false, matched);
+        }
+        matched += 1;
+    }
+    (true, matched)
+}
+
+fn verify_7z_tail_crc(ordered: &[FileProbe], archive_offset: u64) -> bool {
+    let head = match ordered.first() {
+        Some(h) => h,
+        None => return false,
+    };
+    let mut fh = match File::open(long_path(&head.path)) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    if fh.seek(SeekFrom::Start(archive_offset)).is_err() {
+        return false;
+    }
+    let mut sh = [0u8; 32];
+    if fh.read_exact(&mut sh).is_err() {
+        return false;
+    }
+    let next_off = u64::from_le_bytes(sh[12..20].try_into().unwrap());
+    let next_size = u64::from_le_bytes(sh[20..28].try_into().unwrap());
+    let expected_crc = u32::from_le_bytes(sh[28..32].try_into().unwrap());
+    if next_size > 64 * 1024 * 1024 {
+        return false;
+    }
+    let mut stream = open_raw_stream(ordered, archive_offset, false);
+    if 32u64.saturating_add(next_off).saturating_add(next_size) != stream.total_size {
+        return false;
+    }
+    if stream.seek(SeekFrom::Start(32 + next_off)).is_err() {
+        return false;
+    }
+    let mut data = vec![0u8; next_size as usize];
+    if stream.read_exact(&mut data).is_err() {
+        return false;
+    }
+    crc32fast::hash(&data) == expected_crc
+}
+
+fn crc_valid_stream(stream: VirtualSplitStream) -> bool {
+    let mut archive = match zip::ZipArchive::new(stream) {
+        Ok(a) => a,
+        Err(_) => return false,
+    };
+    let mut checked = 0usize;
+    let mut buf = [0u8; 65536];
+    for i in 0..archive.len() {
+        match archive.by_index(i) {
+            Ok(mut entry) => {
+                if entry.is_dir() || entry.encrypted() {
+                    continue;
+                }
+                let mut hasher = crc32fast::Hasher::new();
+                loop {
+                    match entry.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => hasher.update(&buf[..n]),
+                        Err(_) => return false,
+                    }
+                }
+                if hasher.finalize() != entry.crc32() {
+                    return false;
+                }
+                checked += 1;
+            }
+            Err(_) => return false,
+        }
+    }
+    checked > 0
+}
+
+fn permute_indices(n: usize) -> Vec<Vec<usize>> {
+    let mut cur: Vec<usize> = (0..n).collect();
+    let mut out = Vec::new();
+    fn heap(k: usize, a: &mut [usize], out: &mut Vec<Vec<usize>>) {
+        if k == 1 {
+            out.push(a.to_vec());
+            return;
+        }
+        heap(k - 1, a, out);
+        for i in 0..k - 1 {
+            if k.is_multiple_of(2) {
+                a.swap(i, k - 1);
+            } else {
+                a.swap(0, k - 1);
+            }
+            heap(k - 1, a, out);
+        }
+    }
+    if n == 0 {
+        out.push(Vec::new());
+    } else {
+        heap(n, &mut cur, &mut out);
+    }
+    out
+}
+
+fn solve_raw_zip_middles(
+    head: &FileProbe,
+    middles: &[FileProbe],
+    tail: &FileProbe,
+) -> (Vec<FileProbe>, String) {
+    if middles.is_empty() {
+        let ord = vec![head.clone(), tail.clone()];
+        let (ok, _) = verify_raw_zip_order(&ord, head.archive_offset);
+        return (ord, if ok { "high" } else { "manual" }.to_string());
+    }
+
+    let chunk = head.size.saturating_sub(head.archive_offset);
+    if let (Some(cd_off), Some(cd_size)) = (tail.eocd_cd_offset, tail.eocd_cd_size) {
+        let total_virtual = chunk * (1 + middles.len() as u64) + tail.size;
+        let tail_start = total_virtual.saturating_sub(tail.size);
+        if cd_off >= tail_start && cd_size <= 64 * 1024 * 1024 {
+            if let Ok(mut tfh) = File::open(long_path(&tail.path)) {
+                let mut cd = vec![0u8; cd_size as usize];
+                if tfh.seek(SeekFrom::Start(cd_off - tail_start)).is_ok()
+                    && tfh.read_exact(&mut cd).is_ok()
+                {
+                    let mut pins: HashMap<usize, Vec<(u64, Vec<u8>)>> = HashMap::new();
+                    for (lfh_off, nb, _) in parse_cd_entries(&cd) {
+                        let slot = (lfh_off / chunk) as usize;
+                        let inner = lfh_off % chunk;
+                        if (1..=middles.len()).contains(&slot)
+                            && inner + 30 + nb.len() as u64 <= chunk
+                        {
+                            pins.entry(slot).or_default().push((inner, nb));
+                        }
+                    }
+                    let mut assigned: HashMap<usize, FileProbe> = HashMap::new();
+                    let mut used: HashSet<PathBuf> = HashSet::new();
+                    for (slot, checks) in pins {
+                        let mut hits = Vec::new();
+                        for m in middles {
+                            if used.contains(&m.path) {
+                                continue;
+                            }
+                            if let Ok(mut mfh) = File::open(long_path(&m.path)) {
+                                let all_ok = checks.iter().all(|(inner, nb)| {
+                                    let mut hdr = vec![0u8; 30 + nb.len()];
+                                    mfh.seek(SeekFrom::Start(*inner)).is_ok()
+                                        && mfh.read_exact(&mut hdr).is_ok()
+                                        && hdr.starts_with(LFH_SIG)
+                                        && &hdr[30..] == nb.as_slice()
+                                });
+                                if all_ok {
+                                    hits.push(m.clone());
+                                }
+                            }
+                        }
+                        if hits.len() == 1 {
+                            used.insert(hits[0].path.clone());
+                            assigned.insert(slot, hits.remove(0));
+                        }
+                    }
+                    if assigned.len() == middles.len() {
+                        let mut ord = Vec::with_capacity(middles.len() + 2);
+                        ord.push(head.clone());
+                        for i in 1..=middles.len() {
+                            ord.push(assigned.remove(&i).unwrap());
+                        }
+                        ord.push(tail.clone());
+                        if verify_raw_zip_order(&ord, head.archive_offset).0 {
+                            return (ord, "high".to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if middles.len() <= 5 {
+        let mut valid: Vec<Vec<FileProbe>> = Vec::new();
+        for perm in permute_indices(middles.len()) {
+            let mut cand = Vec::with_capacity(middles.len() + 2);
+            cand.push(head.clone());
+            for idx in perm {
+                cand.push(middles[idx].clone());
+            }
+            cand.push(tail.clone());
+            if verify_raw_zip_order(&cand, head.archive_offset).0 {
+                valid.push(cand);
+            }
+        }
+        if valid.len() == 1 {
+            return (valid.remove(0), "high".to_string());
+        }
+        if valid.len() > 1 {
+            let est_total: u64 = valid[0].iter().map(|p| p.size).sum();
+            if est_total <= MAX_CRC_DISAMBIGUATE_BYTES {
+                let mut crc_hits = Vec::new();
+                for cand in &valid {
+                    if crc_valid_stream(open_raw_stream(cand, head.archive_offset, false)) {
+                        crc_hits.push(cand.clone());
+                        if crc_hits.len() > 1 {
+                            break;
+                        }
+                    }
+                }
+                if crc_hits.len() == 1 {
+                    return (crc_hits.remove(0), "high".to_string());
+                }
+            }
+            valid.sort_by_key(|o| o.iter().map(natural_sort_key).collect::<Vec<_>>());
+            return (valid.remove(0), "medium".to_string());
+        }
+    }
+
+    let mut sorted = middles.to_vec();
+    sorted.sort_by_key(natural_sort_key);
+    let mut ord = vec![head.clone()];
+    ord.extend(sorted);
+    ord.push(tail.clone());
+    (ord, "manual".to_string())
+}
+
+fn solve_spanned_zip_middles(
+    head: &FileProbe,
+    middles: &[FileProbe],
+    tail: &FileProbe,
+) -> (Vec<FileProbe>, String) {
+    if middles.is_empty() {
+        let ord = vec![head.clone(), tail.clone()];
+        let (ok, _) = verify_spanned_zip_order(&ord, head.archive_offset);
+        return (ord, if ok { "high" } else { "manual" }.to_string());
+    }
+
+    if tail.eocd_cd_start_disk == tail.eocd_disk_number {
+        if let (Some(cd_off), Some(cd_size)) = (tail.eocd_cd_offset, tail.eocd_cd_size) {
+            if cd_size <= 64 * 1024 * 1024 {
+                if let Ok(mut tfh) = File::open(long_path(&tail.path)) {
+                    let mut cd = vec![0u8; cd_size as usize];
+                    if tfh.seek(SeekFrom::Start(cd_off)).is_ok() && tfh.read_exact(&mut cd).is_ok()
+                    {
+                        let mut pins: HashMap<usize, Vec<(u64, Vec<u8>)>> = HashMap::new();
+                        for (lfh_off, nb, disk_idx) in parse_cd_entries(&cd) {
+                            if (1..=middles.len()).contains(&disk_idx) {
+                                pins.entry(disk_idx).or_default().push((lfh_off, nb));
+                            }
+                        }
+                        let mut assigned: HashMap<usize, FileProbe> = HashMap::new();
+                        let mut used: HashSet<PathBuf> = HashSet::new();
+                        for (disk_idx, checks) in pins {
+                            let mut hits = Vec::new();
+                            for m in middles {
+                                if used.contains(&m.path) {
+                                    continue;
+                                }
+                                if let Ok(mut mfh) = File::open(long_path(&m.path)) {
+                                    let all_ok = checks.iter().all(|(off, nb)| {
+                                        if off + 30 + nb.len() as u64 > m.size {
+                                            return false;
+                                        }
+                                        let mut hdr = vec![0u8; 30 + nb.len()];
+                                        mfh.seek(SeekFrom::Start(*off)).is_ok()
+                                            && mfh.read_exact(&mut hdr).is_ok()
+                                            && hdr.starts_with(LFH_SIG)
+                                            && &hdr[30..] == nb.as_slice()
+                                    });
+                                    if all_ok {
+                                        hits.push(m.clone());
+                                    }
+                                }
+                            }
+                            if hits.len() == 1 {
+                                used.insert(hits[0].path.clone());
+                                assigned.insert(disk_idx, hits.remove(0));
+                            }
+                        }
+                        if assigned.len() == middles.len() {
+                            let mut ord = Vec::with_capacity(middles.len() + 2);
+                            ord.push(head.clone());
+                            for i in 1..=middles.len() {
+                                ord.push(assigned.remove(&i).unwrap());
+                            }
+                            ord.push(tail.clone());
+                            if verify_spanned_zip_order(&ord, head.archive_offset).0 {
+                                return (ord, "high".to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if middles.len() <= 5 {
+        let mut valid: Vec<Vec<FileProbe>> = Vec::new();
+        for perm in permute_indices(middles.len()) {
+            let mut cand = Vec::with_capacity(middles.len() + 2);
+            cand.push(head.clone());
+            for idx in perm {
+                cand.push(middles[idx].clone());
+            }
+            cand.push(tail.clone());
+            if verify_spanned_zip_order(&cand, head.archive_offset).0 {
+                valid.push(cand);
+            }
+        }
+        if valid.len() == 1 {
+            return (valid.remove(0), "high".to_string());
+        }
+        if valid.len() > 1 {
+            let est_total: u64 = valid[0].iter().map(|p| p.size).sum();
+            if est_total <= MAX_CRC_DISAMBIGUATE_BYTES {
+                let mut crc_hits = Vec::new();
+                for cand in &valid {
+                    if let Ok(s) = open_spanned_zip_stream(cand, head.archive_offset) {
+                        if crc_valid_stream(s) {
+                            crc_hits.push(cand.clone());
+                            if crc_hits.len() > 1 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if crc_hits.len() == 1 {
+                    return (crc_hits.remove(0), "high".to_string());
+                }
+            }
+            valid.sort_by_key(|o| o.iter().map(natural_sort_key).collect::<Vec<_>>());
+            return (valid.remove(0), "medium".to_string());
+        }
+    }
+
+    let mut sorted = middles.to_vec();
+    sorted.sort_by_key(natural_sort_key);
+    let mut ord = vec![head.clone()];
+    ord.extend(sorted);
+    ord.push(tail.clone());
+    (ord, "manual".to_string())
+}
+
+pub fn verify_job_part_order(job: &ArchiveJob, ordered: &[FileProbe]) -> (bool, usize) {
+    let offset = ordered.first().map(|p| p.archive_offset).unwrap_or(0);
+    if job.kind == "multi_disk" {
+        return verify_spanned_zip_order(ordered, offset);
+    }
+    if job.kind == "raw_split" && job.archive_format.as_deref() == Some("zip") {
+        return verify_raw_zip_order(ordered, offset);
+    }
+    if job.kind == "raw_split" && job.archive_format.as_deref() == Some("7z") {
+        if let Some(exp) = ordered.first().and_then(|h| h.seven_zip_expected_total) {
+            let total: u64 = ordered
+                .iter()
+                .enumerate()
+                .map(|(i, p)| p.size.saturating_sub(if i == 0 { offset } else { 0 }))
+                .sum();
+            return (
+                total == exp && verify_7z_tail_crc(ordered, offset),
+                ordered.len(),
+            );
+        }
+        return (false, 0);
+    }
+    (true, ordered.len())
+}
+
+fn solve_raw_zip_part_order(job: &ArchiveJob) -> (Vec<FileProbe>, String) {
+    let mut head = job
+        .parts
+        .iter()
+        .find(|p| p.detected_format.as_deref() == Some("zip"))
+        .cloned();
+    let mut tail = job.parts.iter().find(|p| p.has_zip_eocd).cloned();
+    if head.is_none() {
+        head = job.parts.first().cloned();
+    }
+    if tail.is_none() {
+        tail = job.parts.last().cloned();
+    }
+    let (Some(h), Some(t)) = (head, tail) else {
+        return (job.parts.clone(), "manual".to_string());
+    };
+    let middles: Vec<FileProbe> = job
+        .parts
+        .iter()
+        .filter(|p| p.path != h.path && p.path != t.path)
+        .cloned()
+        .collect();
+    solve_raw_zip_middles(&h, &middles, &t)
+}
+
+pub fn auto_solve_job_order(job: &ArchiveJob) -> (Vec<FileProbe>, String) {
+    if job.parts.len() <= 1 {
+        return (job.parts.clone(), "high".to_string());
+    }
+    if job.kind == "multi_disk" {
+        let head = job
+            .parts
+            .iter()
+            .find(|p| p.detected_format.as_deref() == Some("zip_spanned"))
+            .or_else(|| job.parts.first())
+            .cloned()
+            .unwrap();
+        let tail = job
+            .parts
+            .iter()
+            .find(|p| p.has_zip_eocd)
+            .or_else(|| job.parts.last())
+            .cloned()
+            .unwrap();
+        let middles: Vec<FileProbe> = job
+            .parts
+            .iter()
+            .filter(|p| p.path != head.path && p.path != tail.path)
+            .cloned()
+            .collect();
+        return solve_spanned_zip_middles(&head, &middles, &tail);
+    }
+    if job.kind == "raw_split" && job.archive_format.as_deref() == Some("zip") {
+        return solve_raw_zip_part_order(job);
+    }
+    if job.kind == "raw_split" && job.archive_format.as_deref() == Some("7z") {
+        if let Some(head) = job
+            .parts
+            .iter()
+            .find(|p| p.detected_format.as_deref() == Some("7z"))
+            .cloned()
+        {
+            let rest: Vec<FileProbe> = job
+                .parts
+                .iter()
+                .filter(|p| p.path != head.path)
+                .cloned()
+                .collect();
+            if rest.len() <= 5 {
+                for perm in permute_indices(rest.len()) {
+                    let mut cand = vec![head.clone()];
+                    for i in perm {
+                        cand.push(rest[i].clone());
+                    }
+                    if verify_7z_tail_crc(&cand, head.archive_offset) {
+                        return (cand, "high".to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut sorted = job.parts.clone();
+    sorted.sort_by_key(|p| (p.rar_volume_number.unwrap_or(u32::MAX), natural_sort_key(p)));
+    let (ok, _) = verify_job_part_order(job, &sorted);
+    (sorted, if ok { "medium" } else { "manual" }.to_string())
+}
+
+fn make_title(parts: &[FileProbe]) -> String {
+    let first = parts
+        .first()
+        .and_then(|p| p.path.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("archive");
+    if parts.len() > 1 {
+        format!("{first} (+{})", parts.len() - 1)
+    } else {
+        first.to_string()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_job(
+    parts: Vec<FileProbe>,
+    archive_format: Option<String>,
+    archive_offset: u64,
+    total_bytes: u64,
+    expected_total_bytes: Option<u64>,
+    kind: &str,
+    missing_pk_prefix: bool,
+    status: &str,
+    status_detail: String,
+    order_confidence: &str,
+    settings: &EngineSettings,
+    depth: u32,
+    parent_title: Option<String>,
+) -> ArchiveJob {
+    let backend = match archive_format.as_deref() {
+        Some("zip") => "zip",
+        Some("7z") => "sevenz_builtin",
+        Some(_) => "7z",
+        None => "none",
+    };
+    ArchiveJob {
+        job_id: new_id("job"),
+        title: make_title(&parts),
+        parts,
+        archive_format,
+        archive_offset,
+        total_bytes,
+        expected_total_bytes,
+        kind: kind.to_string(),
+        missing_pk_prefix,
+        status: status.to_string(),
+        status_detail,
+        order_confidence: order_confidence.to_string(),
+        header_encrypted: false,
+        matched_password: None,
+        matched_password_label: None,
+        detected_encoding: "utf-8".to_string(),
+        selected_encoding: settings.default_encoding.clone(),
+        members: Vec::new(),
+        warnings: Vec::new(),
+        output_dir: None,
+        created_paths: Vec::new(),
+        progress: 0,
+        depth,
+        parent_title,
+        backend: backend.to_string(),
+        nested_reports: Vec::new(),
+        followup_jobs: Vec::new(),
+    }
+}
+
+pub fn group_paths_into_jobs(
+    paths: &[PathBuf],
+    settings: &EngineSettings,
+    depth: u32,
+    parent_title: Option<String>,
+) -> (Vec<ArchiveJob>, Vec<PathBuf>) {
+    let mut seen_hashes = HashSet::new();
+    let mut unique = Vec::new();
+    let mut dupes = Vec::new();
+
+    for p in paths {
+        if !p.is_file() {
+            continue;
+        }
+        if let Ok(pr) = probe_file(p, settings) {
+            if !seen_hashes.insert(pr.quick_hash.clone()) {
+                dupes.push(p.clone());
+                continue;
+            }
+            unique.push(pr);
+        }
+    }
+
+    let mut consumed: HashSet<PathBuf> = HashSet::new();
+    let mut jobs = Vec::new();
+
+    // 1. Standalone complete ZIP (including polyglots & missing-PK repaired archives)
+    for pr in &unique {
+        if pr.detected_format.as_deref() == Some("zip")
+            && pr.has_zip_eocd
+            && pr.eocd_disk_number == 0
+        {
+            if let (Some(cd_off), Some(cd_size), Some(eocd_off)) =
+                (pr.eocd_cd_offset, pr.eocd_cd_size, pr.eocd_file_offset)
+            {
+                let cd_end = cd_off.saturating_add(cd_size);
+                let pk_bonus = if pr.missing_pk_prefix { 2 } else { 0 };
+                if cd_end == eocd_off + pk_bonus
+                    || cd_end + pr.archive_offset == eocd_off + pk_bonus
+                {
+                    let kind = if pr.is_polyglot { "polyglot" } else { "single" };
+                    consumed.insert(pr.path.clone());
+                    jobs.push(build_job(
+                        vec![pr.clone()],
+                        Some("zip".to_string()),
+                        pr.archive_offset,
+                        pr.size,
+                        Some(pr.size),
+                        kind,
+                        pr.missing_pk_prefix,
+                        "ready",
+                        String::new(),
+                        "high",
+                        settings,
+                        depth,
+                        parent_title.clone(),
+                    ));
+                }
+            }
+        }
+    }
+
+    // 2. Native multi-disk spanned ZIPs (PK\x07\x08; .z01/.z02/.zip even when renamed and when a middle disk begins on PK\x03\x04)
+    let span_tails: Vec<FileProbe> = unique
+        .iter()
+        .filter(|pr| {
+            !consumed.contains(&pr.path)
+                && pr.has_zip_eocd
+                && pr.eocd_disk_number > 0
+                && matches!(pr.detected_format.as_deref(), None | Some("zip"))
+        })
+        .cloned()
+        .collect();
+    for tail in span_tails {
+        if consumed.contains(&tail.path) {
+            continue;
+        }
+        let head = unique
+            .iter()
+            .find(|h| {
+                !consumed.contains(&h.path)
+                    && h.path != tail.path
+                    && h.detected_format.as_deref() == Some("zip_spanned")
+            })
+            .cloned();
+        let Some(head) = head else { continue };
+        let needed = (tail.eocd_disk_number as usize).saturating_sub(1);
+        let chunk = head.size.saturating_sub(head.archive_offset);
+        let pool_opaque: Vec<FileProbe> = unique
+            .iter()
+            .filter(|pr| {
+                !consumed.contains(&pr.path)
+                    && pr.path != head.path
+                    && pr.path != tail.path
+                    && pr.detected_format.is_none()
+                    && !pr.has_zip_eocd
+            })
+            .cloned()
+            .collect();
+        let pool_all: Vec<FileProbe> = unique
+            .iter()
+            .filter(|pr| {
+                !consumed.contains(&pr.path)
+                    && pr.path != head.path
+                    && pr.path != tail.path
+                    && matches!(pr.detected_format.as_deref(), None | Some("zip"))
+                    && !pr.has_zip_eocd
+                    && !pr.is_polyglot
+            })
+            .cloned()
+            .collect();
+
+        let mut best: Option<(Vec<FileProbe>, String)> = None;
+        for pool in [&pool_opaque, &pool_all] {
+            let same_sz: Vec<FileProbe> =
+                pool.iter().filter(|p| p.size == chunk).cloned().collect();
+            let mut cands = if same_sz.len() >= needed {
+                same_sz
+            } else {
+                pool.clone()
+            };
+            if cands.len() >= needed {
+                cands.sort_by_key(natural_sort_key);
+                let chosen = &cands[..needed];
+                let (ord, conf) = solve_spanned_zip_middles(&head, chosen, &tail);
+                let is_high = conf == "high";
+                best = Some((ord, conf));
+                if is_high {
+                    break;
+                }
+            }
+        }
+        if let Some((ordered, conf)) = best {
+            let total: u64 = ordered.iter().map(|p| p.size).sum();
+            let status = if conf != "manual" {
+                "ready"
+            } else {
+                "needs_order"
+            };
+            let detail = if conf != "manual" {
+                String::new()
+            } else {
+                "Native multi-disk ZIP middle slices need manual ordering.".to_string()
+            };
+            for p in &ordered {
+                consumed.insert(p.path.clone());
+            }
+            jobs.push(build_job(
+                ordered,
+                Some("zip".to_string()),
+                head.archive_offset,
+                total,
+                Some(total),
+                "multi_disk",
+                false,
+                status,
+                detail,
+                &conf,
+                settings,
+                depth,
+                parent_title.clone(),
+            ));
+        } else {
+            let missing = needed.saturating_sub(pool_all.len());
+            let mut parts = vec![head.clone()];
+            parts.extend(pool_all);
+            parts.push(tail.clone());
+            let total: u64 = parts.iter().map(|p| p.size).sum();
+            for p in &parts {
+                consumed.insert(p.path.clone());
+            }
+            jobs.push(build_job(
+                parts,
+                Some("zip".to_string()),
+                head.archive_offset,
+                total,
+                None,
+                "multi_disk",
+                false,
+                "incomplete",
+                format!(
+                    "Missing {missing} volume(s) of spanned ZIP (expects {} disks total).",
+                    tail.eocd_disk_number + 1
+                ),
+                "incomplete",
+                settings,
+                depth,
+                parent_title.clone(),
+            ));
+        }
+    }
+
+    // 3. Raw byte-split ZIPs (.zip.001/.002/.003 even with scrambled extensions and names)
+    let zip_heads: Vec<FileProbe> = unique
+        .iter()
+        .filter(|pr| {
+            !consumed.contains(&pr.path)
+                && pr.detected_format.as_deref() == Some("zip")
+                && !pr.has_zip_eocd
+        })
+        .cloned()
+        .collect();
+    for head in zip_heads {
+        if consumed.contains(&head.path) {
+            continue;
+        }
+        let chunk = head.size.saturating_sub(head.archive_offset);
+        if chunk == 0 {
+            continue;
+        }
+        let mut matched: Option<(FileProbe, u64)> = None;
+        for tail in &unique {
+            if consumed.contains(&tail.path)
+                || tail.path == head.path
+                || !tail.has_zip_eocd
+                || tail.eocd_disk_number != 0
+                || !matches!(tail.detected_format.as_deref(), None | Some("zip"))
+            {
+                continue;
+            }
+            if let (Some(cd_off), Some(cd_size), Some(eocd_off)) = (
+                tail.eocd_cd_offset,
+                tail.eocd_cd_size,
+                tail.eocd_file_offset,
+            ) {
+                let cand_total = cd_off + cd_size + tail.size.saturating_sub(eocd_off);
+                if cand_total > tail.size && (cand_total - tail.size) % chunk == 0 {
+                    matched = Some((tail.clone(), cand_total));
+                    break;
+                }
+            }
+        }
+        if let Some((tail, expected)) = matched {
+            let needed = ((expected - tail.size) / chunk) as usize - 1;
+            let middles_opaque: Vec<FileProbe> = unique
+                .iter()
+                .filter(|pr| {
+                    !consumed.contains(&pr.path)
+                        && pr.path != head.path
+                        && pr.path != tail.path
+                        && pr.detected_format.is_none()
+                        && !pr.has_zip_eocd
+                        && pr.size == chunk
+                })
+                .cloned()
+                .collect();
+            let middles = if middles_opaque.len() >= needed {
+                middles_opaque
+            } else {
+                unique
+                    .iter()
+                    .filter(|pr| {
+                        !consumed.contains(&pr.path)
+                            && pr.path != head.path
+                            && pr.path != tail.path
+                            && matches!(pr.detected_format.as_deref(), None | Some("zip"))
+                            && !pr.has_zip_eocd
+                            && pr.size == chunk
+                    })
+                    .cloned()
+                    .collect()
+            };
+            if middles.len() >= needed {
+                let (ordered, conf) = solve_raw_zip_middles(&head, &middles[..needed], &tail);
+                let total: u64 = ordered.iter().map(|p| p.size).sum();
+                let status = if conf != "manual" {
+                    "ready"
+                } else {
+                    "needs_order"
+                };
+                let detail = if conf != "manual" {
+                    String::new()
+                } else {
+                    "Middle slice order could not be uniquely verified; reorder in Split Parts."
+                        .to_string()
+                };
+                for p in &ordered {
+                    consumed.insert(p.path.clone());
+                }
+                jobs.push(build_job(
+                    ordered,
+                    Some("zip".to_string()),
+                    head.archive_offset,
+                    total,
+                    Some(expected),
+                    "raw_split",
+                    false,
+                    status,
+                    detail,
+                    &conf,
+                    settings,
+                    depth,
+                    parent_title.clone(),
+                ));
+            } else {
+                let missing = needed - middles.len();
+                let mut parts = vec![head.clone()];
+                parts.extend(middles);
+                parts.push(tail);
+                let total: u64 = parts.iter().map(|p| p.size).sum();
+                for p in &parts {
+                    consumed.insert(p.path.clone());
+                }
+                jobs.push(build_job(
+                    parts,
+                    Some("zip".to_string()),
+                    head.archive_offset,
+                    total,
+                    Some(expected),
+                    "raw_split",
+                    false,
+                    "incomplete",
+                    format!("Missing {missing} chunk(s) of raw split ZIP."),
+                    "incomplete",
+                    settings,
+                    depth,
+                    parent_title.clone(),
+                ));
+            }
+        }
+    }
+
+    // 4. Raw byte-split 7z validated by 32-byte Start Header expected total size + trailing NextHeader CRC-32
+    let sz_heads: Vec<FileProbe> = unique
+        .iter()
+        .filter(|pr| {
+            !consumed.contains(&pr.path)
+                && pr.detected_format.as_deref() == Some("7z")
+                && pr
+                    .seven_zip_expected_total
+                    .is_some_and(|exp| exp > pr.size.saturating_sub(pr.archive_offset))
+        })
+        .cloned()
+        .collect();
+    for head in sz_heads {
+        if consumed.contains(&head.path) {
+            continue;
+        }
+        let chunk = head.size.saturating_sub(head.archive_offset);
+        let expected = head.seven_zip_expected_total.unwrap();
+        if chunk == 0 {
+            continue;
+        }
+        let rem_bytes = expected - chunk;
+        let full_middles = ((rem_bytes - 1) / chunk) as usize;
+        let tail_size = rem_bytes - (full_middles as u64) * chunk;
+        let opaque: Vec<FileProbe> = unique
+            .iter()
+            .filter(|pr| {
+                !consumed.contains(&pr.path)
+                    && pr.path != head.path
+                    && pr.detected_format.is_none()
+                    && !pr.has_zip_eocd
+            })
+            .cloned()
+            .collect();
+        let middles: Vec<FileProbe> = opaque.iter().filter(|p| p.size == chunk).cloned().collect();
+        let tails: Vec<FileProbe> = opaque
+            .iter()
+            .filter(|p| p.size == tail_size)
+            .cloned()
+            .collect();
+
+        let mut solved: Option<(Vec<FileProbe>, String)> = None;
+        if tail_size == chunk {
+            let need = full_middles + 1;
+            if middles.len() >= need {
+                let slice = &middles[..need];
+                if need <= 5 {
+                    for perm in permute_indices(need) {
+                        let mut cand = vec![head.clone()];
+                        for i in perm {
+                            cand.push(slice[i].clone());
+                        }
+                        if verify_7z_tail_crc(&cand, head.archive_offset) {
+                            solved = Some((cand, "high".to_string()));
+                            break;
+                        }
+                    }
+                }
+                if solved.is_none() {
+                    let mut ord = vec![head.clone()];
+                    ord.extend(slice.iter().cloned());
+                    solved = Some((ord, "medium".to_string()));
+                }
+            }
+        } else if middles.len() >= full_middles && !tails.is_empty() {
+            let mid_slice = &middles[..full_middles];
+            for t in &tails {
+                if full_middles <= 5 {
+                    for perm in permute_indices(full_middles) {
+                        let mut cand = vec![head.clone()];
+                        for i in perm {
+                            cand.push(mid_slice[i].clone());
+                        }
+                        cand.push(t.clone());
+                        if verify_7z_tail_crc(&cand, head.archive_offset) {
+                            solved = Some((cand, "high".to_string()));
+                            break;
+                        }
+                    }
+                }
+                if solved.is_some() {
+                    break;
+                }
+            }
+            if solved.is_none() {
+                let mut ord = vec![head.clone()];
+                ord.extend(mid_slice.iter().cloned());
+                ord.push(tails[0].clone());
+                solved = Some((ord, "medium".to_string()));
+            }
+        }
+
+        if let Some((ordered, conf)) = solved {
+            let total: u64 = ordered.iter().map(|p| p.size).sum();
+            for p in &ordered {
+                consumed.insert(p.path.clone());
+            }
+            jobs.push(build_job(
+                ordered,
+                Some("7z".to_string()),
+                head.archive_offset,
+                total,
+                Some(expected),
+                "raw_split",
+                false,
+                if conf == "high" {
+                    "ready"
+                } else {
+                    "needs_order"
+                },
+                if conf == "high" {
+                    String::new()
+                } else {
+                    "7z raw split tail CRC mismatch; verify slice order in Split Parts.".to_string()
+                },
+                &conf,
+                settings,
+                depth,
+                parent_title.clone(),
+            ));
+        } else {
+            consumed.insert(head.path.clone());
+            jobs.push(build_job(
+                vec![head.clone()],
+                Some("7z".to_string()),
+                head.archive_offset,
+                head.size,
+                Some(expected),
+                "raw_split",
+                false,
+                "incomplete",
+                format!("7z Start Header expects {expected} bytes; drop remaining split parts together."),
+                "incomplete",
+                settings,
+                depth,
+                parent_title.clone(),
+            ));
+        }
+    }
+
+    // 5. RAR multi-volume sets
+    let mut rar_vols: Vec<FileProbe> = unique
+        .iter()
+        .filter(|pr| {
+            !consumed.contains(&pr.path)
+                && matches!(pr.detected_format.as_deref(), Some("rar4" | "rar5"))
+                && pr.rar_is_volume
+        })
+        .cloned()
+        .collect();
+    if rar_vols.len() >= 2 {
+        rar_vols.sort_by_key(|p| (p.rar_volume_number.unwrap_or(u32::MAX), natural_sort_key(p)));
+        let fmt = rar_vols[0].detected_format.clone();
+        let off = rar_vols[0].archive_offset;
+        let total: u64 = rar_vols.iter().map(|p| p.size).sum();
+        let has_nums = rar_vols.iter().all(|p| p.rar_volume_number.is_some());
+        for p in &rar_vols {
+            consumed.insert(p.path.clone());
+        }
+        jobs.push(build_job(
+            rar_vols,
+            fmt,
+            off,
+            total,
+            Some(total),
+            "rar_volume",
+            false,
+            "ready",
+            String::new(),
+            if has_nums { "high" } else { "medium" },
+            settings,
+            depth,
+            parent_title.clone(),
+        ));
+    }
+
+    // 6. Remaining standalone archives, orphan split fragments, or skipped non-archives
+    for pr in unique {
+        if consumed.contains(&pr.path) {
+            continue;
+        }
+        if let Some(fmt) = pr.detected_format.clone() {
+            if fmt == "zip" && !pr.has_zip_eocd {
+                jobs.push(build_job(
+                    vec![pr.clone()],
+                    Some("zip".to_string()),
+                    pr.archive_offset,
+                    pr.size,
+                    None,
+                    "raw_split",
+                    false,
+                    "incomplete",
+                    "ZIP starting header without EOCD — drop remaining split parts together."
+                        .to_string(),
+                    "incomplete",
+                    settings,
+                    depth,
+                    parent_title.clone(),
+                ));
+            } else if fmt == "zip_spanned" {
+                jobs.push(build_job(
+                    vec![pr.clone()],
+                    Some("zip".to_string()),
+                    pr.archive_offset,
+                    pr.size,
+                    None,
+                    "multi_disk",
+                    false,
+                    "incomplete",
+                    "Spanned ZIP first disk (PK\\x07\\x08) — drop remaining volume disks together."
+                        .to_string(),
+                    "incomplete",
+                    settings,
+                    depth,
+                    parent_title.clone(),
+                ));
+            } else {
+                let kind = if pr.is_polyglot { "polyglot" } else { "single" };
+                jobs.push(build_job(
+                    vec![pr.clone()],
+                    Some(fmt),
+                    pr.archive_offset,
+                    pr.size,
+                    Some(pr.size),
+                    kind,
+                    false,
+                    "ready",
+                    String::new(),
+                    "high",
+                    settings,
+                    depth,
+                    parent_title.clone(),
+                ));
+            }
+        } else if pr.has_zip_eocd {
+            jobs.push(build_job(
+                vec![pr.clone()],
+                Some("zip".to_string()),
+                0,
+                pr.size,
+                None,
+                if pr.eocd_disk_number > 0 {
+                    "multi_disk"
+                } else {
+                    "raw_split"
+                },
+                false,
+                "incomplete",
+                format!(
+                    "ZIP tail volume with EOCD ({} entries), head slice missing.",
+                    pr.eocd_total_entries
+                ),
+                "incomplete",
+                settings,
+                depth,
+                parent_title.clone(),
+            ));
+        } else {
+            let detail = match &pr.cover_format {
+                Some(cov) => {
+                    format!("Valid {cov} file with no embedded archive signature detected.")
+                }
+                None => "No recognized archive signature found.".to_string(),
+            };
+            jobs.push(build_job(
+                vec![pr.clone()],
+                None,
+                0,
+                pr.size,
+                None,
+                "skipped",
+                false,
+                "skipped",
+                detail,
+                "high",
+                settings,
+                depth,
+                parent_title.clone(),
+            ));
+        }
+    }
+
+    (jobs, dupes)
+}

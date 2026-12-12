@@ -1,0 +1,1290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>UnveilZip</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="globalDropOverlay" class="overlay overlay-drop hidden">
+    <div class="drop-modal-box">
+      <div class="drop-icon" style="margin:0 auto 12px;width:48px;height:48px;">
+        <svg width="24" height="24" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M12 16V4m0 0l-4 4m4-4l4 4M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2"/>
+        </svg>
+      </div>
+      <div style="font-size:15px;font-weight:600;" id="dropOverlayTitle"></div>
+      <div style="font-size:12px;margin-top:4px;" class="text-sec" id="dropOverlaySub"></div>
+    </div>
+  </div>
+
+  <!-- Compact always-on-top Mini Drop Orb layout -->
+  <div id="orbShell" class="orb-mode-shell hidden">
+    <div class="row" style="min-width:0;">
+      <div class="brand-icon" style="border-radius:99px;width:34px;height:34px;">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M12 16V4m0 0l-3.5 3.5M12 4l3.5 3.5M5 17h14"/>
+        </svg>
+      </div>
+      <div style="min-width:0;">
+        <div style="font-weight:600;font-size:12.5px;" id="orbTitle"></div>
+        <div style="font-size:11px;" class="text-mut truncate" id="orbSub"></div>
+      </div>
+    </div>
+    <div class="row" style="gap:5px;">
+      <button id="orbBrowseBtn" type="button" class="btn btn-secondary btn-xs"></button>
+      <button id="orbExtractBtn" type="button" class="btn btn-primary btn-xs"></button>
+      <button id="orbExpandBtn" type="button" class="icon-close" title="Restore window">
+        <svg width="15" height="15" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 8V4h4M20 8V4h-4M4 16v4h4M20 16v4h-4"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <!-- Full Desktop Shell -->
+  <div id="appShell" class="app-shell">
+    <header class="titlebar">
+      <div class="brand">
+        <div class="brand-icon">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M21 8l-9-5-9 5v8l9 5 9-5V8z"/>
+            <path stroke-linecap="round" stroke-linejoin="round" d="M12 3v9m0 0l9-4M12 12L3 8"/>
+          </svg>
+        </div>
+        <span class="brand-name">UnveilZip</span>
+        <span class="brand-chip" id="brandChip">v1.0.0</span>
+      </div>
+      <div class="title-actions">
+        <select id="titleLangSelect" class="select select-compact" aria-label="Language"></select>
+        <button id="btnToggleOrb" type="button" class="btn btn-secondary">
+          <svg width="14" height="14" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2.2" fill="currentColor"/></svg>
+          <span id="lblMiniOrb"></span>
+        </button>
+        <button id="btnToggleTheme" type="button" class="btn btn-secondary btn-icon" aria-label="Theme">
+          <svg id="iconSun" class="hidden" width="15" height="15" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path stroke-linecap="round" d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41"/></svg>
+          <svg id="iconMoon" width="15" height="15" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M21 12.79A9 9 0 1111.21 3 7 7 0 0021 12.79z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <nav id="mobileNav" class="mobile-nav"></nav>
+
+    <div class="workspace-split">
+      <aside class="rail">
+        <nav id="desktopNav" class="rail-nav"></nav>
+        <div class="rail-foot">
+          <div class="rail-card">
+            <div class="row-between" style="font-weight:500;">
+              <span class="row" style="gap:6px;"><span id="railVaultDot" class="dot dot-green"></span><span id="railVaultTitle"></span></span>
+              <span id="railVaultScheme" class="text-mut"></span>
+            </div>
+            <p class="rail-note" id="railVaultNote"></p>
+          </div>
+          <div class="rail-row">
+            <span id="railSzLabel"></span>
+            <span id="railSzState" style="font-weight:600;"></span>
+          </div>
+          <div class="rail-row">
+            <span id="railMotwLabel"></span>
+            <span id="railMotwState" style="font-weight:600;"></span>
+          </div>
+        </div>
+      </aside>
+
+      <main id="mainPane" class="main-pane"></main>
+    </div>
+
+    <footer class="statusbar">
+      <span id="statusText" class="truncate"></span>
+      <div class="row" style="gap:12px;flex-shrink:0;">
+        <span id="statusMode" class="mono truncate" style="max-width:280px;"></span>
+        <span id="statusCounts" class="text-sec" style="font-weight:500;"></span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Paste Forum Post Modal -->
+  <div id="forumModal" class="overlay hidden" role="dialog" aria-modal="true">
+    <div class="modal-box">
+      <div class="row-between-top">
+        <div>
+          <div id="modalForumTitle" style="font-size:15px;font-weight:600;"></div>
+          <div id="modalForumSub" style="font-size:12px;margin-top:3px;" class="text-sec"></div>
+        </div>
+        <button id="btnCloseForum" type="button" class="icon-close">
+          <svg width="16" height="16" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div style="margin-top:12px;">
+        <label id="modalPostLabel" for="forumInput" class="field-label"></label>
+        <textarea id="forumInput" rows="4" class="textarea"></textarea>
+      </div>
+      <div id="forumPreview" class="subtle-box" style="margin-top:10px;padding:9px 11px;font-size:12px;"></div>
+      <div class="row-between" style="margin-top:12px;">
+        <label class="row" style="font-size:12px;color:var(--text-sec);cursor:pointer;gap:6px;">
+          <input id="forumSaveCheck" type="checkbox" checked />
+          <span id="modalSaveChecked"></span>
+        </label>
+        <div class="row">
+          <button id="btnCancelForum" type="button" class="btn btn-secondary"></button>
+          <button id="btnApplyForum" type="button" class="btn btn-primary" disabled></button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toastHost" class="toast-host"></div>
+
+  <script>
+    "use strict";
+
+    const ui = {
+      activeTab: "queue",
+      inspectorTab: "preview",
+      filter: "all",
+      selectedJobId: null,
+      vaultSearch: "",
+      vaultSort: "priority",
+      vaultReveal: false,
+      showBlocked: true,
+      inlinePw: "",
+      inlinePwSave: true,
+      statusMessage: null,
+      boot: null,
+    };
+
+    const api = () => window.pywebview && window.pywebview.api;
+
+    function t(key, vars = {}) {
+      const boot = ui.boot;
+      if (!boot) return key;
+      const loc = boot.activeLocale || "en_US";
+      let str = (boot.translations[loc] && boot.translations[loc][key])
+        || (boot.translations.en_US && boot.translations.en_US[key])
+        || key;
+      for (const [k, v] of Object.entries(vars)) {
+        str = str.replaceAll(`{${k}}`, String(v));
+      }
+      return str;
+    }
+
+    function esc(s) {
+      return String(s ?? "")
+        .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+    }
+
+    function fmtBytes(n) {
+      if (!Number.isFinite(n) || n < 0) return "0 B";
+      if (n < 1024) return `${n} B`;
+      const units = ["KB", "MB", "GB", "TB"];
+      let v = n / 1024, i = 0;
+      while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+      return `${v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)} ${units[i]}`;
+    }
+
+    function fmtHex(off) {
+      return "0x" + Math.max(0, Number(off) || 0).toString(16).toUpperCase().padStart(8, "0");
+    }
+
+    function fmtTime(iso) {
+      if (!iso) return t("vault.never");
+      try { return new Date(iso).toLocaleString(); } catch (_e) { return iso; }
+    }
+
+    function langDisplayName(code) {
+      return { en_US: "English (en_US)", zh_CN: "简体中文 (zh_CN)", zh_TW: "繁體中文 (zh_TW)" }[code] || code;
+    }
+
+    function copyText(text) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(() => toast(t("toast.copied")), () => fallbackCopy(text));
+      } else {
+        fallbackCopy(text);
+      }
+    }
+
+    function fallbackCopy(text) {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand("copy"); toast(t("toast.copied")); } catch (_e) { toast(t("toast.copyBlocked"), "warn"); }
+      document.body.removeChild(ta);
+    }
+
+    function toast(msg, tone = "info") {
+      const host = document.getElementById("toastHost");
+      const el = document.createElement("div");
+      el.className = `toast ${tone === "success" ? "toast-success" : tone === "warn" ? "toast-warn" : tone === "error" ? "toast-error" : ""}`;
+      el.textContent = msg;
+      host.appendChild(el);
+      setTimeout(() => { el.style.opacity = "0"; el.style.transition = "opacity 180ms"; }, 2800);
+      setTimeout(() => el.remove(), 3050);
+    }
+
+    function applyState(nextBoot) {
+      ui.boot = nextBoot;
+      document.documentElement.lang = (nextBoot.activeLocale || "en_US").replace("_", "-");
+      renderAll();
+    }
+
+    async function refreshState() {
+      if (!api()) return;
+      applyState(await api().get_bootstrap_state(ui.vaultReveal));
+    }
+
+    function renderHex(hex, archiveOffset) {
+      const bytes = (hex && hex.bytes) || [];
+      if (!bytes.length) return `<span class="text-mut">0 B</span>`;
+      const base = hex.base || 0;
+      const rows = [];
+      for (let i = 0; i < bytes.length; i += 16) {
+        const addr = fmtHex(base + i);
+        const cells = [];
+        const ascii = [];
+        for (let j = 0; j < 16; j++) {
+          if (i + j >= bytes.length) {
+            cells.push(`<span class="hex-cell"></span>`);
+            ascii.push(" ");
+            continue;
+          }
+          const b = bytes[i + j];
+          const abs = base + i + j;
+          const hl = abs >= archiveOffset && abs < archiveOffset + 6;
+          const ch = b >= 32 && b <= 126 ? esc(String.fromCharCode(b)) : ".";
+          cells.push(`<span class="hex-cell ${hl ? "hex-hl" : ""}">${b.toString(16).toUpperCase().padStart(2, "0")}</span>`);
+          ascii.push(hl ? `<span class="hex-hl">${ch}</span>` : ch);
+        }
+        rows.push(`<div class="hex-row"><span class="hex-addr">${addr}</span><span class="hex-bytes">${cells.slice(0,8).join("")}<span style="width:6px;"></span>${cells.slice(8).join("")}</span><span class="hex-ascii">${ascii.join("")}</span></div>`);
+      }
+      return rows.join("");
+    }
+
+    function renderChrome() {
+      const b = ui.boot;
+      const s = b.settings;
+      const isDark = s.theme === "dark";
+      document.documentElement.classList.toggle("dark", isDark);
+      document.getElementById("iconSun").classList.toggle("hidden", !isDark);
+      document.getElementById("iconMoon").classList.toggle("hidden", isDark);
+
+      document.getElementById("orbShell").classList.toggle("hidden", !b.miniOrb);
+      document.getElementById("appShell").classList.toggle("hidden", Boolean(b.miniOrb));
+
+      document.getElementById("brandChip").textContent = `${t("app.subtitle")} · v${b.version}`;
+      document.getElementById("lblMiniOrb").textContent = t("app.miniOrb");
+      document.getElementById("btnToggleTheme").title = t("app.themeTooltip");
+      document.getElementById("dropOverlayTitle").textContent = t("drop.overlayTitle");
+      document.getElementById("dropOverlaySub").textContent = t("drop.overlaySub");
+
+      const langSel = document.getElementById("titleLangSelect");
+      langSel.innerHTML = [
+        ["auto", `${t("app.langAuto")} (${b.systemLocale})`],
+        ["en_US", "English"],
+        ["zh_TW", "繁體中文"],
+        ["zh_CN", "简体中文"],
+      ].map(([v, l]) => `<option value="${v}" ${s.language === v ? "selected" : ""}>${esc(l)}</option>`).join("");
+
+      const vDot = document.getElementById("railVaultDot");
+      vDot.className = `dot ${b.vaultLocked ? "dot-red" : "dot-green"}`;
+      document.getElementById("railVaultTitle").textContent = b.vaultLocked ? t("rail.vaultLocked") : t("rail.vaultSealed");
+      document.getElementById("railVaultScheme").textContent = b.vaultScheme;
+      document.getElementById("railVaultNote").textContent = t("rail.vaultNote");
+
+      document.getElementById("railSzLabel").textContent = t("rail.sevenZip");
+      const szEl = document.getElementById("railSzState");
+      szEl.textContent = b.sevenZipPath ? t("rail.on") : (b.builtinSevenZip ? `${t("rail.on")} (7z)` : t("rail.missing"));
+      szEl.className = (b.sevenZipPath || b.builtinSevenZip) ? "text-ok" : "text-warn";
+
+      document.getElementById("railMotwLabel").textContent = t("rail.motwGuard");
+      const mEl = document.getElementById("railMotwState");
+      mEl.textContent = s.preserve_motw ? t("rail.on") : t("rail.off");
+      mEl.className = s.preserve_motw ? "text-ok" : "text-warn";
+
+      const ready = b.jobs.filter(j => j.status === "ready").length;
+      const locked = b.jobs.filter(j => j.status === "locked").length;
+      document.getElementById("statusText").textContent = ui.statusMessage || t("status.readyBar");
+      document.getElementById("statusMode").textContent = s.output_mode === "fixed" && s.fixed_output_dir
+        ? s.fixed_output_dir
+        : (s.output_mode === "always_folder" ? t("status.modeAlways") : t("status.modeSmart"));
+      const countTxt = t("status.counts", { ready, locked, keys: b.vault.length });
+      document.getElementById("statusCounts").textContent = countTxt;
+
+      document.getElementById("orbTitle").textContent = t("orb.title");
+      document.getElementById("orbSub").textContent = countTxt;
+      document.getElementById("orbBrowseBtn").textContent = t("btn.drop");
+      document.getElementById("orbExtractBtn").textContent = t("btn.unveil");
+      document.getElementById("orbExtractBtn").disabled = ready === 0 || b.extracting;
+    }
+
+    function renderNav() {
+      const b = ui.boot;
+      const actionCnt = b.jobs.filter(j => ["locked", "needs_order", "warning", "incomplete"].includes(j.status)).length;
+      const doneCnt = b.history.filter(h => h.status !== "undone").length;
+      const items = [
+        { id: "queue", label: t("nav.queue"), badge: b.jobs.length, alert: actionCnt > 0, icon: `<path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16M4 18h10"/>` },
+        { id: "vault", label: t("nav.vault"), badge: b.vault.length, alert: false, icon: `<path stroke-linecap="round" stroke-linejoin="round" d="M15 7a4 4 0 11-7.75 1.38L3 12.63V16h3v-2h2v-2h1.62A4 4 0 0115 7z"/>` },
+        { id: "history", label: t("nav.history"), badge: doneCnt || null, alert: false, icon: `<path stroke-linecap="round" stroke-linejoin="round" d="M12 8v4l3 2m6-2a9 9 0 11-18 0 9 9 0 0118 0z"/>` },
+        { id: "settings", label: t("nav.settings"), badge: null, alert: false, icon: `<path stroke-linecap="round" stroke-linejoin="round" d="M12 15a3 3 0 100-6 3 3 0 000 6z"/><path stroke-linecap="round" stroke-linejoin="round" d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 11-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 11-4 0v-.09a1.65 1.65 0 00-1-1.51 1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 11-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 110-4h.09a1.65 1.65 0 001.51-1 1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 112.83-2.83l.06.06a1.65 1.65 0 001.82.33H9a1.65 1.65 0 001-1.51V3a2 2 0 114 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 112.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 110 4h-.09c-.66 0-1.25.4-1.51 1z"/>` },
+      ];
+      document.getElementById("desktopNav").innerHTML = items.map(it => `
+        <button type="button" data-nav="${it.id}" class="nav-btn ${ui.activeTab === it.id ? "active" : ""}">
+          <span class="nav-btn-left">
+            <svg width="16" height="16" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8">${it.icon}</svg>
+            <span class="truncate">${esc(it.label)}</span>
+          </span>
+          ${it.badge !== null ? `<span class="nav-pill">${it.alert ? `<span class="dot dot-amber"></span>` : ""}${it.badge}</span>` : ""}
+        </button>
+      `).join("");
+      document.getElementById("mobileNav").innerHTML = items.map(it => `
+        <button type="button" data-nav="${it.id}" class="pill ${ui.activeTab === it.id ? "active" : ""}">
+          ${esc(it.label)}${it.badge !== null ? ` (${it.badge})` : ""}
+        </button>
+      `).join("");
+    }
+
+    function badgeHtml(status) {
+      return `<span class="badge b-${esc(status)}">${esc(t(`status.${status}`))}</span>`;
+    }
+
+    function renderQueue() {
+      const b = ui.boot;
+      const readyJobs = b.jobs.filter(j => j.status === "ready");
+      const counts = {
+        all: b.jobs.length,
+        ready: readyJobs.length,
+        action: b.jobs.filter(j => ["locked", "needs_order", "incomplete"].includes(j.status)).length,
+        warning: b.jobs.filter(j => j.status === "warning").length,
+        done: b.jobs.filter(j => j.status === "extracted").length,
+      };
+      const filtered = b.jobs.filter(j => {
+        if (ui.filter === "ready") return j.status === "ready";
+        if (ui.filter === "action") return ["locked", "needs_order", "incomplete"].includes(j.status);
+        if (ui.filter === "warning") return j.status === "warning";
+        if (ui.filter === "done") return j.status === "extracted";
+        return true;
+      });
+      const sel = b.jobs.find(j => j.id === ui.selectedJobId) || filtered[0] || null;
+      if (sel) ui.selectedJobId = sel.id;
+
+      const pills = [
+        ["all", `${t("filter.all")} (${counts.all})`],
+        ["ready", `${t("filter.ready")} (${counts.ready})`],
+        ["action", `${t("filter.action")} (${counts.action})`],
+        ["warning", `${t("filter.warning")} (${counts.warning})`],
+        ["done", `${t("filter.done")} (${counts.done})`],
+      ];
+
+      return `
+        <div class="stack-md">
+          <div class="drop-zone">
+            <div class="row" style="flex:1;min-width:240px;gap:14px;">
+              <div class="drop-icon">
+                <svg width="20" height="20" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M12 16V4m0 0l-4 4m4-4l4 4M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2"/>
+                </svg>
+              </div>
+              <div class="drop-copy">
+                <h1>${esc(t("drop.title"))}</h1>
+                <p>${esc(t("drop.sub"))}</p>
+              </div>
+            </div>
+            <div class="row-wrap">
+              <button id="btnBrowseFiles" type="button" class="btn btn-secondary">${esc(t("drop.browseFiles"))}</button>
+              <button id="btnBrowseFolder" type="button" class="btn btn-secondary">${esc(t("drop.browseFolder"))}</button>
+              <button id="btnPasteForum" type="button" class="btn btn-secondary">${esc(t("drop.pasteForum"))}</button>
+            </div>
+          </div>
+
+          <div class="row-between">
+            <div class="row-wrap" style="gap:6px;">
+              ${pills.map(([k, lbl]) => `<button type="button" data-filter="${k}" class="pill ${ui.filter === k ? "active" : ""}">${esc(lbl)}</button>`).join("")}
+            </div>
+            <div class="row">
+              <button id="btnClearQueue" type="button" class="btn btn-secondary" ${b.jobs.length ? "" : "disabled"}>${esc(t("btn.clear"))}</button>
+              <button id="btnExtractAll" type="button" class="btn btn-primary" ${readyJobs.length && !b.extracting ? "" : "disabled"}>
+                <svg width="14" height="14" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>
+                ${esc(t("btn.extractReady"))} (${readyJobs.length})
+              </button>
+            </div>
+          </div>
+
+          <div class="master-detail">
+            <div class="stack-sm">
+              ${filtered.length ? filtered.map(j => `
+                <div data-select-job="${j.id}" class="job-card ${sel && sel.id === j.id ? "selected" : ""}">
+                  <div class="row-between-top">
+                    <div style="min-width:0;">
+                      <div class="row-wrap" style="gap:6px;">
+                        <span class="job-title truncate">${esc(j.title)}</span>
+                        ${j.depth > 1 && j.parentTitle ? `<span class="tag-mini tag-child">${esc(t("queue.childTag", { depth: j.depth, parent: j.parentTitle }))}</span>` : ""}
+                        ${j.nestedReports.length ? `<span class="tag-mini tag-child">+${j.nestedReports.length} nested</span>` : ""}
+                      </div>
+                      <div class="job-meta">
+                        <span class="mono text-pri" style="font-weight:500;">${esc(j.disguiseLabel)}</span>
+                        <span>${fmtBytes(j.totalBytes)}</span>
+                        ${j.archiveOffset > 0 ? `<span class="mono text-mut">@${fmtHex(j.archiveOffset)}</span>` : ""}
+                        ${j.matchedLabel ? `<span class="text-ok">${esc(t("queue.keyPrefix"))}: ${esc(j.matchedLabel)}</span>` : ""}
+                      </div>
+                    </div>
+                    <div class="row" style="gap:4px;flex-shrink:0;">
+                      ${badgeHtml(j.status)}
+                      <button type="button" data-remove-job="${j.id}" class="icon-close" title="${esc(t("btn.remove"))}">
+                        <svg width="14" height="14" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
+                      </button>
+                    </div>
+                  </div>
+                  ${j.status === "extracting"
+                    ? `<div class="progress-track"><div class="progress-fill" data-prog="${j.id}" style="width:${j.progress}%"></div></div>`
+                    : `<p class="job-detail">${esc(j.statusDetail)}</p>`}
+                </div>
+              `).join("") : `
+                <div class="card empty-box">
+                  <div style="font-weight:600;">${esc(t("queue.emptyTitle"))}</div>
+                  <div class="text-mut" style="font-size:12px;margin-top:4px;">${esc(t("queue.emptySub"))}</div>
+                </div>
+              `}
+            </div>
+
+            <div class="card inspector">
+              ${sel ? renderInspector(sel) : `<div class="empty-box text-mut" style="font-size:12px;">${esc(t("queue.selectHint"))}</div>`}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderInspector(job) {
+      const s = ui.boot.settings;
+      const canExtract = (job.status === "ready" || job.status === "warning") && !ui.boot.extracting;
+      const tabs = [
+        ["preview", `${t("insp.tabPreview")} (${job.headerEncrypted ? t("status.locked") : job.memberTotalCount})`],
+        ["nested", `${t("insp.tabNested")} (${job.nestedReports.length})`],
+        ["parts", `${t("insp.tabParts")} (${job.parts.length})`],
+        ["hex", t("insp.tabHex")],
+      ];
+
+      let body = "";
+      if (ui.inspectorTab === "preview") {
+        if (job.status === "locked") {
+          body = `
+            <div class="empty-box stack-sm" style="align-items:center;">
+              <div style="font-size:14px;font-weight:600;">${esc(t("insp.lockedTitle"))}</div>
+              <div class="text-sec" style="font-size:12px;max-width:340px;">${esc(job.headerEncrypted ? t("insp.lockedHeaderSub") : t("insp.lockedBodySub"))}</div>
+              <form id="inlineUnlockForm" style="width:100%;max-width:310px;margin-top:6px;" class="stack-sm">
+                <div class="row" style="gap:6px;">
+                  <input id="inlinePwInput" type="password" class="input" style="flex:1;" value="${esc(ui.inlinePw)}" placeholder="${esc(t("insp.pwPlaceholder"))}" />
+                  <button type="submit" class="btn btn-primary">${esc(t("btn.unlock"))}</button>
+                </div>
+                <label class="row text-sec" style="font-size:11px;cursor:pointer;gap:6px;">
+                  <input id="inlinePwSave" type="checkbox" ${ui.inlinePwSave ? "checked" : ""} />
+                  ${esc(t("insp.saveToVault"))}
+                </label>
+              </form>
+            </div>
+          `;
+        } else if (!job.members.length) {
+          body = `<div class="empty-box text-mut" style="font-size:12px;">${esc(job.statusDetail)}</div>`;
+        } else {
+          const rows = job.members.filter(m => ui.showBlocked || !m.zipSlip);
+          body = `
+            <div class="stack-sm">
+              ${job.warnings.length ? `<div class="alert-warn">${job.warnings.map(w => `<div>• ${esc(w)}</div>`).join("")}</div>` : ""}
+              <div class="row-between" style="font-size:11px;">
+                <div class="row" style="gap:6px;">
+                  <span class="text-sec">${esc(t("insp.encoding"))}:</span>
+                  <select id="jobEncodingSel" class="select select-compact">
+                    ${[
+                      ["auto", t("insp.encAuto")],
+                      ["big5", t("insp.encBig5")],
+                      ["gb18030", t("insp.encGb")],
+                      ["utf-8", t("insp.encUtf8")],
+                      ["shift_jis", t("insp.encSjis")],
+                      ["cp437", t("insp.encCp437")],
+                    ].map(([v, l]) => `<option value="${v}" ${job.selectedEncoding === v ? "selected" : ""}>${esc(l)}</option>`).join("")}
+                  </select>
+                </div>
+                ${job.members.some(m => m.zipSlip) ? `
+                  <label class="row text-sec" style="cursor:pointer;gap:5px;">
+                    <input id="chkShowBlocked" type="checkbox" ${ui.showBlocked ? "checked" : ""} />
+                    ${esc(t("insp.showBlocked"))}
+                  </label>
+                ` : `<span class="text-mut">${esc(job.detectedEncoding.toUpperCase())}</span>`}
+              </div>
+              <div class="table-wrap" style="max-height:310px;overflow-y:auto;">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>${esc(t("insp.colEntry"))}</th>
+                      <th class="text-right">${esc(t("insp.colSize"))}</th>
+                      <th class="text-right">${esc(t("insp.colStatus"))}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${rows.map(m => {
+                      const blocked = (m.zipSlip && s.block_zip_slip) || m.symlink;
+                      let stHtml = `<span class="text-ok">${esc(t("insp.flagSafe"))}</span>`;
+                      if (m.symlink) stHtml = `<span class="badge b-error" style="font-size:10px;padding:1px 6px;">${esc(t("insp.flagSymlink"))}</span>`;
+                      else if (blocked) stHtml = `<span class="badge b-error" style="font-size:10px;padding:1px 6px;">${esc(t("insp.flagBlocked"))}</span>`;
+                      else if (m.risky && s.warn_executables) stHtml = `<span class="badge b-warning" style="font-size:10px;padding:1px 6px;">${esc(t("insp.flagExec"))}</span>`;
+                      else if (m.encrypted) stHtml = `<span class="text-mut">${esc(job.matchedLabel ? t("insp.flagUnlocked") : t("insp.flagEncrypted"))}</span>`;
+                      return `
+                        <tr class="${blocked ? "row-blocked" : ""}">
+                          <td class="mono break-all ${blocked ? "line-through" : ""}" style="font-size:11px;">${esc(m.name)}</td>
+                          <td class="text-right text-sec" style="white-space:nowrap;">${m.isDir ? "—" : fmtBytes(m.size)}</td>
+                          <td class="text-right" style="white-space:nowrap;">${stHtml}</td>
+                        </tr>
+                      `;
+                    }).join("")}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          `;
+        }
+      } else if (ui.inspectorTab === "nested") {
+        if (!job.nestedReports.length) {
+          body = `<div class="empty-box text-mut" style="font-size:12px;">${esc(t("insp.nestedEmpty", { depth: s.max_nested_depth }))}</div>`;
+        } else {
+          const nodes = [
+            {
+              depth: job.depth,
+              title: job.title,
+              meta: `${job.archiveFormat} · ${job.kind} (${job.parts.length})`,
+              status: job.status,
+              detail: job.outputDir || job.statusDetail,
+              key: job.matchedLabel,
+              cleaned: null,
+            },
+            ...job.nestedReports.map(r => ({
+              depth: r.depth,
+              title: r.title,
+              meta: `${r.archive_format} · ${r.kind} (${r.parts_count} ${t("queue.partsUnit")})`,
+              status: r.status === "depth_limit" ? "skipped" : r.status,
+              detail: r.output_dir || r.detail,
+              key: r.matched_password_label,
+              cleaned: r.status === "extracted" ? r.cleaned_intermediate : null,
+            })),
+          ];
+          body = `<div class="chain-list">${nodes.map((n, i) => `
+            ${i > 0 ? `<div class="chain-arrow">↓</div>` : ""}
+            <div class="chain-node">
+              <span class="depth-badge">${esc(t("insp.nestedDepth", { depth: n.depth }))}</span>
+              <div style="flex:1;min-width:0;">
+                <div class="row-between">
+                  <span class="mono" style="font-size:12px;font-weight:600;">${esc(n.title)}</span>
+                  ${badgeHtml(n.status)}
+                </div>
+                <div class="text-sec" style="font-size:11px;margin-top:2px;">
+                  ${esc(n.meta)}
+                  ${n.key ? ` · <span class="text-ok">${esc(t("queue.keyPrefix"))}: ${esc(n.key)}</span>` : ""}
+                  ${n.cleaned !== null ? ` · ${esc(n.cleaned ? t("insp.nestedCleaned") : t("insp.nestedKept"))}` : ""}
+                </div>
+                <div class="text-mut mono break-all" style="font-size:10.5px;margin-top:2px;">${esc(n.detail)}</div>
+              </div>
+            </div>
+          `).join("")}</div>`;
+        }
+      } else if (ui.inspectorTab === "parts") {
+        body = `
+          <div class="stack-sm">
+            <div class="row-between" style="font-size:11.5px;">
+              <span class="text-sec">${esc(t("insp.orderConfidence"))}: <strong class="text-pri">${esc(String(job.orderConfidence).toUpperCase())}</strong> · ${esc(t("insp.zeroCopyNote"))}</span>
+              ${job.parts.length > 1 ? `
+                <div class="row" style="gap:6px;">
+                  <button type="button" data-verify-split="${job.id}" class="btn btn-secondary btn-xs">${esc(t("btn.verifyOffsets"))}</button>
+                  <button type="button" data-solve-split="${job.id}" class="btn btn-primary btn-xs">${esc(t("btn.autoSolve"))}</button>
+                </div>
+              ` : ""}
+            </div>
+            ${job.parts.map((pt, i) => `
+              <div class="part-row">
+                <div class="row" style="min-width:0;gap:10px;">
+                  <span class="part-num">${i + 1}</span>
+                  <div style="min-width:0;">
+                    <div class="mono truncate" style="font-size:12px;font-weight:500;">${esc(pt.name)}</div>
+                    <div class="text-mut truncate" style="font-size:11px;">${fmtBytes(pt.size)} ${pt.detectedFormat ? `· ${esc(pt.detectedFormat)}` : ""} ${pt.hasEocd ? "· EOCD" : ""} ${pt.rarVol !== null ? `· RAR Vol #${pt.rarVol}` : ""}</div>
+                  </div>
+                </div>
+                ${job.parts.length > 1 ? `
+                  <div class="row" style="gap:3px;">
+                    <button type="button" data-move="${job.id}:${i}:-1" ${i === 0 ? "disabled" : ""} class="btn btn-secondary btn-xs">▲</button>
+                    <button type="button" data-move="${job.id}:${i}:1" ${i === job.parts.length - 1 ? "disabled" : ""} class="btn btn-secondary btn-xs">▼</button>
+                  </div>
+                ` : ""}
+              </div>
+            `).join("")}
+          </div>
+        `;
+      } else {
+        body = `
+          <div class="stack-sm">
+            <div class="text-sec" style="font-size:11px;">${esc(t("insp.hexInspecting", { count: (job.hex.bytes || []).length, offset: fmtHex(job.archiveOffset) }))}</div>
+            <div class="hex-box">${renderHex(job.hex, job.archiveOffset)}</div>
+            <div class="text-mut" style="font-size:11px;">${esc(t("insp.hexNote"))}</div>
+          </div>
+        `;
+      }
+
+      return `
+        <div class="insp-head">
+          <div class="row-between-top">
+            <div style="min-width:0;">
+              <div class="row-wrap" style="gap:6px;">
+                <span style="font-size:14px;font-weight:600;" class="truncate">${esc(job.title)}</span>
+                ${badgeHtml(job.status)}
+              </div>
+              <div class="text-sec truncate" style="font-size:11px;margin-top:3px;">
+                ${esc(t("insp.outputPrefix"))} → <span class="mono text-pri">${esc(job.destPreview)}</span>
+              </div>
+            </div>
+            <div class="row" style="gap:5px;flex-shrink:0;">
+              ${job.outputDir ? `<button type="button" data-open-path="${esc(job.outputDir)}" class="btn btn-secondary btn-xs">${esc(t("btn.openFolder"))}</button>` : ""}
+              ${canExtract ? `<button type="button" data-extract-to="${job.id}" class="btn btn-secondary btn-xs">${esc(t("btn.extractTo"))}</button>` : ""}
+              <button type="button" data-extract-one="${job.id}" class="btn btn-primary" ${canExtract ? "" : "disabled"}>
+                ${esc(job.status === "warning" ? t("btn.extractSafe") : (job.status === "extracted" ? t("btn.extracted") : t("btn.extract")))}
+              </button>
+            </div>
+          </div>
+          <div class="insp-tabs">
+            ${tabs.map(([id, lbl]) => `<button type="button" data-insp-tab="${id}" class="tab-btn ${ui.inspectorTab === id ? "active" : ""}">${esc(lbl)}</button>`).join("")}
+          </div>
+        </div>
+        <div class="insp-body">${body}</div>
+        <div class="insp-footer">
+          <div><div class="meta-k">${esc(t("insp.metaOffset"))}</div><div class="meta-v mono">${fmtHex(job.archiveOffset)}</div></div>
+          <div><div class="meta-k">${esc(t("insp.metaKey"))}</div><div class="meta-v truncate">${esc(job.matchedLabel || (job.status === "locked" ? t("insp.noMatch") : t("insp.noneNeeded")))}</div></div>
+          <div><div class="meta-k">${esc(t("insp.metaMotw"))}</div><div class="meta-v truncate">${esc(s.preserve_motw ? job.motwZone : t("insp.motwOff"))}</div></div>
+          <div><div class="meta-k">${esc(t("insp.metaBackend"))}</div><div class="meta-v mono">${esc(job.backend)}</div></div>
+        </div>
+      `;
+    }
+
+    function renderVault() {
+      const b = ui.boot;
+      if (b.vaultLocked) {
+        return `
+          <div class="card empty-box stack-sm" style="max-width:420px;margin:40px auto;align-items:center;">
+            <div style="font-size:15px;font-weight:600;">${esc(t("vault.unlockTitle"))}</div>
+            <div class="text-sec" style="font-size:12px;">${esc(t("vault.unlockSub"))}</div>
+            <form id="masterUnlockForm" class="row" style="width:100%;max-width:300px;margin-top:8px;">
+              <input id="masterPwInput" type="password" class="input" style="flex:1;" placeholder="${esc(t("vault.masterPlaceholder"))}" />
+              <button type="submit" class="btn btn-primary">${esc(t("btn.unlock"))}</button>
+            </form>
+          </div>
+        `;
+      }
+      const q = ui.vaultSearch.trim().toLowerCase();
+      let list = b.vault.filter(v => !q || v.label.toLowerCase().includes(q) || v.tags.some(tg => tg.toLowerCase().includes(q)));
+      if (ui.vaultSort === "priority") list = [...list].sort((x, y) => (Number(y.pinned) - Number(x.pinned)) || (y.hitCount - x.hitCount));
+      else if (ui.vaultSort === "hits") list = [...list].sort((x, y) => y.hitCount - x.hitCount);
+      else list = [...list].sort((x, y) => x.label.localeCompare(y.label));
+      const locked = b.jobs.filter(j => j.status === "locked").length;
+
+      return `
+        <div class="stack-md">
+          <div class="row-between">
+            <div>
+              <h1 style="margin:0;font-size:16px;">${esc(t("vault.title"))}</h1>
+              <p class="text-sec" style="margin:2px 0 0;font-size:12px;">${esc(t("vault.sub"))}</p>
+            </div>
+            <div class="row">
+              <button id="btnPasteForumVault" type="button" class="btn btn-secondary">${esc(t("btn.importForum"))}</button>
+              <button id="btnRetestLocked" type="button" class="btn btn-primary" ${locked ? "" : "disabled"}>${esc(t("btn.retestLocked"))} (${locked})</button>
+            </div>
+          </div>
+
+          <form id="addVaultForm" class="card vault-form">
+            <div>
+              <label for="newSecret" class="field-label">${esc(t("vault.password"))}</label>
+              <input id="newSecret" type="text" required class="input mono" style="width:100%;" />
+            </div>
+            <div>
+              <label for="newLabel" class="field-label">${esc(t("vault.label"))}</label>
+              <input id="newLabel" type="text" class="input" style="width:100%;" />
+            </div>
+            <div>
+              <label for="newTags" class="field-label">${esc(t("vault.tags"))}</label>
+              <input id="newTags" type="text" class="input" style="width:100%;" />
+            </div>
+            <div class="row">
+              <label class="row text-sec" style="font-size:12px;cursor:pointer;gap:5px;white-space:nowrap;">
+                <input id="newPin" type="checkbox" /> ${esc(t("vault.pinTop"))}
+              </label>
+              <button type="submit" class="btn btn-primary" style="flex:1;">${esc(t("btn.addKey"))}</button>
+            </div>
+          </form>
+
+          <div class="row-between">
+            <input id="vaultSearch" type="search" value="${esc(ui.vaultSearch)}" placeholder="${esc(t("vault.searchPlaceholder"))}" class="input" style="width:260px;max-width:100%;" />
+            <div class="row-wrap">
+              <label class="row text-sec" style="font-size:12px;cursor:pointer;gap:5px;">
+                <input id="vaultReveal" type="checkbox" ${ui.vaultReveal ? "checked" : ""} /> ${esc(t("vault.reveal"))}
+              </label>
+              <select id="vaultSort" class="select">
+                <option value="priority" ${ui.vaultSort === "priority" ? "selected" : ""}>${esc(t("vault.sortPriority"))}</option>
+                <option value="hits" ${ui.vaultSort === "hits" ? "selected" : ""}>${esc(t("vault.sortHits"))}</option>
+                <option value="label" ${ui.vaultSort === "label" ? "selected" : ""}>${esc(t("vault.sortLabel"))}</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="card table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>${esc(t("vault.colRank"))}</th>
+                  <th>${esc(t("vault.colLabel"))}</th>
+                  <th>${esc(t("vault.colPassword"))}</th>
+                  <th>${esc(t("vault.colTags"))}</th>
+                  <th class="text-right">${esc(t("vault.colHits"))}</th>
+                  <th class="text-right">${esc(t("vault.colActions"))}</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${list.length ? list.map((v, i) => `
+                  <tr>
+                    <td class="mono text-mut">#${i + 1}</td>
+                    <td>
+                      <div class="row" style="gap:6px;font-weight:500;">${esc(v.label)} ${v.pinned ? `<span class="tag-mini tag-child">${esc(t("vault.pinned"))}</span>` : ""}</div>
+                      <div class="text-mut" style="font-size:11px;">${esc(t("vault.lastMatched"))}: ${esc(fmtTime(v.lastUsed))}</div>
+                    </td>
+                    <td class="mono">${esc(ui.vaultReveal ? v.secret : v.masked)}</td>
+                    <td><div class="row-wrap" style="gap:4px;">${v.tags.length ? v.tags.map(tg => `<span class="tag-mini">${esc(tg)}</span>`).join("") : `<span class="text-mut">—</span>`}</div></td>
+                    <td class="text-right mono text-sec">${v.hitCount}</td>
+                    <td class="text-right" style="white-space:nowrap;">
+                      <button type="button" data-copy-pw="${v.id}" class="btn btn-secondary btn-xs">${esc(t("btn.copy"))}</button>
+                      <button type="button" data-pin-pw="${v.id}" class="btn btn-secondary btn-xs">${esc(v.pinned ? t("btn.unpin") : t("btn.pin"))}</button>
+                      <button type="button" data-del-pw="${v.id}" class="btn btn-secondary btn-xs btn-danger-text">${esc(t("btn.delete"))}</button>
+                    </td>
+                  </tr>
+                `).join("") : `<tr><td colspan="6" class="empty-box text-mut">${esc(t("vault.empty"))}</td></tr>`}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderHistory() {
+      const hList = ui.boot.history;
+      return `
+        <div class="stack-md">
+          <div class="row-between">
+            <div>
+              <h1 style="margin:0;font-size:16px;">${esc(t("history.title"))}</h1>
+              <p class="text-sec" style="margin:2px 0 0;font-size:12px;">${esc(t("history.sub"))}</p>
+            </div>
+            <button id="btnClearHist" type="button" class="btn btn-secondary" ${hList.length ? "" : "disabled"}>${esc(t("btn.clearLog"))}</button>
+          </div>
+          ${hList.length ? `<div class="stack-sm">${hList.map(h => `
+            <div class="card" style="padding:12px 14px;${h.status === "undone" ? "opacity:0.65;" : ""}">
+              <div class="row-between">
+                <div style="min-width:0;">
+                  <div class="row-wrap" style="gap:7px;">
+                    <span style="font-weight:600;">${esc(h.title)}</span>
+                    <span class="mono text-mut" style="font-size:11px;">${esc(h.disguise_label)}</span>
+                    <span class="badge ${h.status === "undone" ? "b-skipped" : "b-ready"}">${esc(h.status === "undone" ? t("history.undone") : t("history.verified"))}</span>
+                  </div>
+                  <div class="mono text-sec break-all" style="font-size:11.5px;margin-top:3px;">${esc(h.output_dir)}</div>
+                  <div class="row-wrap text-mut" style="font-size:11px;margin-top:3px;gap:12px;">
+                    <span>${esc(fmtTime(h.created_utc))}</span>
+                    <span>${esc(h.password_label || t("history.unencrypted"))}</span>
+                    ${h.nested_layers.length ? `<span class="tag-mini tag-child">${esc(t("history.nestedCount", { count: h.nested_layers.length }))}</span>` : ""}
+                    ${h.motw_preserved ? `<span>${esc(t("history.motwKept"))}</span>` : ""}
+                    ${h.blocked_count ? `<span class="text-err">${esc(t("history.blockedSkipped", { count: h.blocked_count }))}</span>` : ""}
+                    ${h.sources_recycled ? `<span>${esc(t("history.recycled"))}</span>` : ""}
+                  </div>
+                </div>
+                <div class="row">
+                  <button type="button" data-open-path="${esc(h.output_dir)}" class="btn btn-secondary btn-xs" ${h.status === "undone" ? "disabled" : ""}>${esc(t("btn.openFolder"))}</button>
+                  <button type="button" data-copy-path="${esc(h.output_dir)}" class="btn btn-secondary btn-xs">${esc(t("btn.copyPath"))}</button>
+                  <button type="button" data-undo="${h.record_id}" class="btn btn-secondary btn-xs" ${h.status === "undone" ? "disabled" : ""}>${esc(t("btn.undoExtract"))}</button>
+                </div>
+              </div>
+            </div>
+          `).join("")}</div>` : `
+            <div class="card empty-box stack-sm" style="align-items:center;">
+              <div style="font-weight:600;">${esc(t("history.emptyTitle"))}</div>
+              <div class="text-mut" style="font-size:12px;max-width:380px;">${esc(t("history.emptySub"))}</div>
+              <button type="button" data-nav="queue" class="btn btn-primary" style="margin-top:6px;">${esc(t("btn.goQueue"))}</button>
+            </div>
+          `}
+        </div>
+      `;
+    }
+
+    function sw(key, title, desc) {
+      const on = Boolean(ui.boot.settings[key]);
+      return `
+        <div class="settings-row">
+          <div style="flex:1;min-width:200px;">
+            <div class="settings-title">${esc(title)}</div>
+            <div class="settings-desc">${esc(desc)}</div>
+          </div>
+          <button type="button" role="switch" aria-checked="${on}" data-sw="${key}" class="switch ${on ? "on" : ""}">
+            <span class="switch-thumb"></span>
+          </button>
+        </div>
+      `;
+    }
+
+    function renderSettings() {
+      const b = ui.boot;
+      const s = b.settings;
+      return `
+        <div class="stack-md settings-wrap">
+          <div>
+            <h1 style="margin:0;font-size:16px;">${esc(t("settings.title"))}</h1>
+            <p class="text-sec" style="margin:2px 0 0;font-size:12px;">${esc(t("settings.sub"))}</p>
+          </div>
+
+          <div class="settings-sec-head">${esc(t("settings.secGeneral"))}</div>
+          <div class="card settings-card">
+            <div class="settings-row">
+              <div>
+                <div class="settings-title">${esc(t("settings.language"))}</div>
+                <div class="settings-desc">${esc(t("settings.languageDesc"))} · ${esc(t("settings.languageDetected", { lang: langDisplayName(b.systemLocale) }))}</div>
+              </div>
+              <select data-set="language" class="select">
+                <option value="auto" ${s.language === "auto" ? "selected" : ""}>${esc(t("app.langAuto"))} (${esc(b.systemLocale)})</option>
+                <option value="en_US" ${s.language === "en_US" ? "selected" : ""}>English (en_US)</option>
+                <option value="zh_TW" ${s.language === "zh_TW" ? "selected" : ""}>繁體中文 (zh_TW)</option>
+                <option value="zh_CN" ${s.language === "zh_CN" ? "selected" : ""}>简体中文 (zh_CN)</option>
+              </select>
+            </div>
+            <div class="settings-row">
+              <div>
+                <div class="settings-title">${esc(t("settings.outputMode"))}</div>
+                <div class="settings-desc">${esc(t("settings.outputModeDesc"))}</div>
+              </div>
+              <select data-set="output_mode" class="select">
+                <option value="sibling_smart" ${s.output_mode === "sibling_smart" ? "selected" : ""}>${esc(t("settings.outSmart"))}</option>
+                <option value="always_folder" ${s.output_mode === "always_folder" ? "selected" : ""}>${esc(t("settings.outAlways"))}</option>
+                <option value="fixed" ${s.output_mode === "fixed" ? "selected" : ""}>${esc(t("settings.outFixed"))}</option>
+              </select>
+            </div>
+            ${s.output_mode === "fixed" ? `
+              <div class="settings-row">
+                <div class="settings-title">${esc(t("settings.fixedDir"))}</div>
+                <div class="row">
+                  <input data-set="fixed_output_dir" type="text" class="input mono" style="width:260px;" value="${esc(s.fixed_output_dir)}" />
+                  <button type="button" data-pick-dir="fixed_output_dir" class="btn btn-secondary">${esc(t("btn.browse"))}</button>
+                </div>
+              </div>
+            ` : ""}
+            <div class="settings-row">
+              <div>
+                <div class="settings-title">${esc(t("settings.defaultEnc"))}</div>
+                <div class="settings-desc">${esc(t("settings.defaultEncDesc"))}</div>
+              </div>
+              <select data-set="default_encoding" class="select">
+                ${[["auto", t("insp.encAuto")], ["big5", t("insp.encBig5")], ["gb18030", t("insp.encGb")], ["utf-8", t("insp.encUtf8")], ["shift_jis", t("insp.encSjis")]].map(([v, l]) => `<option value="${v}" ${s.default_encoding === v ? "selected" : ""}>${esc(l)}</option>`).join("")}
+              </select>
+            </div>
+            <div class="settings-row">
+              <div style="flex:1;min-width:200px;">
+                <div class="settings-title">${esc(t("settings.sevenZipPath"))}</div>
+                <div class="settings-desc">${esc(t("settings.sevenZipDesc"))}</div>
+              </div>
+              <div class="row">
+                <input data-set="seven_zip_path" type="text" class="input mono" style="width:240px;" value="${esc(s.seven_zip_path || b.sevenZipPath)}" placeholder="C:\\Program Files\\7-Zip\\7z.exe" />
+                <button id="btnPick7z" type="button" class="btn btn-secondary">${esc(t("btn.browse"))}</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="settings-sec-head">${esc(t("settings.secNested"))}</div>
+          <div class="card settings-card">
+            <div class="settings-row">
+              <div>
+                <div class="settings-title">${esc(t("settings.polyScan"))}</div>
+                <div class="settings-desc">${esc(t("settings.polyScanDesc"))}</div>
+              </div>
+              <select data-set-num="max_polyglot_scan_mb" class="select">
+                ${[2, 4, 8, 16, 32].map(mb => `<option value="${mb}" ${s.max_polyglot_scan_mb === mb ? "selected" : ""}>${mb} MB</option>`).join("")}
+              </select>
+            </div>
+            ${sw("extract_nested", t("settings.extractNested"), t("settings.extractNestedDesc"))}
+            <div class="settings-row">
+              <div>
+                <div class="settings-title">${esc(t("settings.maxDepth"))}: <span class="mono">${s.max_nested_depth}</span></div>
+                <div class="settings-desc">${esc(t("settings.maxDepthDesc"))}</div>
+              </div>
+              <input data-set-num="max_nested_depth" type="range" min="1" max="8" value="${s.max_nested_depth}" style="width:160px;" />
+            </div>
+            ${sw("cleanup_intermediate_nested", t("settings.cleanupNested"), t("settings.cleanupNestedDesc"))}
+            ${sw("auto_extract_safe", t("settings.autoExtract"), t("settings.autoExtractDesc"))}
+            ${sw("recycle_sources", t("settings.recycleSources"), t("settings.recycleSourcesDesc"))}
+            ${sw("watch_enabled", t("settings.watchEnabled"), t("settings.watchEnabledDesc"))}
+            ${s.watch_enabled ? `
+              <div class="settings-row">
+                <div class="settings-title">${esc(t("settings.watchDir"))}</div>
+                <div class="row">
+                  <input data-set="watch_dir" type="text" class="input mono" style="width:260px;" value="${esc(s.watch_dir)}" />
+                  <button type="button" data-pick-dir="watch_dir" class="btn btn-secondary">${esc(t("btn.browse"))}</button>
+                </div>
+              </div>
+            ` : ""}
+          </div>
+
+          <div class="settings-sec-head">${esc(t("settings.secSecurity"))}</div>
+          <div class="card settings-card">
+            ${sw("block_zip_slip", t("settings.blockZipSlip"), t("settings.blockZipSlipDesc"))}
+            ${sw("warn_executables", t("settings.warnExec"), t("settings.warnExecDesc"))}
+            ${sw("preserve_motw", t("settings.preserveMotw"), t("settings.preserveMotwDesc"))}
+            <div class="settings-row">
+              <div>
+                <div class="settings-title">${esc(t("settings.bombRatio"))}: <span class="mono">${s.max_compression_ratio}×</span></div>
+                <div class="settings-desc">${esc(t("settings.bombRatioDesc"))}</div>
+              </div>
+              <input data-set-num="max_compression_ratio" type="range" min="20" max="500" step="10" value="${s.max_compression_ratio}" style="width:160px;" />
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderMain() {
+      const el = document.getElementById("mainPane");
+      if (ui.activeTab === "queue") el.innerHTML = renderQueue();
+      else if (ui.activeTab === "vault") el.innerHTML = renderVault();
+      else if (ui.activeTab === "history") el.innerHTML = renderHistory();
+      else el.innerHTML = renderSettings();
+      bindMainEvents();
+    }
+
+    function renderAll() {
+      renderChrome();
+      renderNav();
+      renderMain();
+    }
+
+    function openForumModal() {
+      document.getElementById("modalForumTitle").textContent = t("modal.forumTitle");
+      document.getElementById("modalForumSub").textContent = t("modal.forumSub");
+      document.getElementById("modalPostLabel").textContent = t("modal.postLabel");
+      document.getElementById("forumInput").placeholder = t("modal.postPlaceholder");
+      document.getElementById("modalSaveChecked").textContent = t("modal.saveChecked");
+      document.getElementById("btnCancelForum").textContent = t("btn.cancel");
+      document.getElementById("btnApplyForum").textContent = t("modal.applyBtn");
+      document.getElementById("forumModal").classList.remove("hidden");
+      updateForumPreview();
+      document.getElementById("forumInput").focus();
+    }
+
+    function closeForumModal() {
+      document.getElementById("forumModal").classList.add("hidden");
+    }
+
+    async function updateForumPreview() {
+      const val = document.getElementById("forumInput").value;
+      const tokens = api() ? await api().parse_forum_text(val) : [];
+      document.getElementById("btnApplyForum").disabled = tokens.length === 0;
+      const box = document.getElementById("forumPreview");
+      box.innerHTML = tokens.length
+        ? `<div class="text-sec" style="margin-bottom:6px;font-weight:500;">${esc(t("modal.foundTokens", { count: tokens.length }))}</div><div class="row-wrap" style="gap:5px;">${tokens.map(tok => `<span class="badge b-extracting mono">${esc(tok)}</span>`).join("")}</div>`
+        : `<span class="text-mut">${esc(t("modal.noTokens"))}</span>`;
+    }
+
+    function bindMainEvents() {
+      const bind = (id, ev, fn) => { const el = document.getElementById(id); if (el) el.addEventListener(ev, fn); };
+      document.querySelectorAll("#mainPane [data-nav]").forEach(btn => btn.addEventListener("click", () => { ui.activeTab = btn.dataset.nav; renderAll(); }));
+
+      bind("btnBrowseFiles", "click", async () => {
+        const res = await api().browse_files();
+        if (res.state) applyState(res.state);
+        if (res.added_ids.length) toast(res.duplicates ? t("toast.queuedDupes", { count: res.added_ids.length, dupes: res.duplicates }) : t("toast.queued", { count: res.added_ids.length }), "success");
+      });
+      bind("btnBrowseFolder", "click", async () => {
+        const res = await api().browse_folder();
+        if (res.state) applyState(res.state);
+        if (res.added_ids.length) toast(t("toast.queued", { count: res.added_ids.length }), "success");
+      });
+      bind("btnPasteForum", "click", openForumModal);
+      bind("btnPasteForumVault", "click", openForumModal);
+      bind("btnClearQueue", "click", async () => { ui.selectedJobId = null; applyState(await api().clear_queue()); });
+      bind("btnExtractAll", "click", async () => {
+        const ids = ui.boot.jobs.filter(j => j.status === "ready").map(j => j.id);
+        if (!ids.length) { toast(t("toast.noReady"), "warn"); return; }
+        await api().extract_jobs_async(ids, false);
+        await refreshState();
+      });
+
+      document.querySelectorAll("[data-filter]").forEach(b => b.addEventListener("click", () => { ui.filter = b.dataset.filter; renderMain(); }));
+      document.querySelectorAll("[data-select-job]").forEach(card => card.addEventListener("click", e => {
+        if (e.target.closest("[data-remove-job]")) return;
+        ui.selectedJobId = card.dataset.selectJob;
+        const job = ui.boot.jobs.find(j => j.id === ui.selectedJobId);
+        if (job && job.status === "needs_order") ui.inspectorTab = "parts";
+        renderMain();
+      }));
+      document.querySelectorAll("[data-remove-job]").forEach(b => b.addEventListener("click", async e => {
+        e.stopPropagation();
+        applyState(await api().remove_job(b.dataset.removeJob));
+      }));
+      document.querySelectorAll("[data-insp-tab]").forEach(b => b.addEventListener("click", () => { ui.inspectorTab = b.dataset.inspTab; renderMain(); }));
+      document.querySelectorAll("[data-extract-one]").forEach(b => b.addEventListener("click", async () => {
+        await api().extract_jobs_async([b.dataset.extractOne], false);
+        await refreshState();
+      }));
+      document.querySelectorAll("[data-extract-to]").forEach(b => b.addEventListener("click", async () => {
+        await api().extract_jobs_async([b.dataset.extractTo], true);
+        await refreshState();
+      }));
+      document.querySelectorAll("[data-open-path]").forEach(b => b.addEventListener("click", () => api().open_path(b.dataset.openPath)));
+      document.querySelectorAll("[data-copy-path]").forEach(b => b.addEventListener("click", () => copyText(b.dataset.copyPath)));
+      document.querySelectorAll("[data-move]").forEach(b => b.addEventListener("click", async () => {
+        const [jid, idx, delta] = b.dataset.move.split(":");
+        applyState(await api().move_split_part(jid, Number(idx), Number(delta)));
+      }));
+      document.querySelectorAll("[data-verify-split]").forEach(b => b.addEventListener("click", async () => {
+        const res = await api().verify_split_order(b.dataset.verifySplit, false);
+        applyState(res.state);
+        toast(res.ok ? t("toast.orderOk") : t("toast.orderFail"), res.ok ? "success" : "warn");
+      }));
+      document.querySelectorAll("[data-solve-split]").forEach(b => b.addEventListener("click", async () => {
+        const res = await api().verify_split_order(b.dataset.solveSplit, true);
+        applyState(res.state);
+        toast(res.ok ? t("toast.orderOk") : t("toast.orderFail"), res.ok ? "success" : "warn");
+      }));
+
+      bind("jobEncodingSel", "change", async e => applyState(await api().set_job_encoding(ui.selectedJobId, e.target.value)));
+      bind("chkShowBlocked", "change", e => { ui.showBlocked = e.target.checked; renderMain(); });
+      bind("inlineUnlockForm", "submit", async e => {
+        e.preventDefault();
+        const pw = document.getElementById("inlinePwInput").value;
+        const save = document.getElementById("inlinePwSave").checked;
+        ui.inlinePwSave = save;
+        const res = await api().try_job_password(ui.selectedJobId, pw, save);
+        ui.inlinePw = res.ok ? "" : pw;
+        applyState(res.state);
+        toast(res.ok ? t("toast.pwUnlocked", { count: 1 }) : t("toast.pwWrong"), res.ok ? "success" : "warn");
+      });
+
+      // Vault
+      bind("masterUnlockForm", "submit", async e => {
+        e.preventDefault();
+        const res = await api().unlock_vault(document.getElementById("masterPwInput").value, ui.vaultReveal);
+        applyState(res.state);
+        toast(res.ok ? t("toast.pwUnlocked", { count: res.unlocked }) : t("toast.pwWrong"), res.ok ? "success" : "warn");
+      });
+      bind("addVaultForm", "submit", async e => {
+        e.preventDefault();
+        const res = await api().add_password(
+          document.getElementById("newSecret").value,
+          document.getElementById("newLabel").value,
+          document.getElementById("newTags").value,
+          document.getElementById("newPin").checked,
+          ui.vaultReveal
+        );
+        applyState(res.state);
+        toast(res.unlocked ? t("toast.pwUnlocked", { count: res.unlocked }) : t("toast.pwSaved"), "success");
+      });
+      bind("btnRetestLocked", "click", async () => {
+        const res = await api().retest_locked_jobs();
+        applyState(res.state);
+        toast(t("toast.pwUnlocked", { count: res.unlocked }), res.unlocked ? "success" : "info");
+      });
+      bind("vaultSearch", "input", e => {
+        const pos = e.target.selectionStart;
+        ui.vaultSearch = e.target.value;
+        renderMain();
+        const nxt = document.getElementById("vaultSearch");
+        if (nxt) { nxt.focus(); nxt.setSelectionRange(pos, pos); }
+      });
+      bind("vaultReveal", "change", async e => { ui.vaultReveal = e.target.checked; await refreshState(); });
+      bind("vaultSort", "change", e => { ui.vaultSort = e.target.value; renderMain(); });
+      document.querySelectorAll("[data-copy-pw]").forEach(b => b.addEventListener("click", async () => copyText(await api().get_password_secret(b.dataset.copyPw))));
+      document.querySelectorAll("[data-pin-pw]").forEach(b => b.addEventListener("click", async () => applyState(await api().toggle_pin_password(b.dataset.pinPw, ui.vaultReveal))));
+      document.querySelectorAll("[data-del-pw]").forEach(b => b.addEventListener("click", async () => {
+        applyState(await api().delete_password(b.dataset.delPw, ui.vaultReveal));
+        toast(t("toast.pwRemoved"));
+      }));
+
+      // History
+      bind("btnClearHist", "click", async () => applyState(await api().clear_history()));
+      document.querySelectorAll("[data-undo]").forEach(b => b.addEventListener("click", async () => {
+        const res = await api().undo_history(b.dataset.undo);
+        applyState(res.state);
+        if (res.ok) toast(t("toast.undone", { title: res.title }));
+      }));
+
+      // Settings
+      document.querySelectorAll("[data-sw]").forEach(b => b.addEventListener("click", async () => {
+        const k = b.dataset.sw;
+        const res = await api().update_settings({ [k]: !ui.boot.settings[k] });
+        applyState(res.state);
+      }));
+      document.querySelectorAll("[data-set]").forEach(el => el.addEventListener("change", async () => {
+        const res = await api().update_settings({ [el.dataset.set]: el.value });
+        applyState(res.state);
+      }));
+      document.querySelectorAll("[data-set-num]").forEach(el => el.addEventListener("change", async () => {
+        const res = await api().update_settings({ [el.dataset.setNum]: Number(el.value) });
+        applyState(res.state);
+      }));
+      document.querySelectorAll("[data-pick-dir]").forEach(b => b.addEventListener("click", async () => {
+        const res = await api().pick_directory(b.dataset.pickDir);
+        if (res.state) applyState(res.state);
+      }));
+      bind("btnPick7z", "click", async () => {
+        const res = await api().pick_seven_zip();
+        if (res.state) applyState(res.state);
+      });
+    }
+
+    // Drop overlay guard (auto-clears on drop capture, dragend, blur, click, Escape, or inactivity)
+    let dragDepth = 0;
+    let dropWatchTimer = null;
+    function showDropOverlay() {
+      const ov = document.getElementById("globalDropOverlay");
+      if (ov) ov.classList.remove("hidden");
+      clearTimeout(dropWatchTimer);
+      dropWatchTimer = setTimeout(hideDropOverlay, 450);
+    }
+    function hideDropOverlay() {
+      dragDepth = 0;
+      clearTimeout(dropWatchTimer);
+      dropWatchTimer = null;
+      const ov = document.getElementById("globalDropOverlay");
+      if (ov) ov.classList.add("hidden");
+    }
+
+    // Backend push events
+    window.__unveilEvent = async (event, payload) => {
+      if (event === "show_drop_overlay") {
+        showDropOverlay();
+        return;
+      }
+      if (event === "hide_drop_overlay") {
+        hideDropOverlay();
+        return;
+      }
+      if (event === "drop_error") {
+        hideDropOverlay();
+        if (payload && payload.message) toast(payload.message, "error");
+        return;
+      }
+      if (event === "job_progress") {
+        const bar = document.querySelector(`[data-prog="${payload.jobId}"]`);
+        if (bar) bar.style.width = `${payload.progress}%`;
+        return;
+      }
+      if (event === "state_changed") hideDropOverlay();
+      await refreshState();
+      if (event === "state_changed" && payload && payload.added) {
+        toast(payload.dupes ? t("toast.queuedDupes", { count: payload.added, dupes: payload.dupes }) : t("toast.queued", { count: payload.added }), "success");
+      } else if (event === "extraction_finished" && payload) {
+        if (payload.errors && payload.errors.length) toast(payload.errors[0], "error");
+        else if (payload.followups) toast(t("toast.extractedFollowup", { count: payload.extracted, followups: payload.followups }), "warn");
+        else if (payload.extracted) toast(t("toast.extracted", { count: payload.extracted }), "success");
+      }
+    };
+
+    // Chrome listeners
+    ["desktopNav", "mobileNav"].forEach(id => {
+      document.getElementById(id).addEventListener("click", e => {
+        const btn = e.target.closest("[data-nav]");
+        if (btn) { ui.activeTab = btn.dataset.nav; renderAll(); }
+      });
+    });
+    document.getElementById("titleLangSelect").addEventListener("change", async e => {
+      const res = await api().update_settings({ language: e.target.value });
+      applyState(res.state);
+    });
+    document.getElementById("btnToggleTheme").addEventListener("click", async () => {
+      const next = ui.boot.settings.theme === "dark" ? "light" : "dark";
+      const res = await api().update_settings({ theme: next });
+      applyState(res.state);
+    });
+    let orbBusy = false;
+    async function setMiniOrbMode(enabled) {
+      if (orbBusy || !api()) return;
+      orbBusy = true;
+      hideDropOverlay();
+      if (ui.boot) {
+        ui.boot.miniOrb = Boolean(enabled);
+        renderChrome();
+      }
+      try {
+        const res = await api().toggle_mini_orb(Boolean(enabled), ui.vaultReveal);
+        if (res && res.state) applyState(res.state);
+      } catch (_e) {
+        await refreshState();
+      } finally {
+        orbBusy = false;
+      }
+    }
+    document.getElementById("btnToggleOrb").addEventListener("click", () => setMiniOrbMode(true));
+    document.getElementById("orbExpandBtn").addEventListener("click", () => setMiniOrbMode(false));
+    document.getElementById("orbShell").addEventListener("dblclick", e => {
+      if (!e.target.closest("button")) setMiniOrbMode(false);
+    });
+    document.getElementById("orbBrowseBtn").addEventListener("click", async () => {
+      const res = await api().browse_files();
+      if (res.state) applyState(res.state);
+    });
+    document.getElementById("orbExtractBtn").addEventListener("click", async () => {
+      const ids = ui.boot.jobs.filter(j => j.status === "ready").map(j => j.id);
+      if (ids.length) await api().extract_jobs_async(ids, false);
+    });
+
+    document.getElementById("btnCloseForum").addEventListener("click", closeForumModal);
+    document.getElementById("btnCancelForum").addEventListener("click", closeForumModal);
+    document.getElementById("forumInput").addEventListener("input", updateForumPreview);
+    document.getElementById("btnApplyForum").addEventListener("click", async () => {
+      const txt = document.getElementById("forumInput").value;
+      const save = document.getElementById("forumSaveCheck").checked;
+      const res = await api().apply_forum_text(txt, save);
+      closeForumModal();
+      applyState(res.state);
+      toast(res.unlocked ? t("toast.pwUnlocked", { count: res.unlocked }) : t("toast.pwSaved"), "success");
+    });
+
+    function hasFileDrag(e) {
+      const types = e.dataTransfer && e.dataTransfer.types ? Array.from(e.dataTransfer.types) : [];
+      return types.includes("Files") || types.includes("application/x-moz-file");
+    }
+    window.addEventListener("dragenter", e => {
+      if (hasFileDrag(e)) {
+        dragDepth++;
+        showDropOverlay();
+      }
+    }, true);
+    window.addEventListener("dragover", e => {
+      if (hasFileDrag(e)) {
+        e.preventDefault();
+        showDropOverlay();
+      }
+    }, true);
+    window.addEventListener("dragleave", e => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0 || (e.clientX <= 0 && e.clientY <= 0)) hideDropOverlay();
+    }, true);
+    // Capture-phase listeners guarantee dismissal even if another handler calls stopPropagation()
+    window.addEventListener("drop", e => {
+      e.preventDefault();
+      hideDropOverlay();
+    }, true);
+    document.addEventListener("drop", hideDropOverlay, true);
+    window.addEventListener("dragend", hideDropOverlay, true);
+    window.addEventListener("blur", hideDropOverlay);
+    window.addEventListener("pointerdown", hideDropOverlay, true);
+    document.addEventListener("visibilitychange", () => { if (document.hidden) hideDropOverlay(); });
+    window.addEventListener("keydown", e => {
+      if (e.key === "Escape") {
+        hideDropOverlay();
+        closeForumModal();
+        if (ui.boot && ui.boot.miniOrb) setMiniOrbMode(false);
+      }
+    });
+
+    window.addEventListener("pywebviewready", refreshState);
+    if (window.pywebview && window.pywebview.api) refreshState();
+  </script>
+</body>
+</html>

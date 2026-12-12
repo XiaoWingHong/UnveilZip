@@ -1,0 +1,61 @@
+name: Bug report
+description: Report a crash, UI problem, or archive detection failure.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        Please do **not** attach private, copyrighted, or sensitive archives, or include real extraction passwords.
+        A minimal synthetic test archive created with dummy bytes helps us reproduce issues quickly.
+  - type: input
+    id: version
+    attributes:
+      label: UnveilZip version
+      placeholder: e.g. v2.0.0
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Windows version & display scaling
+      placeholder: e.g. Windows 11 24H2 x64, 150% DPI
+    validations:
+      required: true
+  - type: dropdown
+    id: archive_type
+    attributes:
+      label: Archive type (if applicable)
+      options:
+        - Not archive-related (UI / window / settings)
+        - Single masked file (fake extension)
+        - Polyglot image/video/PDF + archive
+        - Missing PK prefix ZIP
+        - Raw split archive (.001 / renamed chunks)
+        - Native spanned ZIP (PK\x07\x08 / .z01)
+        - 7z (built-in engine)
+        - 7z / RAR4 / RAR5 (external 7z.exe)
+        - Nested multi-layer archive
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Launch UnveilZip.exe
+        2. Drop ...
+        3. Click ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Additional details
+      description: Optional output from `UnveilZip.exe --inspect-only <file>` (with personal paths redacted), screenshots, or external 7-Zip version.

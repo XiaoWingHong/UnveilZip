@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64 (MSVC)
+            os: windows-latest
+            run_asset_checks: false
+            build_release: true
+          - name: Linux x64 (Headless Core)
+            os: ubuntu-latest
+            run_asset_checks: true
+            build_release: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Run test suite
+        run: cargo test --locked
+
+      - name: Verify embedded UI syntax and i18n key parity
+        if: matrix.run_asset_checks
+        run: |
+          python3 - << 'EOF'
+          import json, re, subprocess
+          from pathlib import Path
+
+          i18n = json.loads(Path("assets/i18n.json").read_text(encoding="utf-8"))
+          locales = ["en_US", "zh_CN", "zh_TW"]
+          assert set(i18n.keys()) == set(locales), f"Unexpected locales: {list(i18n.keys())}"
+          base = set(i18n["en_US"].keys())
+          for loc in locales[1:]:
+              cur = set(i18n[loc].keys())
+              assert cur == base, f"{loc} diff: missing={base - cur}, extra={cur - base}"
+
+          html = Path("assets/index.html").read_text(encoding="utf-8")
+          scripts = "\n".join(re.findall(r"<script[^>]*>(.*?)</script>", html, re.S))
+          tmp = Path("/tmp/unveilzip_ui_check.js")
+          tmp.write_text(scripts, encoding="utf-8")
+          subprocess.run(["node", "--check", str(tmp)], check=True)
+          print(f"Verified {len(base)} i18n keys across {len(locales)} locales and inline JS syntax.")
+          EOF
+
+      - name: Build static-CRT Windows release executable
+        if: matrix.build_release
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Upload CI Windows build artifact
+        if: matrix.build_release
+        uses: actions/upload-artifact@v4
+        with:
+          name: UnveilZip-ci-windows-x64
+          path: target/x86_64-pc-windows-msvc/release/unveilzip.exe
+          retention-days: 14

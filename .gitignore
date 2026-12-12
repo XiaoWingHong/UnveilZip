@@ -1,0 +1,31 @@
+# Rust build artifacts (Cargo.lock is intentionally tracked for reproducible binary builds)
+/target/
+**/*.rs.bk
+*.pdb
+
+# Release packaging output
+/dist/
+*.exe
+*.zip
+*.7z
+*.tmp
+
+# Local WebView2 profile directory if launched in dev mode
+*.WebView2/
+
+# Editors and IDEs
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
+*.swp
+*.swo
+*~
+
+# OS metadata
+.DS_Store
+._*
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+desktop.ini
