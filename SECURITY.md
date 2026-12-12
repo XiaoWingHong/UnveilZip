@@ -12,7 +12,7 @@
 UnveilZip parses untrusted binary archives downloaded from the internet, so parser safety and extraction isolation are treated seriously.
 
 Please report suspected vulnerabilities privately using **GitHub Security Advisories**:
-`https://github.com/your-username/unveilzip/security/advisories/new`
+`https://github.com/XiaoWingHong/unveilzip/security/advisories/new`
 
 Include:
 - Affected UnveilZip version and Windows build.
