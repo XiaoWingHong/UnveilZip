@@ -4,7 +4,7 @@ All notable changes to **UnveilZip** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.0.0] - 2026-12-12
+## [0.1.0] - 2026-12-13
 
 ### Added
 - Complete native Rust rewrite (`tao` + `wry` over Edge WebView2) compiled as a standalone static-CRT Windows x64 GUI executable (`UnveilZip.exe`, no Python or VC++ Redistributable required).
@@ -26,16 +26,3 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Long-path normalization on Windows:** Qualified relative paths and normalized forward slashes to backslashes before applying the `\\?\` verbatim prefix.
 - **Stale UI copy:** Updated localized `history.sub` and `settings.sevenZipDesc` strings across `en_US`, `zh_CN`, and `zh_TW` to reflect JSON profile persistence and built-in 7z support.
 - **IPC hardening:** Replaced string address parsing with `SocketAddr::from` and compared single-instance tokens in constant time; zeroized vault key material on drop.
-
-## [1.0.1] - 2026-12-12 (Legacy Python Edition)
-
-### Fixed
-- Resolved WinForms/WebView2 deadlock when clicking Mini Drop Orb by switching to asynchronous `SetWindowPos` (`SWP_ASYNCWINDOWPOS`) on a deferred daemon thread and queuing JS event emission.
-- Resolved stuck drop overlay by setting `stop_propagation=False` on the document drop listener, offloading enqueueing to a background thread, and adding capture-phase and watchdog dismissal guards.
-
-## [1.0.0] - 2026-12-12 (Legacy Python Edition)
-
-### Added
-- Offline Fluent-style WebView2 UI with Queue, Password Vault, Undo History, and Settings views.
-- Unified recursive cross-format nested extraction (including `7z → 3 ZIP splits`) with intermediate cleanup and follow-up queueing for locked layers.
-- Automatic Windows UI language detection for `en_US`, `zh_CN`, and `zh_TW` (including `zh-HK` and `zh-MO` → `zh_TW`).
