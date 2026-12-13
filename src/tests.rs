@@ -1228,6 +1228,46 @@ fn test_27_password_probe_skips_empty_encrypted_member() {
 }
 
 #[test]
+fn test_35_empty_aes_zip_with_only_zero_byte_member_extracts() {
+    let tmp = TempDir::new("empty_aes_only");
+    let data_dir = tmp.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    {
+        let mut vault = PasswordVault::open(&data_dir.join("vault.json"));
+        assert!(vault.add("wrongpw", "note", vec![], false));
+    }
+    let zip_bytes = make_zip_bytes(&[("empty.txt", b"")], Some("123"), true);
+    let path = tmp.join("locked.zip");
+    fs::write(&path, zip_bytes).unwrap();
+    let bridge = AppBridge::new(&data_dir);
+    let (ids, _) = bridge.enqueue_paths(&[path], false);
+    let out = tmp.join("out");
+
+    let st = bridge.get_bootstrap_state(false);
+    assert_eq!(st["jobs"][0]["status"], "locked");
+    let job_id = st["jobs"][0]["id"].as_str().unwrap().to_string();
+    let (_ok, _, _errs) = bridge.extract_jobs_sync(&ids, Some(&out));
+    assert!(!out.join("locked/empty.txt").exists());
+
+    let (wrong, _) = bridge.try_job_password(&job_id, "nope", false);
+    assert!(!wrong);
+    let (ok_w, _, _) = bridge.extract_jobs_sync(std::slice::from_ref(&job_id), Some(&out));
+    assert_eq!(ok_w, 0);
+    assert!(!out.join("locked/empty.txt").exists());
+
+    let (right, st2) = bridge.try_job_password(&job_id, "123", false);
+    assert!(right);
+    assert_eq!(st2["jobs"][0]["status"], "ready");
+    let (ok2, _, errs2) = bridge.extract_jobs_sync(&[job_id], Some(&out));
+    assert_eq!(ok2, 1, "errs2={errs2:?}");
+    let st3 = bridge.get_bootstrap_state(false);
+    let out_dir = PathBuf::from(st3["jobs"][0]["outputDir"].as_str().unwrap());
+    let extracted = out_dir.join("empty.txt");
+    assert!(extracted.exists(), "missing {extracted:?}");
+    assert_eq!(fs::metadata(&extracted).unwrap().len(), 0);
+}
+
+#[test]
 fn test_28_redrop_complete_set_removes_incomplete_card() {
     let tmp = TempDir::new("redrop");
     let zip_bytes = make_zip_bytes(&[("note.txt", b"hello split")], None, true);

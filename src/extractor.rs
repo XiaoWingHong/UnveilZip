@@ -445,6 +445,7 @@ pub fn inspect_job(
         let mut header_starts = Vec::with_capacity(archive.len());
         let mut members = Vec::with_capacity(archive.len());
         let mut smallest_enc: Option<(usize, u64)> = None;
+        let mut fallback_empty_enc: Option<(usize, bool)> = None;
 
         for i in 0..archive.len() {
             let Ok(raw_f) = archive.by_index_raw(i) else {
@@ -468,11 +469,18 @@ pub fn inspect_job(
             let comp = raw_f.compressed_size();
             header_starts.push(raw_f.header_start());
 
-            if is_encrypted && !is_dir && uncomp > 0 {
-                match smallest_enc {
-                    None => smallest_enc = Some((i, uncomp)),
-                    Some((_, best_sz)) if uncomp < best_sz => smallest_enc = Some((i, uncomp)),
-                    _ => {}
+            if is_encrypted && !is_dir {
+                if uncomp > 0 {
+                    match smallest_enc {
+                        None => smallest_enc = Some((i, uncomp)),
+                        Some((_, best_sz)) if uncomp < best_sz => smallest_enc = Some((i, uncomp)),
+                        _ => {}
+                    }
+                } else if fallback_empty_enc
+                    .map(|(_, aes)| !aes && is_aes)
+                    .unwrap_or(true)
+                {
+                    fallback_empty_enc = Some((i, is_aes));
                 }
             }
             members.push(ArchiveMember {
@@ -521,7 +529,8 @@ pub fn inspect_job(
         apply_encoding_to_job(job, &sel, settings);
         refresh_job_warnings(job, settings);
 
-        if let Some((enc_idx, enc_sz)) = smallest_enc {
+        let probe_enc = smallest_enc.or_else(|| fallback_empty_enc.map(|(i, _)| (i, 0)));
+        if let Some((enc_idx, enc_sz)) = probe_enc {
             let mut matched = None;
             for (pw, label) in &candidates {
                 if verify_zip_password(job, enc_idx, enc_sz, pw) {
