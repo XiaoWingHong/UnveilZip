@@ -169,13 +169,14 @@ fn build_members_from_reader<R: Read + Seek>(
     settings: &EngineSettings,
 ) -> Vec<ArchiveMember> {
     let mut out = Vec::new();
-    for entry in &reader.archive().files {
+    for (index, entry) in reader.archive().files.iter().enumerate() {
         if entry.is_anti_item {
             continue;
         }
         let name = entry.name().to_string();
         let (_, is_zip_slip, is_risky) = sanitize_member_relpath(&name, settings.block_zip_slip);
         out.push(ArchiveMember {
+            entry_index: index,
             raw_name_bytes: name.as_bytes().to_vec(),
             display_name: name.clone(),
             utf8_flag: true,
@@ -545,6 +546,7 @@ fn parse_7z_slt(stdout: &str, settings: &EngineSettings) -> Vec<ArchiveMember> {
         if *has && !path.is_empty() {
             let (_, is_zip_slip, is_risky) = sanitize_member_relpath(path, settings.block_zip_slip);
             members.push(ArchiveMember {
+                entry_index: members.len(),
                 raw_name_bytes: path.as_bytes().to_vec(),
                 display_name: path.clone(),
                 utf8_flag: true,

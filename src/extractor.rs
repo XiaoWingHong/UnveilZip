@@ -1,5 +1,8 @@
 use crate::grouper::group_paths_into_jobs;
-use crate::models::{ArchiveJob, ArchiveMember, EngineSettings, NestedLayerReport};
+use crate::models::{
+    ui_error_from_engine, ui_msg, ArchiveJob, ArchiveMember, EngineSettings, NestedLayerReport,
+    PW_OUTER, PW_SAVED,
+};
 use crate::sevenz::{
     extract_7z_builtin, extract_with_external_7z, find_seven_zip, inspect_7z_builtin,
     inspect_with_external_7z, is_risky_filename, sanitize_member_relpath, Builtin7zInspect,
@@ -185,6 +188,31 @@ pub fn apply_encoding_to_job(job: &mut ArchiveJob, encoding: &str, settings: &En
         m.is_zip_slip = zip_slip;
         m.is_risky_ext = risky || is_risky_filename(&m.display_name);
     }
+    refresh_job_warnings(job, settings);
+    if matches!(job.status.as_str(), "ready" | "warning") {
+        job.status = if job.warning_messages.is_empty() {
+            "ready".to_string()
+        } else {
+            "warning".to_string()
+        };
+    }
+}
+
+fn blank_member(index: usize) -> ArchiveMember {
+    ArchiveMember {
+        entry_index: index,
+        raw_name_bytes: Vec::new(),
+        display_name: String::new(),
+        utf8_flag: true,
+        compressed_size: 0,
+        uncompressed_size: 0,
+        is_dir: true,
+        is_encrypted: false,
+        is_aes: false,
+        is_zip_slip: false,
+        is_risky_ext: false,
+        is_symlink: false,
+    }
 }
 
 fn open_job_zip_stream(job: &ArchiveJob) -> io::Result<VirtualSplitStream> {
@@ -260,40 +288,69 @@ fn verify_zip_password(
     }
 }
 
-fn refresh_job_warnings(job: &mut ArchiveJob, settings: &EngineSettings) {
+fn format_ratio(ratio: f64) -> String {
+    if (ratio - ratio.round()).abs() < 0.05 {
+        format!("{}", ratio.round() as i64)
+    } else {
+        format!("{ratio:.1}")
+    }
+}
+
+pub fn refresh_job_warnings(job: &mut ArchiveJob, settings: &EngineSettings) {
     let mut warnings = Vec::new();
     let slip_count = job.members.iter().filter(|m| m.is_zip_slip).count();
     let sym_count = job.members.iter().filter(|m| m.is_symlink).count();
     let exec_count = job.members.iter().filter(|m| m.is_risky_ext).count();
     if slip_count > 0 {
-        warnings.push(format!(
-            "Blocked {slip_count} path-traversal (Zip Slip) entry/entries."
-        ));
+        let key = if settings.block_zip_slip {
+            "warn.zipSlipBlocked"
+        } else {
+            "warn.zipSlipSanitized"
+        };
+        warnings.push(ui_msg(key).var("count", slip_count));
     }
     if sym_count > 0 {
-        warnings.push(format!(
-            "Skipped {sym_count} symbolic link entry/entries for safety."
-        ));
+        warnings.push(ui_msg("warn.symlinksSkipped").var("count", sym_count));
     }
     if exec_count > 0 && settings.warn_executables {
-        warnings.push(format!(
-            "Contains {exec_count} executable or script file(s) (.exe/.bat/.ps1/.lnk/etc.)."
-        ));
+        warnings.push(ui_msg("warn.executables").var("count", exec_count));
     }
     let total_uncomp: u64 = job.members.iter().map(|m| m.uncompressed_size).sum();
     let total_comp = job.total_bytes.max(1);
     if total_uncomp > settings.max_total_uncompressed_bytes {
-        warnings.push("Declared uncompressed size exceeds safety ceiling.".to_string());
+        warnings.push(ui_msg("warn.sizeLimit"));
     } else if total_uncomp >= settings.min_ratio_check_bytes {
         let ratio = total_uncomp as f64 / total_comp as f64;
         if ratio > settings.max_compression_ratio {
-            warnings.push(format!(
-                "High compression ratio detected ({ratio:.1}x > {:.0}x limit).",
-                settings.max_compression_ratio
-            ));
+            warnings.push(ui_msg("warn.highRatio").var("ratio", format_ratio(ratio)));
         }
     }
-    job.warnings = warnings;
+    job.warning_messages = warnings;
+}
+
+fn status_from_warnings(job: &ArchiveJob) -> String {
+    if job.warning_messages.is_empty() {
+        "ready".to_string()
+    } else {
+        "warning".to_string()
+    }
+}
+
+fn fill_listing_message(job: &mut ArchiveJob) {
+    let count = job.members.len();
+    job.status_message = if job.matched_password.is_some() {
+        ui_msg("msg.unlockedReady").var("count", count)
+    } else {
+        ui_msg("msg.entriesReady").var("count", count)
+    };
+}
+
+fn fill_locked_message(job: &mut ArchiveJob, header_encrypted: bool) {
+    job.status_message = ui_msg(if header_encrypted {
+        "msg.passwordRequiredPreview"
+    } else {
+        "msg.passwordRequired"
+    });
 }
 
 pub fn build_candidates(
@@ -325,7 +382,7 @@ pub fn build_candidates(
                 pw.clone(),
                 job.matched_password_label
                     .clone()
-                    .unwrap_or_else(|| "Matched key".to_string()),
+                    .unwrap_or_else(|| PW_SAVED.to_string()),
             ));
         }
     }
@@ -351,6 +408,7 @@ pub fn inspect_job(
     }
     let Some(fmt) = job.archive_format.clone() else {
         job.status = "skipped".to_string();
+        job.status_message = ui_msg("msg.notArchive");
         return;
     };
 
@@ -362,19 +420,22 @@ pub fn inspect_job(
             Ok(s) => s,
             Err(e) => {
                 job.status = "error".to_string();
-                job.status_detail = format!("Failed to open ZIP virtual stream: {e}");
+                job.status_message =
+                    ui_error_from_engine(&format!("Failed to open ZIP virtual stream: {e}"));
                 return;
             }
         };
         let mut archive = match ZipArchive::new(stream) {
             Ok(a) => a,
             Err(e) => {
-                job.status = if job.parts.len() > 1 {
-                    "needs_order".to_string()
+                if job.parts.len() > 1 {
+                    job.status = "needs_order".to_string();
+                    job.status_message = ui_msg("msg.needsOrder");
                 } else {
-                    "error".to_string()
-                };
-                job.status_detail = format!("Could not parse ZIP directory: {e}");
+                    job.status = "error".to_string();
+                    job.status_message =
+                        ui_error_from_engine(&format!("Could not parse ZIP directory: {e}"));
+                }
                 return;
             }
         };
@@ -385,6 +446,8 @@ pub fn inspect_job(
 
         for i in 0..archive.len() {
             let Ok(raw_f) = archive.by_index_raw(i) else {
+                header_starts.push(0);
+                members.push(blank_member(i));
                 continue;
             };
             let raw_bytes = raw_f.name_raw().to_vec();
@@ -403,7 +466,7 @@ pub fn inspect_job(
             let comp = raw_f.compressed_size();
             header_starts.push(raw_f.header_start());
 
-            if is_encrypted && !is_dir {
+            if is_encrypted && !is_dir && uncomp > 0 {
                 match smallest_enc {
                     None => smallest_enc = Some((i, uncomp)),
                     Some((_, best_sz)) if uncomp < best_sz => smallest_enc = Some((i, uncomp)),
@@ -411,6 +474,7 @@ pub fn inspect_job(
                 }
             }
             members.push(ArchiveMember {
+                entry_index: i,
                 raw_name_bytes: raw_bytes,
                 display_name: source_name.clone(),
                 utf8_flag: false,
@@ -427,6 +491,9 @@ pub fn inspect_job(
         let mut inner_stream = archive.into_inner();
         let mut legacy_raw = Vec::new();
         for (m, hs) in members.iter_mut().zip(header_starts) {
+            if m.raw_name_bytes.is_empty() {
+                continue;
+            }
             let utf8 = read_lfh_utf8_flag(&mut inner_stream, hs);
             m.utf8_flag = utf8;
             if !utf8 {
@@ -462,27 +529,19 @@ pub fn inspect_job(
             }
             if let Some((pw, label)) = matched {
                 job.matched_password = Some(pw.clone());
-                job.matched_password_label = Some(label.clone());
+                job.matched_password_label = Some(label);
                 vault.record_hit(&pw);
-                job.status = if job.warnings.is_empty() {
-                    "ready".to_string()
-                } else {
-                    "warning".to_string()
-                };
-                job.status_detail = format!("Unlocked with {label}");
+                job.status = status_from_warnings(job);
+                fill_listing_message(job);
             } else {
                 job.matched_password = None;
                 job.matched_password_label = None;
                 job.status = "locked".to_string();
-                job.status_detail = "Password required (no Vault match).".to_string();
+                fill_locked_message(job, false);
             }
         } else {
-            job.status = if job.warnings.is_empty() {
-                "ready".to_string()
-            } else {
-                "warning".to_string()
-            };
-            job.status_detail = format!("{} entry/entries verified.", job.members.len());
+            job.status = status_from_warnings(job);
+            fill_listing_message(job);
         }
         return;
     }
@@ -500,23 +559,13 @@ pub fn inspect_job(
                 job.detected_encoding = "utf-8".to_string();
                 job.members = members;
                 job.matched_password = matched_password.clone();
-                job.matched_password_label = matched_label.clone();
+                job.matched_password_label = matched_label;
                 if let Some(pw) = &matched_password {
                     vault.record_hit(pw);
                 }
                 refresh_job_warnings(job, settings);
-                job.status = if job.warnings.is_empty() {
-                    "ready".to_string()
-                } else {
-                    "warning".to_string()
-                };
-                job.status_detail = match matched_label {
-                    Some(lbl) => format!("Unlocked with {lbl} (built-in 7z)"),
-                    None => format!(
-                        "{} entry/entries verified (built-in 7z).",
-                        job.members.len()
-                    ),
-                };
+                job.status = status_from_warnings(job);
+                fill_listing_message(job);
                 return;
             }
             Builtin7zInspect::Locked {
@@ -529,17 +578,10 @@ pub fn inspect_job(
                 job.members = members;
                 refresh_job_warnings(job, settings);
                 job.status = "locked".to_string();
-                job.status_detail = if header_encrypted {
-                    "Encrypted 7z headers (-mhe). Enter password to preview.".to_string()
-                } else {
-                    "Password required (no Vault match).".to_string()
-                };
+                fill_locked_message(job, header_encrypted);
                 return;
             }
-            Builtin7zInspect::Unsupported(reason) | Builtin7zInspect::Error(reason) => {
-                // Fall through to external 7z.exe when available; keep reason for diagnostics.
-                job.status_detail = reason;
-            }
+            Builtin7zInspect::Unsupported(_reason) | Builtin7zInspect::Error(_reason) => {}
         }
     }
 
@@ -547,18 +589,7 @@ pub fn inspect_job(
     let Some(exe) = find_seven_zip(&settings.seven_zip_path) else {
         job.backend = "7z".to_string();
         job.status = "error".to_string();
-        let detail = if fmt == "7z" && !job.status_detail.is_empty() {
-            format!(
-                "Built-in 7z could not open this archive ({}). Configure external 7z.exe in Settings to retry.",
-                job.status_detail
-            )
-        } else {
-            format!(
-                "Install 7-Zip and set 7z.exe in Settings to inspect {} archives.",
-                fmt.to_uppercase()
-            )
-        };
-        job.status_detail = detail;
+        job.status_message = ui_msg("msg.needSevenZip");
         return;
     };
     job.backend = "7z".to_string();
@@ -568,47 +599,74 @@ pub fn inspect_job(
             job.detected_encoding = "utf-8".to_string();
             job.members = members;
             job.matched_password = pw.clone();
-            job.matched_password_label = lbl.clone();
+            job.matched_password_label = lbl;
             if let Some(p) = &pw {
                 vault.record_hit(p);
             }
             refresh_job_warnings(job, settings);
             if locked {
                 job.status = "locked".to_string();
-                job.status_detail = if hdr_enc {
-                    "Encrypted archive headers. Enter password to unlock.".to_string()
-                } else {
-                    "Password required (no Vault match).".to_string()
-                };
+                fill_locked_message(job, hdr_enc);
             } else {
-                job.status = if job.warnings.is_empty() {
-                    "ready".to_string()
-                } else {
-                    "warning".to_string()
-                };
-                job.status_detail = match lbl {
-                    Some(l) => format!("Unlocked with {l} (7z.exe)"),
-                    None => format!("{} entry/entries verified (7z.exe).", job.members.len()),
-                };
+                job.status = status_from_warnings(job);
+                fill_listing_message(job);
             }
         }
         Err(msg) => {
             job.status = "error".to_string();
-            job.status_detail = msg;
+            job.status_message = ui_error_from_engine(&msg);
         }
     }
 }
 
-pub fn clean_output_stem(raw_title: &str) -> String {
-    let mut s = raw_title.trim().to_string();
-    for suffix in [
+fn strip_output_suffix(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    const SUFFIXES: &[&str] = &[
         ".tar.gz", ".tar.xz", ".tar.bz2", ".zip", ".7z", ".rar", ".mp4", ".mkv", ".mov", ".avi",
         ".jpg", ".jpeg", ".png", ".gif", ".webp", ".pdf", ".mp3", ".wav", ".bin", ".dat", ".txt",
         ".001", ".z01",
-    ] {
-        if s.to_ascii_lowercase().ends_with(suffix) && s.len() > suffix.len() {
-            s.truncate(s.len() - suffix.len());
+    ];
+    for suffix in SUFFIXES {
+        if lower.ends_with(suffix) && raw.len() > suffix.len() {
+            return Some(raw[..raw.len() - suffix.len()].to_string());
         }
+    }
+    if let Some(idx) = lower.rfind(".part") {
+        let tail = &lower[idx + 5..];
+        if idx > 0 && !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+            return Some(raw[..idx].to_string());
+        }
+    }
+    if let Some(idx) = lower.rfind('.') {
+        let ext = &lower[idx + 1..];
+        if idx > 0
+            && (2..=4).contains(&ext.len())
+            && ext.starts_with('r')
+            && ext[1..].chars().all(|c| c.is_ascii_digit())
+        {
+            return Some(raw[..idx].to_string());
+        }
+    }
+    None
+}
+
+pub fn clean_output_stem(raw_title: &str) -> String {
+    let mut s = raw_title.trim().to_string();
+    loop {
+        let trimmed = s.trim();
+        if let Some(start) = trimmed.rfind(" (+") {
+            if trimmed.ends_with(')') {
+                let inner = &trimmed[start + 3..trimmed.len() - 1];
+                if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit()) {
+                    s = trimmed[..start].trim().to_string();
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    while let Some(next) = strip_output_suffix(s.trim()) {
+        s = next;
     }
     let cleaned: String = s
         .chars()
@@ -785,7 +843,13 @@ where
     let mut written_bytes = 0u64;
 
     for i in 0..archive.len() {
-        let member_opt = job.members.get(i);
+        let member_opt = job.members.iter().find(|m| m.entry_index == i);
+        if member_opt
+            .map(|m| m.raw_name_bytes.is_empty() && m.display_name.is_empty())
+            .unwrap_or(false)
+        {
+            continue;
+        }
         let display_name = member_opt
             .map(|m| m.display_name.clone())
             .unwrap_or_default();
@@ -885,7 +949,7 @@ pub fn extract_job_single(
             pw.clone(),
             job.matched_password_label
                 .clone()
-                .unwrap_or_else(|| "Outer container key".to_string()),
+                .unwrap_or_else(|| PW_OUTER.to_string()),
         ));
     }
     extract_job_recursive(
@@ -940,7 +1004,7 @@ fn extract_job_recursive(
             Err(e) => {
                 let _ = fs::remove_dir_all(&stage_dir);
                 job.status = "error".to_string();
-                job.status_detail = e.clone();
+                job.status_message = ui_error_from_engine(&e);
                 return Err(e);
             }
         }
@@ -964,7 +1028,7 @@ fn extract_job_recursive(
                     let _ = fs::remove_dir_all(&stage_dir);
                     let msg = "7z archive uses a codec requiring external 7z.exe.".to_string();
                     job.status = "error".to_string();
-                    job.status_detail = msg.clone();
+                    job.status_message = ui_error_from_engine(&msg);
                     return Err(msg);
                 };
                 job.backend = "7z".to_string();
@@ -979,14 +1043,14 @@ fn extract_job_recursive(
                 .inspect_err(|e| {
                     let _ = fs::remove_dir_all(&stage_dir);
                     job.status = "error".to_string();
-                    job.status_detail = e.clone();
+                    job.status_message = ui_error_from_engine(e);
                 })?
                 .1
             }
             Err((false, e)) => {
                 let _ = fs::remove_dir_all(&stage_dir);
                 job.status = "error".to_string();
-                job.status_detail = e.clone();
+                job.status_message = ui_error_from_engine(&e);
                 return Err(e);
             }
         }
@@ -995,7 +1059,7 @@ fn extract_job_recursive(
             let _ = fs::remove_dir_all(&stage_dir);
             let msg = "External 7z.exe not configured.".to_string();
             job.status = "error".to_string();
-            job.status_detail = msg.clone();
+            job.status_message = ui_error_from_engine(&msg);
             return Err(msg);
         };
         extract_with_external_7z(
@@ -1009,7 +1073,7 @@ fn extract_job_recursive(
         .inspect_err(|e| {
             let _ = fs::remove_dir_all(&stage_dir);
             job.status = "error".to_string();
-            job.status_detail = e.clone();
+            job.status_message = ui_error_from_engine(e);
         })?
         .1
     };
@@ -1017,9 +1081,10 @@ fn extract_job_recursive(
     let (final_dir, mut created_paths) = promote_stage(&stage_dir, &dest_base, create_unique)
         .map_err(|e| {
             let _ = fs::remove_dir_all(&stage_dir);
+            let raw = e.to_string();
             job.status = "error".to_string();
-            job.status_detail = e.to_string();
-            e.to_string()
+            job.status_message = ui_error_from_engine(&raw);
+            raw
         })?;
     let _ = fs::remove_dir_all(&stage_dir);
 
@@ -1031,7 +1096,7 @@ fn extract_job_recursive(
                 pw.clone(),
                 job.matched_password_label
                     .clone()
-                    .unwrap_or_else(|| "Outer container key".to_string()),
+                    .unwrap_or_else(|| PW_OUTER.to_string()),
             ));
         }
         let extra_blocked = run_nested_pass(
@@ -1049,17 +1114,21 @@ fn extract_job_recursive(
     job.created_paths = created_paths.clone();
     job.progress = 100;
     job.status = "done".to_string();
-    job.status_detail = if job.nested_reports.is_empty() {
-        format!("Extracted to {}", final_dir.display())
+    let dir = final_dir.display().to_string();
+    let unpacked = unpacked_nested_count(&job.nested_reports);
+    job.status_message = if unpacked == 0 {
+        ui_msg("msg.extractedTo").var("dir", &dir)
     } else {
-        format!(
-            "Extracted to {} ({} nested step(s))",
-            final_dir.display(),
-            job.nested_reports.len()
-        )
+        ui_msg("msg.extractedNested")
+            .var("dir", &dir)
+            .var("count", unpacked)
     };
     on_progress(100);
     Ok((final_dir, created_paths, total_blocked))
+}
+
+fn unpacked_nested_count(reports: &[NestedLayerReport]) -> usize {
+    reports.iter().filter(|r| r.status == "done").count()
 }
 
 fn run_nested_pass(
@@ -1099,7 +1168,7 @@ fn run_nested_pass(
                     archive_format: child.archive_format.clone().unwrap_or_default(),
                     parts_count: child.parts.len(),
                     status: "skipped_cycle".to_string(),
-                    detail: "Skipped duplicate nested archive cycle.".to_string(),
+                    message: ui_msg("msg.nestedCycle"),
                     matched_password_label: None,
                     output_dir: None,
                     cleaned_intermediate: false,
@@ -1110,10 +1179,8 @@ fn run_nested_pass(
             inspect_job(&mut child, vault, settings, inherited_passwords);
 
             if next_depth > settings.max_nested_depth {
-                child.status_detail = format!(
-                    "Stopped at max nested depth ({}). Extract manually from Queue.",
-                    settings.max_nested_depth
-                );
+                child.status_message =
+                    ui_msg("msg.nestedDepthLimit").var("depth", settings.max_nested_depth);
                 parent_job.nested_reports.push(NestedLayerReport {
                     depth: next_depth,
                     title: child.title.clone(),
@@ -1121,7 +1188,7 @@ fn run_nested_pass(
                     archive_format: child.archive_format.clone().unwrap_or_default(),
                     parts_count: child.parts.len(),
                     status: "depth_capped".to_string(),
-                    detail: child.status_detail.clone(),
+                    message: child.status_message.clone(),
                     matched_password_label: child.matched_password_label.clone(),
                     output_dir: None,
                     cleaned_intermediate: false,
@@ -1167,7 +1234,7 @@ fn run_nested_pass(
                             archive_format: child.archive_format.clone().unwrap_or_default(),
                             parts_count: child.parts.len(),
                             status: "done".to_string(),
-                            detail: child.status_detail.clone(),
+                            message: child.status_message.clone(),
                             matched_password_label: child.matched_password_label.clone(),
                             output_dir: Some(child_out.to_string_lossy().into_owned()),
                             cleaned_intermediate: cleaned,
@@ -1183,7 +1250,7 @@ fn run_nested_pass(
                             archive_format: child.archive_format.clone().unwrap_or_default(),
                             parts_count: child.parts.len(),
                             status: "error".to_string(),
-                            detail: err,
+                            message: ui_error_from_engine(&err),
                             matched_password_label: child.matched_password_label.clone(),
                             output_dir: None,
                             cleaned_intermediate: false,
@@ -1199,7 +1266,7 @@ fn run_nested_pass(
                     archive_format: child.archive_format.clone().unwrap_or_default(),
                     parts_count: child.parts.len(),
                     status: child.status.clone(),
-                    detail: child.status_detail.clone(),
+                    message: child.status_message.clone(),
                     matched_password_label: child.matched_password_label.clone(),
                     output_dir: None,
                     cleaned_intermediate: false,

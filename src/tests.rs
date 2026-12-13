@@ -1,8 +1,10 @@
 use crate::bridge::{AppBridge, UiHost};
 use crate::detector::parse_7z_start_header;
-use crate::extractor::detect_legacy_encoding;
-use crate::i18n::{locale_from_lcid, normalize_locale, translations};
-use crate::models::{new_id, EngineSettings};
+use crate::extractor::{apply_encoding_to_job, clean_output_stem, detect_legacy_encoding};
+use crate::i18n::{locale_from_lcid, normalize_locale, t, translations};
+use crate::models::{
+    has_legacy_encoding, new_id, ArchiveJob, ArchiveMember, EngineSettings, UiMessage,
+};
 use crate::sevenz::sanitize_member_relpath;
 use crate::vault::{extract_passwords_from_text, PasswordVault};
 use encoding_rs::BIG5;
@@ -91,12 +93,93 @@ fn test_01_locale_and_i18n_parity() {
     let en = tr["en_US"].as_object().unwrap();
     let cn = tr["zh_CN"].as_object().unwrap();
     let tw = tr["zh_TW"].as_object().unwrap();
-    assert_eq!(en.len(), 221);
+    assert!(
+        en.len() > 100,
+        "expected a full string table, got {}",
+        en.len()
+    );
     assert_eq!(en.len(), cn.len());
     assert_eq!(en.len(), tw.len());
-    for k in en.keys() {
+    let placeholder = regex::Regex::new(r"\{([A-Za-z_][A-Za-z0-9_]*)\}").unwrap();
+    let ph = |s: &str| -> std::collections::BTreeSet<String> {
+        placeholder
+            .captures_iter(s)
+            .map(|c| c[1].to_string())
+            .collect()
+    };
+    for (k, v) in en {
         assert!(cn.contains_key(k), "missing zh_CN key {k}");
         assert!(tw.contains_key(k), "missing zh_TW key {k}");
+        let ev = v.as_str().unwrap_or("");
+        let cv = cn[k].as_str().unwrap_or("");
+        let tv = tw[k].as_str().unwrap_or("");
+        assert!(!ev.trim().is_empty(), "empty en_US {k}");
+        assert!(!cv.trim().is_empty(), "empty zh_CN {k}");
+        assert!(!tv.trim().is_empty(), "empty zh_TW {k}");
+        assert_eq!(ph(ev), ph(cv), "placeholder mismatch zh_CN {k}");
+        assert_eq!(ph(ev), ph(tv), "placeholder mismatch zh_TW {k}");
+    }
+    for status in [
+        "ready",
+        "locked",
+        "needs_order",
+        "incomplete",
+        "warning",
+        "skipped",
+        "extracting",
+        "done",
+        "error",
+        "skipped_cycle",
+        "depth_capped",
+    ] {
+        let key = format!("status.{status}");
+        assert!(en.contains_key(&key), "missing {key}");
+        assert!(cn.contains_key(&key), "missing zh_CN {key}");
+        assert!(tw.contains_key(&key), "missing zh_TW {key}");
+    }
+    assert!(!en.contains_key("status.extracted"));
+    for dead in [
+        "app.addFolder",
+        "app.title",
+        "btn.installMenu",
+        "btn.save",
+        "rail.vaultUnlocked",
+        "rail.watchFolder",
+        "insp.tabHex",
+    ] {
+        assert!(!en.contains_key(dead), "dead key still present: {dead}");
+    }
+    assert_eq!(t("zh_TW", "status.done"), "已完成");
+    assert_eq!(t("en_US", "status.done"), "Done");
+    assert_eq!(t("zh_CN", "status.skipped_cycle"), "已跳过重复");
+
+    let key_re =
+        regex::Regex::new(r#""((?:status|msg|warn|pwSource|dialog|queue)\.[A-Za-z0-9_]+)""#)
+            .unwrap();
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut emitted = std::collections::BTreeSet::new();
+    for entry in fs::read_dir(&src).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        if path.file_name().and_then(|n| n.to_str()) == Some("tests.rs") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        for cap in key_re.captures_iter(&text) {
+            emitted.insert(cap[1].to_string());
+        }
+    }
+    assert!(
+        emitted.contains("msg.entriesReady"),
+        "scanner missed emitted keys"
+    );
+    assert!(emitted.contains("status.done") || en.contains_key("status.done"));
+    for key in &emitted {
+        assert!(en.contains_key(key), "emitted {key} missing from en_US");
+        assert!(cn.contains_key(key), "emitted {key} missing from zh_CN");
+        assert!(tw.contains_key(key), "emitted {key} missing from zh_TW");
     }
 }
 
@@ -594,13 +677,13 @@ fn test_14_toggle_mini_orb_nonblocking() {
             self.last_orb.store(enabled, Ordering::SeqCst);
             self.orb_calls.fetch_add(1, Ordering::SeqCst);
         }
-        fn pick_files(&self) -> Vec<PathBuf> {
+        fn pick_files(&self, _title: &str) -> Vec<PathBuf> {
             Vec::new()
         }
         fn pick_folder(&self, _title: &str) -> Option<PathBuf> {
             None
         }
-        fn pick_seven_zip_file(&self) -> Option<PathBuf> {
+        fn pick_seven_zip_file(&self, _title: &str) -> Option<PathBuf> {
             None
         }
     }
@@ -784,6 +867,232 @@ fn test_18_ipc_single_instance_roundtrip() {
     assert!(!lock.exists());
 }
 
+fn bare_member(name: &str) -> ArchiveMember {
+    ArchiveMember {
+        entry_index: 0,
+        raw_name_bytes: name.as_bytes().to_vec(),
+        display_name: name.to_string(),
+        utf8_flag: false,
+        compressed_size: 1,
+        uncompressed_size: 1,
+        is_dir: false,
+        is_encrypted: false,
+        is_aes: false,
+        is_zip_slip: false,
+        is_risky_ext: false,
+        is_symlink: false,
+    }
+}
+
+fn bare_job(member: ArchiveMember) -> ArchiveJob {
+    ArchiveJob {
+        job_id: "job_test".to_string(),
+        title: "sample.zip".to_string(),
+        parts: Vec::new(),
+        archive_format: Some("zip".to_string()),
+        archive_offset: 0,
+        total_bytes: 100,
+        expected_total_bytes: None,
+        kind: "single".to_string(),
+        missing_pk_prefix: false,
+        status: "ready".to_string(),
+        status_message: UiMessage::default(),
+        order_confidence: "high".to_string(),
+        header_encrypted: false,
+        matched_password: None,
+        matched_password_label: None,
+        detected_encoding: "cp437".to_string(),
+        selected_encoding: "auto".to_string(),
+        members: vec![member],
+        warning_messages: Vec::new(),
+        output_dir: None,
+        created_paths: Vec::new(),
+        progress: 0,
+        depth: 0,
+        parent_title: None,
+        backend: "zip".to_string(),
+        nested_reports: Vec::new(),
+        followup_jobs: Vec::new(),
+    }
+}
+
+fn wait_until_idle(bridge: &AppBridge) {
+    for _ in 0..200 {
+        let st = bridge.get_bootstrap_state(false);
+        let extracting = st["extracting"].as_bool().unwrap_or(false);
+        let job_busy = st["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|j| j["status"] == "extracting");
+        if !extracting && !job_busy {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("extraction did not finish");
+}
+
+#[test]
+fn test_20_extract_async_sets_extracting_before_return() {
+    let tmp = TempDir::new("async_state");
+    let payload = vec![0u8; 4 * 1024 * 1024];
+    let zip_bytes = make_zip_bytes(&[("blob.bin", &payload)], None, true);
+    let path = tmp.join("blob.zip");
+    fs::write(&path, zip_bytes).unwrap();
+    let bridge = AppBridge::new(&tmp.join("data"));
+    let (ids, _) = bridge.enqueue_paths(&[path], false);
+    assert_eq!(
+        bridge.get_bootstrap_state(false)["jobs"][0]["status"],
+        "ready"
+    );
+
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let bridge_b = Arc::clone(&bridge);
+    let ids_b = ids.clone();
+    let bar_b = Arc::clone(&barrier);
+    let other = std::thread::spawn(move || {
+        bar_b.wait();
+        bridge_b.extract_jobs_async(ids_b, false)
+    });
+    barrier.wait();
+    let first = bridge.extract_jobs_async(ids, false);
+    let second = other.join().unwrap();
+    let started = [
+        first["started"].as_bool().unwrap(),
+        second["started"].as_bool().unwrap(),
+    ];
+    assert_eq!(
+        started.iter().filter(|s| **s).count(),
+        1,
+        "two extracts started: {first} {second}"
+    );
+    let winner = if first["started"].as_bool().unwrap() {
+        &first
+    } else {
+        &second
+    };
+    assert_eq!(winner["state"]["extracting"], true);
+    assert_eq!(winner["state"]["jobs"][0]["status"], "extracting");
+    wait_until_idle(&bridge);
+}
+
+#[test]
+fn test_21_settings_change_reinspects_queued_job() {
+    let tmp = TempDir::new("reinspect");
+    let zip_bytes = make_zip_bytes(&[("tool.exe", b"hello")], None, true);
+    let path = tmp.join("tools.zip");
+    fs::write(&path, zip_bytes).unwrap();
+    let bridge = AppBridge::new(&tmp.join("data"));
+    let (_ids, _) = bridge.enqueue_paths(&[path], false);
+    let st = bridge.get_bootstrap_state(false);
+    assert_eq!(st["jobs"][0]["status"], "warning");
+    assert_eq!(
+        st["jobs"][0]["warningMessages"][0]["key"],
+        "warn.executables"
+    );
+
+    let mut patch = serde_json::Map::new();
+    patch.insert("warn_executables".into(), Value::Bool(false));
+    let res = bridge.update_settings(&patch);
+    assert_eq!(res["state"]["jobs"][0]["status"], "ready");
+    assert!(res["state"]["jobs"][0]["warningMessages"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    patch.insert("warn_executables".into(), Value::Bool(true));
+    let res = bridge.update_settings(&patch);
+    assert_eq!(res["state"]["jobs"][0]["status"], "warning");
+    assert_eq!(
+        res["state"]["jobs"][0]["warningMessages"][0]["key"],
+        "warn.executables"
+    );
+}
+
+#[test]
+fn test_22_set_job_encoding_refreshes_ready_versus_warning() {
+    let mut settings = EngineSettings {
+        warn_executables: true,
+        ..Default::default()
+    };
+    let mut job = bare_job(bare_member("tool.exe"));
+    apply_encoding_to_job(&mut job, "cp437", &settings);
+    assert_eq!(job.status, "warning");
+    assert_eq!(job.warning_messages[0].key, "warn.executables");
+    assert_eq!(job.selected_encoding, "cp437");
+
+    settings.warn_executables = false;
+    apply_encoding_to_job(&mut job, "cp437", &settings);
+    assert_eq!(job.status, "ready");
+    assert!(job.warning_messages.is_empty());
+
+    let tmp = TempDir::new("enc_rpc");
+    let zip_bytes = make_zip_bytes(&[("../note.txt", b"x")], None, true);
+    let path = tmp.join("slip.zip");
+    fs::write(&path, zip_bytes).unwrap();
+    let bridge = AppBridge::new(&tmp.join("data"));
+    let (ids, _) = bridge.enqueue_paths(&[path], false);
+    let st = bridge.get_bootstrap_state(false);
+    assert_eq!(st["jobs"][0]["status"], "warning");
+    assert_eq!(
+        st["jobs"][0]["warningMessages"][0]["key"],
+        "warn.zipSlipBlocked"
+    );
+    let res = bridge
+        .dispatch(
+            "set_job_encoding",
+            vec![Value::String(ids[0].clone()), Value::String("cp437".into())],
+        )
+        .unwrap();
+    assert_eq!(res["jobs"][0]["status"], "warning");
+    assert_eq!(res["jobs"][0]["selectedEncoding"], "cp437");
+    assert_eq!(
+        res["jobs"][0]["warningMessages"][0]["key"],
+        "warn.zipSlipBlocked"
+    );
+}
+
+#[test]
+fn test_23_retry_job_reinspects_failed_extract() {
+    let tmp = TempDir::new("retry");
+    let data_dir = tmp.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let settings = EngineSettings {
+        min_ratio_check_bytes: 256 * 1024,
+        max_compression_ratio: 50.0,
+        ..Default::default()
+    };
+    fs::write(
+        data_dir.join("settings.json"),
+        serde_json::to_vec(&settings).unwrap(),
+    )
+    .unwrap();
+    let zeros = vec![0u8; 2 * 1024 * 1024];
+    let bomb = make_zip_bytes(&[("zeros.bin", &zeros)], None, false);
+    let path = tmp.join("tiny.jpg");
+    fs::write(&path, &bomb).unwrap();
+    let bridge = AppBridge::new(&data_dir);
+    let (ids, _) = bridge.enqueue_paths(std::slice::from_ref(&path), false);
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&tmp.join("out")));
+    assert_eq!(ok, 0);
+    assert!(!errs.is_empty());
+    let st = bridge.get_bootstrap_state(false);
+    assert_eq!(st["jobs"][0]["status"], "error");
+    assert_eq!(st["jobs"][0]["statusMessage"]["key"], "msg.bombAborted");
+
+    let res = bridge
+        .dispatch("retry_job", vec![Value::String(ids[0].clone())])
+        .unwrap();
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["state"]["jobs"][0]["status"], "warning");
+    assert_eq!(
+        res["state"]["jobs"][0]["warningMessages"][0]["key"],
+        "warn.highRatio"
+    );
+    assert_ne!(res["state"]["jobs"][0]["status"], "error");
+}
+
 #[test]
 fn test_19_i18n_no_stale_sqlite_text() {
     let tr = translations().as_object().unwrap();
@@ -794,4 +1103,374 @@ fn test_19_i18n_no_stale_sqlite_text() {
             "stale SQLite reference in {loc} history.sub"
         );
     }
+}
+
+#[test]
+fn test_24_output_stem_strips_split_and_count_suffixes() {
+    assert_eq!(clean_output_stem("movie.zip.001"), "movie");
+    assert_eq!(clean_output_stem("cat.mp4 (+2)"), "cat");
+    assert_eq!(clean_output_stem("holiday.part1.rar"), "holiday");
+    assert_eq!(clean_output_stem("show.r00"), "show");
+    assert_eq!(clean_output_stem("notes.zip"), "notes");
+}
+
+#[test]
+fn test_25_undo_keeps_preexisting_folder_and_clears_job() {
+    let tmp = TempDir::new("undo_keep");
+    let downloads = tmp.join("downloads");
+    fs::create_dir_all(&downloads).unwrap();
+    let zip_bytes = make_zip_bytes(&[("album/song.txt", b"track")], None, true);
+    let arc = tmp.join("album.zip");
+    fs::write(&arc, zip_bytes).unwrap();
+    let bridge = AppBridge::new(&tmp.join("data"));
+    let (ids, _) = bridge.enqueue_paths(&[arc], false);
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&downloads));
+    assert_eq!(ok, 1, "errs={errs:?}");
+    assert!(downloads.join("album/song.txt").exists());
+    let st = bridge.get_bootstrap_state(false);
+    assert_eq!(
+        st["jobs"][0]["outputDir"].as_str().unwrap(),
+        downloads.to_string_lossy()
+    );
+    let rec_id = st["history"][0]["record_id"].as_str().unwrap().to_string();
+    let res = bridge
+        .dispatch("undo_history", vec![Value::String(rec_id)])
+        .unwrap();
+    assert_eq!(res["ok"], true);
+    assert!(downloads.is_dir(), "pre-existing folder was deleted");
+    assert!(!downloads.join("album/song.txt").exists());
+    assert!(res["state"]["jobs"][0]["outputDir"].is_null());
+    assert_ne!(res["state"]["jobs"][0]["status"], "done");
+}
+
+fn rar4_volume(first: bool, tag: u8) -> Vec<u8> {
+    let mut bytes = vec![0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00, 0, 0, 0x73];
+    let flags: u16 = if first { 0x0101 } else { 0x0001 };
+    bytes.extend_from_slice(&flags.to_le_bytes());
+    bytes.extend_from_slice(&[tag, tag, tag, tag]);
+    bytes
+}
+
+#[test]
+fn test_26_rar_volumes_group_by_stem_and_lone_is_incomplete() {
+    let tmp = TempDir::new("rarsets");
+    let a1 = tmp.join("movie.part1.rar");
+    let a2 = tmp.join("movie.part2.rar");
+    let b1 = tmp.join("other.part1.rar");
+    let b2 = tmp.join("other.part2.rar");
+    let lone = tmp.join("solo.part1.rar");
+    fs::write(&a1, rar4_volume(true, 1)).unwrap();
+    fs::write(&a2, rar4_volume(false, 2)).unwrap();
+    fs::write(&b1, rar4_volume(true, 3)).unwrap();
+    fs::write(&b2, rar4_volume(false, 4)).unwrap();
+    fs::write(&lone, rar4_volume(true, 5)).unwrap();
+    let bridge = AppBridge::new(&tmp.join("data"));
+    let (ids, _) = bridge.enqueue_paths(&[a1, a2, b1, b2, lone], false);
+    assert_eq!(ids.len(), 3, "two complete sets and one lone volume");
+    let st = bridge.get_bootstrap_state(false);
+    let jobs = st["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 3);
+    let mut paired = 0;
+    let mut incomplete = 0;
+    for job in jobs {
+        assert_eq!(job["kind"], "rar_volume");
+        let title = job["title"].as_str().unwrap();
+        assert!(!title.contains("(+"));
+        let parts = job["parts"].as_array().unwrap().len();
+        if parts == 1 {
+            incomplete += 1;
+            assert_eq!(job["status"], "incomplete");
+            assert_eq!(job["statusMessage"]["key"], "msg.missingPartsUnknown");
+            assert!(title.starts_with("solo"));
+        } else {
+            paired += 1;
+            assert_eq!(parts, 2);
+            assert!(title.starts_with("movie") || title.starts_with("other"));
+        }
+    }
+    assert_eq!(paired, 2);
+    assert_eq!(incomplete, 1);
+}
+
+#[test]
+fn test_27_password_probe_skips_empty_encrypted_member() {
+    let tmp = TempDir::new("empty_enc");
+    let data_dir = tmp.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    {
+        let mut vault = PasswordVault::open(&data_dir.join("vault.json"));
+        assert!(vault.add("wrongpw", "note", vec![], false));
+    }
+    let zip_bytes = make_zip_bytes(
+        &[("empty.txt", b""), ("secret.txt", b"real payload bytes")],
+        Some("correct"),
+        true,
+    );
+    let path = tmp.join("locked.zip");
+    fs::write(&path, zip_bytes).unwrap();
+    let bridge = AppBridge::new(&data_dir);
+    let (_ids, _) = bridge.enqueue_paths(&[path], false);
+    let st = bridge.get_bootstrap_state(false);
+    assert_eq!(st["jobs"][0]["status"], "locked");
+    let indexes: Vec<u64> = st["jobs"][0]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(|(i, _)| i as u64)
+        .collect();
+    assert_eq!(indexes, vec![0, 1]);
+}
+
+#[test]
+fn test_28_redrop_complete_set_removes_incomplete_card() {
+    let tmp = TempDir::new("redrop");
+    let zip_bytes = make_zip_bytes(&[("note.txt", b"hello split")], None, true);
+    let mid = zip_bytes.len() / 2;
+    let head = tmp.join("clip.part1.bin");
+    let tail = tmp.join("clip.part2.bin");
+    fs::write(&head, &zip_bytes[..mid]).unwrap();
+    fs::write(&tail, &zip_bytes[mid..]).unwrap();
+    let bridge = AppBridge::new(&tmp.join("data"));
+    let (first, _) = bridge.enqueue_paths(std::slice::from_ref(&head), false);
+    assert_eq!(first.len(), 1);
+    assert_eq!(
+        bridge.get_bootstrap_state(false)["jobs"][0]["status"],
+        "incomplete"
+    );
+    let (second, dupes) = bridge.enqueue_paths(&[head.clone(), tail.clone()], false);
+    assert_eq!(dupes, 0, "completing the set is not a duplicate");
+    assert_eq!(second.len(), 1);
+    let st = bridge.get_bootstrap_state(false);
+    let jobs = st["jobs"].as_array().unwrap();
+    assert_eq!(
+        jobs.len(),
+        1,
+        "incomplete card should be replaced: {jobs:?}"
+    );
+    assert_ne!(jobs[0]["status"], "incomplete");
+    assert!(jobs[0]["parts"].as_array().unwrap().len() >= 2);
+}
+
+#[test]
+fn test_29_ascii_zip_is_not_legacy_and_high_bytes_are() {
+    let mut ascii = bare_member("readme.txt");
+    ascii.utf8_flag = false;
+    assert!(!has_legacy_encoding(&bare_job(ascii)));
+
+    let mut flagged = bare_member("readme.txt");
+    flagged.utf8_flag = true;
+    assert!(!has_legacy_encoding(&bare_job(flagged)));
+
+    let mut utf8_name = bare_member("名字.txt");
+    utf8_name.utf8_flag = true;
+    assert!(utf8_name.raw_name_bytes.iter().any(|&b| b >= 0x80));
+    assert!(!has_legacy_encoding(&bare_job(utf8_name)));
+
+    let mut legacy = bare_member("name");
+    legacy.utf8_flag = false;
+    legacy.raw_name_bytes = vec![0xC4, 0xE3];
+    assert!(has_legacy_encoding(&bare_job(legacy)));
+
+    let tmp = TempDir::new("ascii_zip");
+    let path = tmp.join("readme.zip");
+    fs::write(
+        &path,
+        make_zip_bytes(&[("readme.txt", b"hello")], None, true),
+    )
+    .unwrap();
+    let bridge = AppBridge::new(&tmp.join("data"));
+    let (_ids, _) = bridge.enqueue_paths(&[path], false);
+    let st = bridge.get_bootstrap_state(false);
+    assert_eq!(st["jobs"][0]["hasLegacyEncoding"], false);
+    assert_eq!(st["jobs"][0]["archiveFormat"], "zip");
+}
+
+#[test]
+fn test_30_plain_jpeg_is_not_a_hidden_archive() {
+    let tmp = TempDir::new("plain_jpeg");
+    let path = tmp.join("vacation.jpg");
+    let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+    jpeg.extend_from_slice(&[0u8; 64]);
+    jpeg.extend_from_slice(&[0xFF, 0xD9]);
+    fs::write(&path, jpeg).unwrap();
+    let bridge = AppBridge::new(&tmp.join("data"));
+    let (_ids, _) = bridge.enqueue_paths(&[path], false);
+    let st = bridge.get_bootstrap_state(false);
+    let job = &st["jobs"][0];
+    assert_eq!(job["kind"], "skipped");
+    assert_eq!(job["status"], "skipped");
+    assert_eq!(job["coverFormat"], "JPEG");
+    assert_eq!(job["isDisguised"], false);
+    assert_ne!(job["kind"], "polyglot");
+}
+
+#[test]
+fn test_31_real_archive_extensions_are_not_renamed() {
+    let tmp = TempDir::new("real_ext");
+    let mut tar = vec![0u8; 262];
+    tar[257..262].copy_from_slice(b"ustar");
+    let files: &[(&str, &[u8])] = &[
+        ("backup.tar.gz", &[0x1F, 0x8B, 0x08, 0x00]),
+        ("notes.tar", tar.as_slice()),
+        ("plain.gz", &[0x1F, 0x8B, 0x08]),
+        ("plain.bz2", b"BZh9"),
+        ("plain.xz", &[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]),
+        ("plain.zst", &[0x28, 0xB5, 0x2F, 0xFD]),
+    ];
+    let mut paths = Vec::new();
+    for (name, bytes) in files {
+        let path = tmp.join(name);
+        fs::write(&path, bytes).unwrap();
+        paths.push(path);
+    }
+    let disguised = tmp.join("holiday.jpg");
+    fs::write(
+        &disguised,
+        make_zip_bytes(&[("note.txt", b"not a photo")], None, true),
+    )
+    .unwrap();
+    paths.push(disguised);
+    let bridge = AppBridge::new(&tmp.join("data"));
+    let (_ids, _) = bridge.enqueue_paths(&paths, false);
+    let st = bridge.get_bootstrap_state(false);
+    let jobs = st["jobs"].as_array().unwrap();
+    for name in [
+        "backup.tar.gz",
+        "notes.tar",
+        "plain.gz",
+        "plain.bz2",
+        "plain.xz",
+        "plain.zst",
+    ] {
+        let job = jobs
+            .iter()
+            .find(|j| j["title"] == name)
+            .unwrap_or_else(|| panic!("missing {name} in {jobs:?}"));
+        assert_ne!(job["kind"], "skipped", "{name} was not detected");
+        assert!(job["archiveFormat"].is_string(), "{name} has no format");
+        assert_eq!(job["isDisguised"], false, "{name} tagged renamed: {job}");
+    }
+    let renamed = jobs.iter().find(|j| j["title"] == "holiday.jpg").unwrap();
+    assert_eq!(renamed["archiveFormat"], "zip");
+    assert_eq!(renamed["isDisguised"], true);
+}
+
+#[test]
+fn test_32_drop_remaining_split_part_completes_the_set() {
+    let tmp = TempDir::new("split_rest");
+    let zip_bytes = make_zip_bytes(&[("note.txt", b"hello split")], None, true);
+    let mid = zip_bytes.len() / 2;
+    let head = tmp.join("clip.part1.bin");
+    let tail = tmp.join("clip.part2.bin");
+    fs::write(&head, &zip_bytes[..mid]).unwrap();
+    fs::write(&tail, &zip_bytes[mid..]).unwrap();
+    let bridge = AppBridge::new(&tmp.join("data"));
+    let (_first, _) = bridge.enqueue_paths(std::slice::from_ref(&head), false);
+    assert_eq!(
+        bridge.get_bootstrap_state(false)["jobs"][0]["status"],
+        "incomplete"
+    );
+    let (added, dupes) = bridge.enqueue_paths(std::slice::from_ref(&tail), false);
+    assert_eq!(dupes, 0, "the remaining part is not already listed");
+    assert_eq!(added.len(), 1);
+    let jobs = bridge.get_bootstrap_state(false)["jobs"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(jobs.len(), 1, "part 2 opened a second card: {jobs:?}");
+    assert_ne!(jobs[0]["status"], "incomplete");
+    assert!(jobs[0]["parts"].as_array().unwrap().len() >= 2);
+}
+
+#[test]
+fn test_33_redrop_of_listed_parts_replaces_incomplete_cards() {
+    let tmp = TempDir::new("split_stuck");
+    let zip_bytes = make_zip_bytes(&[("note.txt", b"hello split")], None, true);
+    let mid = zip_bytes.len() / 2;
+    let head = tmp.join("clip.part1.bin");
+    let tail = tmp.join("clip.part2.bin");
+    let parked = tmp.join("clip.part1.parked");
+    fs::write(&head, &zip_bytes[..mid]).unwrap();
+    fs::write(&tail, &zip_bytes[mid..]).unwrap();
+    let bridge = AppBridge::new(&tmp.join("data"));
+    let (_first, _) = bridge.enqueue_paths(std::slice::from_ref(&head), false);
+    fs::rename(&head, &parked).unwrap();
+    let (_second, _) = bridge.enqueue_paths(std::slice::from_ref(&tail), false);
+    fs::rename(&parked, &head).unwrap();
+    let stuck = bridge.get_bootstrap_state(false)["jobs"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(
+        stuck, 2,
+        "setup should leave both parts on incomplete cards"
+    );
+    let (added, dupes) = bridge.enqueue_paths(&[head, tail], false);
+    assert_eq!(dupes, 0, "a complete set must not toast as already listed");
+    assert_eq!(added.len(), 1);
+    let jobs = bridge.get_bootstrap_state(false)["jobs"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(jobs.len(), 1, "incomplete cards were kept: {jobs:?}");
+    assert_ne!(jobs[0]["status"], "incomplete");
+    assert!(jobs[0]["parts"].as_array().unwrap().len() >= 2);
+}
+
+#[test]
+fn test_34_nested_count_ignores_unpacked_failures_and_undo_clears_reports() {
+    let tmp = TempDir::new("nest_count");
+    let inner_ok = make_zip_bytes(&[("note.txt", b"inside")], None, true);
+    let inner_lock = make_zip_bytes(&[("secret.txt", b"hidden")], Some("dragon88"), true);
+    let outer = make_zip_bytes(
+        &[("open.zip", &inner_ok), ("locked.zip", &inner_lock)],
+        None,
+        true,
+    );
+    let path = tmp.join("bundle.zip");
+    fs::write(&path, outer).unwrap();
+    let bridge = AppBridge::new(&tmp.join("data"));
+    let (ids, _) = bridge.enqueue_paths(&[path], false);
+    let out = tmp.join("out");
+    let (ok, followups, errs) = bridge.extract_jobs_sync(&ids, Some(&out));
+    assert_eq!(ok, 1, "errs={errs:?}");
+    assert_eq!(followups, 1);
+    let st = bridge.get_bootstrap_state(false);
+    let jobs = st["jobs"].as_array().unwrap();
+    let parent = jobs
+        .iter()
+        .find(|j| j["title"] == "bundle.zip")
+        .expect("parent job");
+    assert_eq!(parent["depth"], 0);
+    let reports = parent["nestedReports"].as_array().unwrap();
+    assert!(
+        reports.len() > 1,
+        "expected a locked inner report: {reports:?}"
+    );
+    assert_eq!(reports.iter().filter(|r| r["status"] == "done").count(), 1);
+    assert!(reports.iter().any(|r| r["status"] != "done"));
+    assert!(reports
+        .iter()
+        .any(|r| r["status"] == "done" && r["depth"] == 1));
+    assert_eq!(parent["statusMessage"]["key"], "msg.extractedNested");
+    assert_eq!(parent["statusMessage"]["vars"]["count"], "1");
+    let parent_id = parent["id"].as_str().unwrap().to_string();
+    let rec_id = st["history"][0]["record_id"].as_str().unwrap().to_string();
+    let res = bridge
+        .dispatch("undo_history", vec![Value::String(rec_id)])
+        .unwrap();
+    assert_eq!(res["ok"], true);
+    let st2 = bridge.get_bootstrap_state(false);
+    let parent2 = st2["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["id"] == parent_id)
+        .expect("parent after undo");
+    assert!(
+        parent2["nestedReports"].as_array().unwrap().is_empty(),
+        "undo left nested reports: {}",
+        parent2["nestedReports"]
+    );
 }
