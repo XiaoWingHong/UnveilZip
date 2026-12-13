@@ -64,7 +64,7 @@ pub fn get_windows_ui_lcid() -> Option<u32> {
     }
 }
 
-pub fn read_zone_identifier(path: &Path) -> (Option<String>, Option<String>, String) {
+pub fn read_zone_identifier(path: &Path) -> (Option<String>, Option<String>) {
     #[cfg(windows)]
     {
         let ads = format!("{}:Zone.Identifier", long_path(path).to_string_lossy());
@@ -72,29 +72,19 @@ pub fn read_zone_identifier(path: &Path) -> (Option<String>, Option<String>, Str
             let take = bytes.len().min(4096);
             let raw = String::from_utf8_lossy(&bytes[..take]).into_owned();
             let mut host_url = None;
-            let mut zone_id = "";
             for line in raw.lines() {
                 if let Some(v) = line.strip_prefix("HostUrl=") {
                     let t = v.trim();
                     if !t.is_empty() {
                         host_url = Some(t.to_string());
                     }
-                } else if let Some(v) = line.strip_prefix("ZoneId=") {
-                    zone_id = v.trim();
                 }
             }
-            let label = match zone_id {
-                "0" => "Zone 0 (Local)",
-                "1" => "Zone 1 (Intranet)",
-                "2" => "Zone 2 (Trusted)",
-                "4" => "Zone 4 (Restricted)",
-                _ => "Zone 3 (Internet)",
-            };
-            return (Some(raw), host_url, label.to_string());
+            return (Some(raw), host_url);
         }
     }
     let _ = path;
-    (None, None, "Local".to_string())
+    (None, None)
 }
 
 pub fn write_zone_identifier(path: &Path, raw_motw: Option<&str>) {
