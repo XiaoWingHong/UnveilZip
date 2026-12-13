@@ -2,8 +2,8 @@
 1 24 "unveilzip.manifest"
 
 1 VERSIONINFO
-FILEVERSION     0,1,1,0
-PRODUCTVERSION  0,1,1,0
+FILEVERSION     0,1,3,0
+PRODUCTVERSION  0,1,3,0
 FILEOS          0x40004
 FILETYPE        0x1
 BEGIN
@@ -13,12 +13,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName",      "UnveilZip Contributors"
       VALUE "FileDescription",  "UnveilZip - Native disguised and nested archive unpacker"
-      VALUE "FileVersion",      "0.1.1.0"
+      VALUE "FileVersion",      "0.1.3.0"
       VALUE "InternalName",     "unveilzip"
       VALUE "LegalCopyright",   "Copyright (c) 2026 UnveilZip Contributors (MIT License)"
       VALUE "OriginalFilename", "UnveilZip.exe"
       VALUE "ProductName",      "UnveilZip"
-      VALUE "ProductVersion",   "0.1.1"
+      VALUE "ProductVersion",   "0.1.3"
     END
   END
   BLOCK "VarFileInfo"

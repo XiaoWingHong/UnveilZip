@@ -4,6 +4,12 @@ All notable changes to **UnveilZip** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-13
+
+### Fixed
+- An encrypted zip whose only file is empty now opens with the right password. A wrong password stays locked.
+- A solid AES-256 7z archive opens with the right password when the smaller file is not first.
+
 ## [0.1.2] - 2026-12-13
 
 ### Added
