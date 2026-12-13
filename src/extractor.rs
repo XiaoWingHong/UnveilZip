@@ -476,7 +476,10 @@ pub fn inspect_job(
                         Some((_, best_sz)) if uncomp < best_sz => smallest_enc = Some((i, uncomp)),
                         _ => {}
                     }
-                } else if fallback_empty_enc.map(|(_, aes)| !aes && is_aes).unwrap_or(true) {
+                } else if fallback_empty_enc
+                    .map(|(_, aes)| !aes && is_aes)
+                    .unwrap_or(true)
+                {
                     fallback_empty_enc = Some((i, is_aes));
                 }
             }
