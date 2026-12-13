@@ -262,6 +262,9 @@ fn verify_7z_stream_password(job: &ArchiveJob, pw: &str) -> Result<(), (bool, bo
         loop {
             let n = reader.read(&mut buf)?;
             if n == 0 {
+                if read_total < cap {
+                    return Err(sevenz_rust::Error::ChecksumVerificationFailed);
+                }
                 break;
             }
             read_total += n as u64;
@@ -370,6 +373,29 @@ pub fn inspect_7z_builtin(
     }
 }
 
+fn output_limit_error(
+    written_bytes: u64,
+    total_compressed: u64,
+    settings: &EngineSettings,
+) -> Option<String> {
+    if written_bytes > settings.max_total_uncompressed_bytes {
+        return Some(format!(
+            "Extraction aborted: output exceeds {} MB limit.",
+            settings.max_total_uncompressed_bytes / (1024 * 1024)
+        ));
+    }
+    if written_bytes >= settings.min_ratio_check_bytes {
+        let ratio = written_bytes as f64 / total_compressed as f64;
+        if ratio > settings.max_compression_ratio {
+            return Some(format!(
+                "Zip-bomb guard triggered: expansion ratio {ratio:.1}x exceeds {:.0}x.",
+                settings.max_compression_ratio
+            ));
+        }
+    }
+    None
+}
+
 pub fn extract_7z_builtin(
     job: &ArchiveJob,
     stage_dir: &Path,
@@ -452,7 +478,28 @@ pub fn extract_7z_builtin(
                 blocked += 1;
             }
             if entry.has_stream() && entry.size() > 0 {
-                io::copy(r, &mut io::sink())?;
+                let mut drained = 0u64;
+                let mut buf = [0u8; 65536];
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        cancelled = true;
+                        return Ok(false);
+                    }
+                    let n = r.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    drained += n as u64;
+                    written_bytes += n as u64;
+                    if let Some(err) = output_limit_error(written_bytes, total_compressed, settings)
+                    {
+                        bomb_error = Some(err);
+                        return Ok(false);
+                    }
+                }
+                if drained < entry.size() {
+                    return Err(sevenz_rust::Error::ChecksumVerificationFailed);
+                }
             }
             return Ok(true);
         };
@@ -469,6 +516,7 @@ pub fn extract_7z_builtin(
         }
         let mut out = File::create(&lp)?;
         let mut buf = [0u8; 65536];
+        let mut entry_read = 0u64;
         loop {
             if cancel.load(Ordering::Relaxed) {
                 cancelled = true;
@@ -479,25 +527,16 @@ pub fn extract_7z_builtin(
                 break;
             }
             out.write_all(&buf[..n])?;
+            entry_read += n as u64;
             written_bytes += n as u64;
             report(on_progress, entry.name(), completed, written_bytes);
-            if written_bytes > settings.max_total_uncompressed_bytes {
-                bomb_error = Some(format!(
-                    "Extraction aborted: output exceeds {} MB limit.",
-                    settings.max_total_uncompressed_bytes / (1024 * 1024)
-                ));
+            if let Some(err) = output_limit_error(written_bytes, total_compressed, settings) {
+                bomb_error = Some(err);
                 return Ok(false);
             }
-            if written_bytes >= settings.min_ratio_check_bytes {
-                let ratio = written_bytes as f64 / total_compressed as f64;
-                if ratio > settings.max_compression_ratio {
-                    bomb_error = Some(format!(
-                        "Zip-bomb guard triggered: expansion ratio {ratio:.1}x exceeds {:.0}x.",
-                        settings.max_compression_ratio
-                    ));
-                    return Ok(false);
-                }
-            }
+        }
+        if entry_read < entry.size() {
+            return Err(sevenz_rust::Error::ChecksumVerificationFailed);
         }
         drop(out);
         if settings.preserve_motw {
