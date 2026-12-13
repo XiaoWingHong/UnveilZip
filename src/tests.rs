@@ -1251,7 +1251,7 @@ fn test_35_empty_aes_zip_with_only_zero_byte_member_extracts() {
 
     let (wrong, _) = bridge.try_job_password(&job_id, "nope", false);
     assert!(!wrong);
-    let (ok_w, _, _) = bridge.extract_jobs_sync(&[job_id.clone()], Some(&out));
+    let (ok_w, _, _) = bridge.extract_jobs_sync(std::slice::from_ref(&job_id), Some(&out));
     assert_eq!(ok_w, 0);
     assert!(!out.join("locked/empty.txt").exists());
 
