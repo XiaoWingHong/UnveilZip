@@ -1,3 +1,4 @@
+use crate::models::UiMessage;
 use serde_json::Value;
 use std::sync::OnceLock;
 
@@ -95,4 +96,26 @@ pub fn t(locale: &str, key: &str) -> String {
     lookup(loc, key)
         .or_else(|| lookup("en_US", key))
         .unwrap_or_else(|| key.to_string())
+}
+
+pub fn render_msg(locale: &str, msg: &UiMessage) -> String {
+    let mut text = t(locale, &msg.key);
+    for (key, value) in &msg.vars {
+        text = text.replace(&format!("{{{key}}}"), value);
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_msg;
+    use crate::models::ui_msg;
+
+    #[test]
+    fn render_msg_substitutes_placeholders() {
+        let msg = ui_msg("dialog.shellFiles").var("done", 2).var("total", 5);
+        assert_eq!(render_msg("en_US", &msg), "2 of 5 files");
+        assert_eq!(render_msg("zh_CN", &msg), "2 / 5 个文件");
+        assert_eq!(render_msg("zh_TW", &msg), "2 / 5 個檔案");
+    }
 }

@@ -1,14 +1,24 @@
 use crate::models::{
-    ArchiveJob, ArchiveMember, EngineSettings, RISKY_EXTENSIONS, WINDOWS_RESERVED_STEMS,
+    ArchiveJob, ArchiveMember, EngineSettings, ExtractError, ExtractProgress, RISKY_EXTENSIONS,
+    WINDOWS_RESERVED_STEMS,
 };
 use crate::streams::open_raw_stream;
-use crate::win32::{long_path, write_zone_identifier};
+use crate::win32::{long_path, remove_tree, write_zone_identifier};
 use sevenz_rust::{Password, SevenZReader};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub enum Builtin7zExtractFail {
+    Cancelled,
+    Unsupported(String),
+    Engine(String),
+}
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -336,44 +346,81 @@ pub fn inspect_7z_builtin(
     }
 }
 
-pub fn extract_7z_builtin<F>(
+pub fn extract_7z_builtin(
     job: &ArchiveJob,
     stage_dir: &Path,
     password: Option<&str>,
     settings: &EngineSettings,
     motw_raw: Option<&str>,
-    mut on_progress: F,
-) -> Result<(Vec<PathBuf>, usize), (bool, String)>
-where
-    F: FnMut(u8),
-{
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(&ExtractProgress),
+) -> Result<(Vec<PathBuf>, usize), Builtin7zExtractFail> {
     let stream = open_raw_stream(&job.parts, job.archive_offset, false);
     let total_compressed = stream.total_size.max(1);
     let pw = password.map(Password::from).unwrap_or_else(Password::empty);
     let mut reader = SevenZReader::new(stream, total_compressed, pw).map_err(|e| {
         let msg = e.to_string();
-        (is_unsupported_codec_msg(&msg), msg)
+        if is_unsupported_codec_msg(&msg) {
+            Builtin7zExtractFail::Unsupported(msg)
+        } else {
+            Builtin7zExtractFail::Engine(msg)
+        }
     })?;
 
     let total_entries = reader
         .archive()
         .files
         .iter()
-        .filter(|f| !f.is_anti_item)
+        .filter(|f| !f.is_anti_item && !f.is_directory())
         .count()
         .max(1);
+    let total_bytes: u64 = job
+        .members
+        .iter()
+        .filter(|m| !m.is_dir)
+        .map(|m| m.uncompressed_size)
+        .sum();
 
     let mut created: Vec<PathBuf> = Vec::new();
     let mut blocked = 0usize;
     let mut written_bytes = 0u64;
-    let mut idx = 0usize;
+    let mut completed = 0usize;
     let mut bomb_error: Option<String> = None;
+    let mut cancelled = false;
+
+    let report = |on_progress: &mut dyn FnMut(&ExtractProgress),
+                  name: &str,
+                  completed: usize,
+                  written: u64| {
+        let percent = written
+            .saturating_mul(100)
+            .checked_div(total_bytes)
+            .or_else(|| {
+                (completed as u64)
+                    .saturating_mul(100)
+                    .checked_div(total_entries as u64)
+            })
+            .map(|value| value.min(100) as u8)
+            .unwrap_or(0);
+        on_progress(&ExtractProgress {
+            percent,
+            current_entry: name.to_string(),
+            completed_entries: completed,
+            total_entries,
+            written_bytes: written,
+            total_bytes,
+            indeterminate: false,
+        });
+    };
 
     let res = reader.for_each_entries(|entry, r| {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            return Ok(false);
+        }
         if entry.is_anti_item {
             return Ok(true);
         }
-        idx += 1;
         let (rel_opt, escaped, _risky) =
             sanitize_member_relpath(entry.name(), settings.block_zip_slip);
         if escaped && settings.block_zip_slip {
@@ -388,21 +435,26 @@ where
         if entry.is_directory() {
             fs::create_dir_all(&lp)?;
             created.push(target);
-            on_progress(((idx * 80) / total_entries).min(80) as u8);
             return Ok(true);
         }
+        report(on_progress, entry.name(), completed, written_bytes);
         if let Some(parent) = lp.parent() {
             fs::create_dir_all(parent)?;
         }
         let mut out = File::create(&lp)?;
         let mut buf = [0u8; 65536];
         loop {
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                return Ok(false);
+            }
             let n = r.read(&mut buf)?;
             if n == 0 {
                 break;
             }
             out.write_all(&buf[..n])?;
             written_bytes += n as u64;
+            report(on_progress, entry.name(), completed, written_bytes);
             if written_bytes > settings.max_total_uncompressed_bytes {
                 bomb_error = Some(format!(
                     "Extraction aborted: output exceeds {} MB limit.",
@@ -426,16 +478,23 @@ where
             write_zone_identifier(&target, motw_raw);
         }
         created.push(target);
-        on_progress(((idx * 80) / total_entries).min(80) as u8);
+        completed += 1;
+        report(on_progress, entry.name(), completed, written_bytes);
         Ok(true)
     });
 
+    if cancelled || cancel.load(Ordering::Relaxed) {
+        return Err(Builtin7zExtractFail::Cancelled);
+    }
     if let Some(err) = bomb_error {
-        return Err((false, err));
+        return Err(Builtin7zExtractFail::Engine(err));
     }
     if let Err(e) = res {
         let msg = e.to_string();
-        return Err((is_unsupported_codec_msg(&msg), msg));
+        if is_unsupported_codec_msg(&msg) {
+            return Err(Builtin7zExtractFail::Unsupported(msg));
+        }
+        return Err(Builtin7zExtractFail::Engine(msg));
     }
     Ok((created, blocked))
 }
@@ -455,7 +514,15 @@ struct CanonicalStaging {
 
 impl Drop for CanonicalStaging {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        let _ = remove_tree(&self.dir);
+    }
+}
+
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = remove_tree(&self.0);
     }
 }
 
@@ -486,24 +553,30 @@ fn stage_canonical_volumes(job: &ArchiveJob) -> io::Result<CanonicalStaging> {
     }
 
     let fmt = job.archive_format.as_deref().unwrap_or("7z");
-    let mut entry_path = stage.join(format!("archive.{fmt}"));
+    let entry_path = stage.join(format!("archive.{fmt}"));
 
-    if job.parts.len() == 1 {
-        link_or_copy(&job.parts[0].path, &entry_path, job.archive_offset)?;
-    } else if job.kind == "rar_volume" {
-        for (i, part) in job.parts.iter().enumerate() {
-            let name = format!("archive.part{:04}.rar", i + 1);
-            let dst = stage.join(&name);
-            link_or_copy(
-                &part.path,
-                &dst,
-                if i == 0 { job.archive_offset } else { 0 },
-            )?;
-            if i == 0 {
-                entry_path = dst;
-            }
+    let copied = (|| -> io::Result<PathBuf> {
+        if job.parts.len() == 1 {
+            link_or_copy(&job.parts[0].path, &entry_path, job.archive_offset)?;
+            return Ok(entry_path);
         }
-    } else {
+        if job.kind == "rar_volume" {
+            let mut first = entry_path;
+            for (i, part) in job.parts.iter().enumerate() {
+                let name = format!("archive.part{:04}.rar", i + 1);
+                let dst = stage.join(&name);
+                link_or_copy(
+                    &part.path,
+                    &dst,
+                    if i == 0 { job.archive_offset } else { 0 },
+                )?;
+                if i == 0 {
+                    first = dst;
+                }
+            }
+            return Ok(first);
+        }
+        let mut first = entry_path;
         for (i, part) in job.parts.iter().enumerate() {
             let name = format!("archive.{fmt}.{:03}", i + 1);
             let dst = stage.join(&name);
@@ -513,15 +586,22 @@ fn stage_canonical_volumes(job: &ArchiveJob) -> io::Result<CanonicalStaging> {
                 if i == 0 { job.archive_offset } else { 0 },
             )?;
             if i == 0 {
-                entry_path = dst;
+                first = dst;
             }
         }
-    }
+        Ok(first)
+    })();
 
-    Ok(CanonicalStaging {
-        dir: stage,
-        entry_path,
-    })
+    match copied {
+        Ok(entry_path) => Ok(CanonicalStaging {
+            dir: stage,
+            entry_path,
+        }),
+        Err(err) => {
+            let _ = remove_tree(&stage);
+            Err(err)
+        }
+    }
 }
 
 fn parse_7z_slt(stdout: &str, settings: &EngineSettings) -> Vec<ArchiveMember> {
@@ -697,6 +777,7 @@ pub fn inspect_with_external_7z(
         .to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn extract_with_external_7z(
     exe: &str,
     job: &ArchiveJob,
@@ -704,30 +785,77 @@ pub fn extract_with_external_7z(
     password: Option<&str>,
     settings: &EngineSettings,
     motw_raw: Option<&str>,
-) -> Result<(Vec<PathBuf>, usize), String> {
-    let staged = stage_canonical_volumes(job).map_err(|e| e.to_string())?;
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(&ExtractProgress),
+) -> Result<(Vec<PathBuf>, usize), ExtractError> {
+    let staged = stage_canonical_volumes(job).map_err(|e| ExtractError::engine(e.to_string()))?;
     let raw_out = stage_dir
         .parent()
         .unwrap_or(stage_dir)
         .join(format!(".unveilzip_7zraw_{}", crate::models::new_id("r")));
-    fs::create_dir_all(&raw_out).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&raw_out).map_err(|e| ExtractError::engine(e.to_string()))?;
+    let _raw_guard = RemoveOnDrop(raw_out.clone());
 
     let pw_arg = format!("-p{}", password.unwrap_or(""));
     let out_arg = format!("-o{}", raw_out.display());
-    let output = new_7z_command(exe)
+    let mut child = match new_7z_command(exe)
         .args(["x", "-y", "-bd", "-snl", "-snh", &pw_arg, &out_arg])
         .arg(&staged.entry_path)
-        .output()
-        .map_err(|e| e.to_string())?;
+        .stderr(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => return Err(ExtractError::engine(e.to_string())),
+    };
+    // A shimmed 7z.exe can survive kill() and keep the stage directory open.
+    // The job object kills that tree when this guard drops.
+    let _job = assign_kill_job(&child);
+    let mut stderr = child.stderr.take();
+    let stderr_buf = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(err) = stderr.as_mut() {
+            let _ = std::io::copy(err, &mut buf);
+        }
+        buf
+    });
 
-    if !output.status.success() {
-        let _ = fs::remove_dir_all(&raw_out);
-        let msg = String::from_utf8_lossy(&output.stderr);
-        return Err(msg
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("7-Zip extraction failed")
-            .to_string());
+    on_progress(&ExtractProgress {
+        percent: 0,
+        current_entry: String::new(),
+        completed_entries: 0,
+        total_entries: 0,
+        written_bytes: 0,
+        total_bytes: job.total_bytes,
+        indeterminate: true,
+    });
+
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            stop_child(&mut child);
+            drop(stderr_buf);
+            return Err(ExtractError::Cancelled);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => thread::sleep(Duration::from_millis(30)),
+            Err(e) => {
+                stop_child(&mut child);
+                drop(stderr_buf);
+                return Err(ExtractError::engine(e.to_string()));
+            }
+        }
+    };
+    let stderr_bytes = stderr_buf.join().unwrap_or_default();
+
+    if !status.success() {
+        let msg = String::from_utf8_lossy(&stderr_bytes);
+        return Err(ExtractError::engine(
+            msg.lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("7-Zip extraction failed")
+                .to_string(),
+        ));
     }
 
     let total_compressed = job.total_bytes.max(1);
@@ -738,6 +866,9 @@ pub fn extract_with_external_7z(
     let mut visited = HashSet::new();
 
     while let Some(dir) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ExtractError::Cancelled);
+        }
         if !visited.insert(dir.clone()) {
             continue;
         }
@@ -776,15 +907,17 @@ pub fn extract_with_external_7z(
             } else {
                 written_bytes += meta.len();
                 if written_bytes > settings.max_total_uncompressed_bytes {
-                    let _ = fs::remove_dir_all(&raw_out);
-                    return Err("Extraction aborted: output exceeds max byte limit.".to_string());
+                    return Err(ExtractError::engine(
+                        "Extraction aborted: output exceeds max byte limit.".to_string(),
+                    ));
                 }
                 if written_bytes >= settings.min_ratio_check_bytes
                     && (written_bytes as f64 / total_compressed as f64)
                         > settings.max_compression_ratio
                 {
-                    let _ = fs::remove_dir_all(&raw_out);
-                    return Err("Zip-bomb guard triggered during 7-Zip extraction.".to_string());
+                    return Err(ExtractError::engine(
+                        "Zip-bomb guard triggered during 7-Zip extraction.".to_string(),
+                    ));
                 }
                 if let Some(par) = dst.parent() {
                     let _ = fs::create_dir_all(long_path(par));
@@ -795,8 +928,7 @@ pub fn extract_with_external_7z(
                     Ok::<(), io::Error>(())
                 });
                 if let Err(e) = moved {
-                    let _ = fs::remove_dir_all(&raw_out);
-                    return Err(e.to_string());
+                    return Err(ExtractError::engine(e.to_string()));
                 }
                 if settings.preserve_motw {
                     write_zone_identifier(&dst, motw_raw);
@@ -806,6 +938,309 @@ pub fn extract_with_external_7z(
         }
     }
 
-    let _ = fs::remove_dir_all(&raw_out);
     Ok((created, blocked))
+}
+
+fn stop_child(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if Instant::now() >= deadline => return,
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+#[cfg(windows)]
+struct KillOnDropJob(*mut core::ffi::c_void);
+
+#[cfg(windows)]
+impl KillOnDropJob {
+    fn assign(child: &std::process::Child) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateJobObjectW(
+                attrs: *const core::ffi::c_void,
+                name: *const u16,
+            ) -> *mut core::ffi::c_void;
+            fn SetInformationJobObject(
+                job: *mut core::ffi::c_void,
+                class: i32,
+                info: *const core::ffi::c_void,
+                len: u32,
+            ) -> i32;
+            fn AssignProcessToJobObject(
+                job: *mut core::ffi::c_void,
+                process: *mut core::ffi::c_void,
+            ) -> i32;
+            fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+        }
+        #[repr(C)]
+        struct BasicLimit {
+            per_process_user_time: i64,
+            per_job_user_time: i64,
+            limit_flags: u32,
+            min_ws: usize,
+            max_ws: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+        }
+        #[repr(C)]
+        struct IoCounters {
+            read_operation_count: u64,
+            write_operation_count: u64,
+            other_operation_count: u64,
+            read_transfer_count: u64,
+            write_transfer_count: u64,
+            other_transfer_count: u64,
+        }
+        /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` is only valid with class 9.
+        #[repr(C)]
+        struct ExtendedLimit {
+            basic: BasicLimit,
+            io: IoCounters,
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory_used: usize,
+            peak_job_memory_used: usize,
+        }
+        const JOB_OBJECT_EXTENDED_LIMIT: i32 = 9;
+        const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let info = ExtendedLimit {
+                basic: BasicLimit {
+                    per_process_user_time: 0,
+                    per_job_user_time: 0,
+                    limit_flags: KILL_ON_JOB_CLOSE,
+                    min_ws: 0,
+                    max_ws: 0,
+                    active_process_limit: 0,
+                    affinity: 0,
+                    priority_class: 0,
+                    scheduling_class: 0,
+                },
+                io: IoCounters {
+                    read_operation_count: 0,
+                    write_operation_count: 0,
+                    other_operation_count: 0,
+                    read_transfer_count: 0,
+                    write_transfer_count: 0,
+                    other_transfer_count: 0,
+                },
+                process_memory_limit: 0,
+                job_memory_limit: 0,
+                peak_process_memory_used: 0,
+                peak_job_memory_used: 0,
+            };
+            if SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT,
+                &info as *const ExtendedLimit as *const core::ffi::c_void,
+                std::mem::size_of::<ExtendedLimit>() as u32,
+            ) == 0
+            {
+                CloseHandle(job);
+                return None;
+            }
+            if AssignProcessToJobObject(job, child.as_raw_handle()) == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self(job))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for KillOnDropJob {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+        }
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn assign_kill_job(child: &std::process::Child) -> Option<KillOnDropJob> {
+    KillOnDropJob::assign(child)
+}
+
+#[cfg(not(windows))]
+fn assign_kill_job(_child: &std::process::Child) -> Option<()> {
+    None
+}
+
+#[cfg(all(test, unix))]
+mod external_cleanup_tests {
+    use super::extract_with_external_7z;
+    use crate::models::{ArchiveJob, ExtractError, FileProbe, UiMessage};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    fn probe(path: PathBuf) -> FileProbe {
+        FileProbe {
+            path,
+            size: 4,
+            claimed_ext: "7z".into(),
+            mtime: 0.0,
+            quick_hash: "x".into(),
+            cover_format: None,
+            detected_format: Some("7z".into()),
+            archive_offset: 0,
+            is_polyglot: false,
+            missing_pk_prefix: false,
+            has_zip_eocd: false,
+            eocd_file_offset: None,
+            eocd_cd_size: None,
+            eocd_cd_offset: None,
+            eocd_disk_number: 0,
+            eocd_cd_start_disk: 0,
+            seven_zip_expected_total: None,
+            rar_is_volume: false,
+            rar_volume_number: None,
+            host_url: None,
+            motw_raw: None,
+        }
+    }
+
+    fn job(path: PathBuf) -> ArchiveJob {
+        ArchiveJob {
+            job_id: "j".into(),
+            title: "arc.7z".into(),
+            parts: vec![probe(path)],
+            archive_format: Some("7z".into()),
+            archive_offset: 0,
+            total_bytes: 4,
+            expected_total_bytes: None,
+            kind: "single".into(),
+            missing_pk_prefix: false,
+            status: "ready".into(),
+            status_message: UiMessage::default(),
+            order_confidence: "high".into(),
+            header_encrypted: false,
+            matched_password: None,
+            matched_password_label: None,
+            detected_encoding: "auto".into(),
+            selected_encoding: "auto".into(),
+            members: Vec::new(),
+            warning_messages: Vec::new(),
+            output_dir: None,
+            created_paths: Vec::new(),
+            progress: 0,
+            depth: 0,
+            parent_title: None,
+            backend: "7z".into(),
+            nested_reports: Vec::new(),
+            followup_jobs: Vec::new(),
+        }
+    }
+
+    fn leftovers(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("unveilzip_7zraw") || n.contains("unveilzip_vol"))
+            .collect()
+    }
+
+    #[test]
+    fn copy_and_spawn_failure_remove_external_staging() {
+        let dir =
+            std::env::temp_dir().join(format!("unveil_7zclean_{}", crate::models::new_id("z")));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("arc.bin");
+        fs::write(&src, b"data").unwrap();
+        let missing = job(src.clone());
+        fs::remove_file(&src).unwrap();
+        let stage = dir.join("stage");
+        fs::create_dir_all(&stage).unwrap();
+        let settings = crate::models::EngineSettings::default();
+        let cancel = AtomicBool::new(false);
+        let err = extract_with_external_7z(
+            "7z",
+            &missing,
+            &stage,
+            None,
+            &settings,
+            None,
+            &cancel,
+            &mut |_| {},
+        );
+        assert!(err.is_err());
+        assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+
+        fs::write(&src, b"data").unwrap();
+        let spawned = job(src);
+        let err = extract_with_external_7z(
+            dir.join("missing-7z").to_str().unwrap(),
+            &spawned,
+            &stage,
+            None,
+            &settings,
+            None,
+            &cancel,
+            &mut |_| {},
+        );
+        assert!(matches!(err, Err(ExtractError::Engine(_))));
+        assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_during_external_7z_does_not_hang_and_stays_indeterminate() {
+        let dir =
+            std::env::temp_dir().join(format!("unveil_7zcancel_{}", crate::models::new_id("z")));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("arc.bin");
+        fs::write(&src, b"data").unwrap();
+        let script = dir.join("sleep7z.sh");
+        fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        let mut perm = fs::metadata(&script).unwrap().permissions();
+        perm.set_mode(0o755);
+        fs::set_permissions(&script, perm).unwrap();
+        let stage = dir.join("stage");
+        fs::create_dir_all(&stage).unwrap();
+        let settings = crate::models::EngineSettings::default();
+        let cancel = AtomicBool::new(false);
+        let mut saw_marquee = false;
+        let started = Instant::now();
+        let err = extract_with_external_7z(
+            script.to_str().unwrap(),
+            &job(src),
+            &stage,
+            None,
+            &settings,
+            None,
+            &cancel,
+            &mut |progress| {
+                if progress.indeterminate {
+                    saw_marquee = true;
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+        assert!(started.elapsed().as_secs() < 5, "wait hung");
+        assert!(matches!(err, Err(ExtractError::Cancelled)));
+        assert!(saw_marquee);
+        assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

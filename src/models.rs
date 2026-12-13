@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 pub const PW_ENTERED: &str = "pwSource.entered";
 pub const PW_FORUM: &str = "pwSource.forum";
@@ -137,6 +138,95 @@ impl UiMessage {
 
 pub fn ui_msg(key: &str) -> UiMessage {
     UiMessage::new(key)
+}
+
+/// One observation from a running extract. Percent is 0–100.
+/// `indeterminate` keeps a bar in its marquee state while an external tool
+/// has not reported a byte count yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractProgress {
+    pub percent: u8,
+    pub current_entry: String,
+    pub completed_entries: usize,
+    pub total_entries: usize,
+    pub written_bytes: u64,
+    pub total_bytes: u64,
+    pub indeterminate: bool,
+}
+
+impl ExtractProgress {
+    pub fn idle() -> Self {
+        Self {
+            percent: 0,
+            current_entry: String::new(),
+            completed_entries: 0,
+            total_entries: 0,
+            written_bytes: 0,
+            total_bytes: 0,
+            indeterminate: false,
+        }
+    }
+}
+
+/// UI progress gate. At most about ten updates a second, and the sample that
+/// is published always carries the latest percent. 100% is never dropped.
+/// A change into or out of the indeterminate marquee is never dropped, so an
+/// external 7z sample that arrives inside the window still reaches the bar.
+#[derive(Debug)]
+pub struct ProgressGate {
+    last_at: Option<Instant>,
+    last_indeterminate: Option<bool>,
+}
+
+impl ProgressGate {
+    pub fn new() -> Self {
+        Self {
+            last_at: None,
+            last_indeterminate: None,
+        }
+    }
+
+    pub fn allow(&mut self, progress: &ExtractProgress) -> bool {
+        let now = Instant::now();
+        let due = self
+            .last_at
+            .map(|at| now.saturating_duration_since(at) >= Duration::from_millis(100))
+            .unwrap_or(true);
+        let mode_changed = self.last_indeterminate != Some(progress.indeterminate);
+        if progress.percent == 100 || due || mode_changed {
+            self.last_at = Some(now);
+            self.last_indeterminate = Some(progress.indeterminate);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Default for ProgressGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Cancel is a user stop, not an engine failure. Callers must not show it as a failure dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtractError {
+    Cancelled,
+    Engine(String),
+}
+
+impl ExtractError {
+    pub fn engine(msg: impl Into<String>) -> Self {
+        Self::Engine(msg.into())
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::Engine(msg) => msg,
+        }
+    }
 }
 
 pub fn ui_error_from_engine(raw: &str) -> UiMessage {
@@ -327,3 +417,21 @@ pub const WINDOWS_RESERVED_STEMS: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::{ExtractProgress, ProgressGate};
+
+    #[test]
+    fn zero_percent_then_indeterminate_is_allowed() {
+        let mut gate = ProgressGate::new();
+        let zero = ExtractProgress::idle();
+        assert_eq!(zero.percent, 0);
+        assert!(!zero.indeterminate);
+        assert!(gate.allow(&zero));
+        let mut marquee = ExtractProgress::idle();
+        marquee.indeterminate = true;
+        assert!(gate.allow(&marquee));
+        assert!(!gate.allow(&marquee));
+    }
+}

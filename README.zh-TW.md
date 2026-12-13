@@ -62,6 +62,16 @@
 
 ### 註冊檔案總管右鍵選單（免系統管理員權限）
 
+為檔案和資料夾註冊 **UnveilZip** 子選單（`HKCU`）。再次註冊會刪除舊的直接命令 **Unveil with UnveilZip**，避免檔案總管留下那個動詞。子選單文字為英文：
+
+- Extract Here
+- Extract to "*\"
+- Extract files...
+
+Extract Here 與 Extract to "*\" 會開啟一個小進度視窗，解壓完成後視窗關閉，而且不會開啟主視窗。Extract files... 會先選擇一個目標資料夾；取消選擇則直接結束，不顯示進度視窗。需要密碼、安全確認或失敗時，視窗保持開啟。在警告或失敗中選擇 Open in UnveilZip 才會啟動主視窗。
+
+檔案總管會為每個選取的檔案啟動一個處理程序。這些處理程序共用 `%LOCALAPPDATA%\UnveilZip\shell-batch-<action>.json`，只顯示一個進度視窗。這個鎖不是 `instance.json`，已經開啟的主視窗不會把這次解壓拿走。
+
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\installer\register_context_menu.ps1
 ```
@@ -81,6 +91,7 @@ powershell -ExecutionPolicy Bypass -File .\installer\unregister_context_menu.ps1
 ```powershell
 .\UnveilZip.exe --inspect-only .\file1.mp4 .\file2.jpg
 .\UnveilZip.exe --extract -o D:\Unpacked -p secret123 --save-password .\disguised.mp4
+.\UnveilZip.exe --action extract-here .\archive.zip
 ```
 
 ## 從原始碼編譯
