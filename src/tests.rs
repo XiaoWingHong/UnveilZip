@@ -1402,7 +1402,10 @@ fn test_33_redrop_of_listed_parts_replaces_incomplete_cards() {
         .as_array()
         .unwrap()
         .len();
-    assert_eq!(stuck, 2, "setup should leave both parts on incomplete cards");
+    assert_eq!(
+        stuck, 2,
+        "setup should leave both parts on incomplete cards"
+    );
     let (added, dupes) = bridge.enqueue_paths(&[head, tail], false);
     assert_eq!(dupes, 0, "a complete set must not toast as already listed");
     assert_eq!(added.len(), 1);
@@ -1441,11 +1444,11 @@ fn test_34_nested_count_ignores_unpacked_failures_and_undo_clears_reports() {
         .expect("parent job");
     assert_eq!(parent["depth"], 0);
     let reports = parent["nestedReports"].as_array().unwrap();
-    assert!(reports.len() > 1, "expected a locked inner report: {reports:?}");
-    assert_eq!(
-        reports.iter().filter(|r| r["status"] == "done").count(),
-        1
+    assert!(
+        reports.len() > 1,
+        "expected a locked inner report: {reports:?}"
     );
+    assert_eq!(reports.iter().filter(|r| r["status"] == "done").count(), 1);
     assert!(reports.iter().any(|r| r["status"] != "done"));
     assert!(reports
         .iter()
