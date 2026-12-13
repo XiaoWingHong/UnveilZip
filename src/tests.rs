@@ -1,7 +1,12 @@
 use crate::bridge::{AppBridge, UiHost};
 use crate::detector::parse_7z_start_header;
-use crate::extractor::{apply_encoding_to_job, clean_output_stem, detect_legacy_encoding};
+use crate::extractor::{
+    apply_encoding_to_job, clean_output_stem, detect_legacy_encoding, extract_job_single,
+    inspect_job, DestinationPolicy,
+};
+use crate::grouper::group_paths_into_jobs;
 use crate::i18n::{locale_from_lcid, normalize_locale, t, translations};
+use crate::models::ExtractError;
 use crate::models::{
     has_legacy_encoding, new_id, ArchiveJob, ArchiveMember, EngineSettings, UiMessage,
 };
@@ -1473,4 +1478,146 @@ fn test_34_nested_count_ignores_unpacked_failures_and_undo_clears_reports() {
         "undo left nested reports: {}",
         parent2["nestedReports"]
     );
+}
+
+fn ready_job(path: &Path) -> (ArchiveJob, PasswordVault, EngineSettings) {
+    let settings = EngineSettings {
+        extract_nested: false,
+        ..EngineSettings::default()
+    };
+    let (mut jobs, _) = group_paths_into_jobs(&[path.to_path_buf()], &settings, 0, None);
+    let mut job = jobs.pop().expect("grouped job");
+    let mut vault = PasswordVault::open(&path.with_file_name("vault-unused.json"));
+    inspect_job(&mut job, &mut vault, &settings, &[]);
+    assert_eq!(job.status, "ready", "inspect status {}", job.status);
+    (job, vault, settings)
+}
+
+fn assert_no_stage_dirs(dir: &Path) {
+    if !dir.is_dir() {
+        return;
+    }
+    for entry in fs::read_dir(dir).unwrap() {
+        let name = entry.unwrap().file_name();
+        let n = name.to_string_lossy();
+        assert!(
+            !n.contains("unveilzip_stage")
+                && !n.contains("unveilzip_7zraw")
+                && !n.contains("unveilzip_vol"),
+            "stage dir left behind: {n} in {}",
+            dir.display()
+        );
+    }
+}
+
+#[test]
+fn destination_flat_in_parent_subfolder_and_directory() {
+    let tmp = TempDir::new("destpol");
+    let zip_bytes = make_zip_bytes(&[("hello.txt", b"hi")], None, true);
+    let here = tmp.join("notes.zip");
+    fs::write(&here, &zip_bytes).unwrap();
+    let (mut job, mut vault, settings) = ready_job(&here);
+    let cancel = AtomicBool::new(false);
+    extract_job_single(
+        &mut job,
+        &mut vault,
+        &settings,
+        &DestinationPolicy::FlatInParent,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(fs::read_to_string(tmp.join("hello.txt")).unwrap(), "hi");
+    assert!(!tmp.join("notes").exists());
+
+    let sub = tmp.join("bundle.zip");
+    fs::write(&sub, &zip_bytes).unwrap();
+    let (mut job, mut vault, settings) = ready_job(&sub);
+    extract_job_single(
+        &mut job,
+        &mut vault,
+        &settings,
+        &DestinationPolicy::SubfolderInParent,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(tmp.join("bundle").join("hello.txt")).unwrap(),
+        "hi"
+    );
+
+    let picked = tmp.join("picked");
+    fs::create_dir_all(&picked).unwrap();
+    let named = tmp.join("elsewhere.zip");
+    fs::write(&named, &zip_bytes).unwrap();
+    let (mut job, mut vault, settings) = ready_job(&named);
+    extract_job_single(
+        &mut job,
+        &mut vault,
+        &settings,
+        &DestinationPolicy::FlatInDirectory(picked.clone()),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(fs::read_to_string(picked.join("hello.txt")).unwrap(), "hi");
+    assert!(!picked.join("elsewhere").exists());
+}
+
+#[test]
+fn extract_reports_per_entry_progress() {
+    let tmp = TempDir::new("progress");
+    let zip_bytes = make_zip_bytes(&[("a.txt", b"aaa"), ("b.txt", b"bbbb")], None, true);
+    let path = tmp.join("two.zip");
+    fs::write(&path, zip_bytes).unwrap();
+    let (mut job, mut vault, settings) = ready_job(&path);
+    let cancel = AtomicBool::new(false);
+    let mut seen = Vec::new();
+    extract_job_single(
+        &mut job,
+        &mut vault,
+        &settings,
+        &DestinationPolicy::FlatInParent,
+        &cancel,
+        |p| seen.push(p.clone()),
+    )
+    .unwrap();
+    let names: Vec<_> = seen
+        .iter()
+        .map(|p| p.current_entry.as_str())
+        .filter(|n| !n.is_empty())
+        .collect();
+    assert!(names.iter().any(|n| n.contains("a.txt")), "{names:?}");
+    assert!(names.iter().any(|n| n.contains("b.txt")), "{names:?}");
+    assert!(seen.iter().any(|p| p.completed_entries >= 1));
+    let last = seen.last().unwrap();
+    assert_eq!(last.percent, 100);
+    assert_eq!(last.completed_entries, last.total_entries);
+    assert!(last.total_bytes >= 7);
+}
+
+#[test]
+fn extract_cancel_leaves_no_destination_files_or_stage_dirs() {
+    let tmp = TempDir::new("cancel");
+    let work = tmp.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let payload = vec![7u8; 1024 * 1024];
+    let zip_bytes = make_zip_bytes(&[("blob.bin", &payload)], None, true);
+    let path = work.join("big.zip");
+    fs::write(&path, zip_bytes).unwrap();
+    let (mut job, mut vault, settings) = ready_job(&path);
+    let cancel = AtomicBool::new(false);
+    let res = extract_job_single(
+        &mut job,
+        &mut vault,
+        &settings,
+        &DestinationPolicy::FlatInParent,
+        &cancel,
+        |_| cancel.store(true, Ordering::Relaxed),
+    );
+    assert_eq!(res, Err(ExtractError::Cancelled));
+    assert!(!work.join("blob.bin").exists());
+    assert_no_stage_dirs(&tmp.path);
+    assert_no_stage_dirs(&work);
 }

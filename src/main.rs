@@ -2,6 +2,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod bridge;
+mod cli;
 mod detector;
 mod extractor;
 mod grouper;
@@ -9,7 +10,10 @@ mod history;
 mod i18n;
 mod ipc;
 mod models;
+#[cfg(windows)]
+mod progress_win;
 mod sevenz;
+mod shell_job;
 mod streams;
 mod vault;
 mod watcher;
@@ -19,84 +23,67 @@ mod win32;
 mod tests;
 
 use crate::bridge::AppBridge;
+use crate::cli::{help_text, parse_launch, LaunchCommand};
 use crate::models::APP_VERSION;
 use crate::win32::get_app_data_dir;
 use std::path::PathBuf;
 
-fn run_cli(args: &[String]) -> Option<i32> {
-    let mut inspect_only = false;
-    let mut extract = false;
-    let mut out_dir: Option<PathBuf> = None;
-    let mut passwords: Vec<String> = Vec::new();
-    let mut save_pw = false;
-    let mut paths: Vec<PathBuf> = Vec::new();
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--version" | "-V" => {
-                println!("UnveilZip {APP_VERSION}");
-                return Some(0);
-            }
-            "--help" | "-h" => {
-                println!(
-                    "UnveilZip {APP_VERSION} — Native disguised archive unpacker\n\
-                     Usage: UnveilZip.exe [options] [files...]\n\
-                       --inspect-only       Inspect paths and print JSON queue state\n\
-                       --extract            Extract ready archives headlessly\n\
-                       -o <dir>             Override output root folder\n\
-                       -p <password>        Try extra password (repeatable)\n\
-                       --save-password      Persist valid -p password(s) to Vault\n\
-                       --version            Print version and exit"
-                );
-                return Some(0);
-            }
-            "--inspect-only" => inspect_only = true,
-            "--extract" => extract = true,
-            "--save-password" => save_pw = true,
-            "-o" | "--output" => {
-                if let Some(v) = args.get(i + 1) {
-                    out_dir = Some(PathBuf::from(v));
-                    i += 1;
-                }
-            }
-            "-p" | "--password" => {
-                if let Some(v) = args.get(i + 1) {
-                    passwords.push(v.clone());
-                    i += 1;
-                }
-            }
-            raw => paths.push(PathBuf::from(raw)),
-        }
-        i += 1;
-    }
-
-    if !inspect_only && !extract {
-        return None;
-    }
-
+fn run_headless(
+    extract: bool,
+    paths: &[PathBuf],
+    passwords: &[String],
+    save_password: bool,
+    output: Option<&std::path::Path>,
+) -> i32 {
     let bridge = AppBridge::new(&get_app_data_dir());
-    let (added, _dupes) = bridge.enqueue_paths(&paths, false);
-    for pw in &passwords {
+    let (added, _dupes) = bridge.enqueue_paths(paths, false);
+    for pw in passwords {
         for jid in &added {
-            let _ = bridge.try_job_password(jid, pw, save_pw);
+            let _ = bridge.try_job_password(jid, pw, save_password);
         }
     }
-    if extract {
-        let (_ok, _follow, errs) = bridge.extract_jobs_sync(&added, out_dir.as_deref());
-        let state = bridge.get_bootstrap_state(false);
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&state).unwrap_or_default()
-        );
-        return Some(if errs.is_empty() { 0 } else { 1 });
-    }
+    let errs = if extract {
+        let (_ok, _follow, errs) = bridge.extract_jobs_sync(&added, output);
+        errs
+    } else {
+        Vec::new()
+    };
     let state = bridge.get_bootstrap_state(false);
     println!(
         "{}",
         serde_json::to_string_pretty(&state).unwrap_or_default()
     );
-    Some(0)
+    if errs.is_empty() {
+        0
+    } else {
+        1
+    }
+}
+
+fn dispatch(cmd: LaunchCommand) -> i32 {
+    match cmd {
+        LaunchCommand::Version => {
+            println!("UnveilZip {APP_VERSION}");
+            0
+        }
+        LaunchCommand::Help => {
+            println!("{}", help_text(APP_VERSION));
+            0
+        }
+        LaunchCommand::HeadlessInspect {
+            paths,
+            passwords,
+            save_password,
+        } => run_headless(false, &paths, &passwords, save_password, None),
+        LaunchCommand::HeadlessExtract {
+            paths,
+            passwords,
+            save_password,
+            output,
+        } => run_headless(true, &paths, &passwords, save_password, output.as_deref()),
+        LaunchCommand::OpenGui { paths } => open_gui(paths),
+        LaunchCommand::ShellAction { action, paths } => shell_job::launch(action, paths),
+    }
 }
 
 #[cfg(windows)]
@@ -492,21 +479,36 @@ mod desktop {
     }
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(code) = run_cli(&args) {
-        std::process::exit(code);
-    }
+fn open_gui(paths: Vec<PathBuf>) -> i32 {
     #[cfg(windows)]
     {
-        let initial_paths = args.into_iter().map(PathBuf::from).collect();
-        desktop::run(initial_paths);
+        desktop::run(paths);
+        0
     }
     #[cfg(not(windows))]
     {
+        let _ = paths;
         eprintln!(
             "UnveilZip {APP_VERSION} GUI runs natively on Windows (Edge WebView2). \
              Use --inspect-only or --extract on Linux/macOS."
         );
+        0
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match parse_launch(&args) {
+        Ok(cmd) => {
+            let code = dispatch(cmd);
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Err(err) => {
+            eprintln!("UnveilZip: {err}");
+            eprintln!("Run with --help for usage.");
+            std::process::exit(2);
+        }
     }
 }

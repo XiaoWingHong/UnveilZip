@@ -1,20 +1,22 @@
 use crate::grouper::group_paths_into_jobs;
 use crate::models::{
-    ui_error_from_engine, ui_msg, ArchiveJob, ArchiveMember, EngineSettings, NestedLayerReport,
-    PW_OUTER, PW_SAVED,
+    ui_error_from_engine, ui_msg, ArchiveJob, ArchiveMember, EngineSettings, ExtractError,
+    ExtractProgress, NestedLayerReport, PW_OUTER, PW_SAVED,
 };
 use crate::sevenz::{
     extract_7z_builtin, extract_with_external_7z, find_seven_zip, inspect_7z_builtin,
-    inspect_with_external_7z, is_risky_filename, sanitize_member_relpath, Builtin7zInspect,
+    inspect_with_external_7z, is_risky_filename, sanitize_member_relpath, Builtin7zExtractFail,
+    Builtin7zInspect,
 };
 use crate::streams::{open_raw_stream, open_spanned_zip_stream, VirtualSplitStream};
 use crate::vault::PasswordVault;
-use crate::win32::{long_path, write_zone_identifier};
+use crate::win32::{long_path, remove_tree, write_zone_identifier};
 use encoding_rs::{BIG5, EUC_KR, GB18030, SHIFT_JIS};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use zip::ZipArchive;
 
 #[rustfmt::skip]
@@ -749,6 +751,42 @@ fn unique_file_path(base: PathBuf) -> PathBuf {
     parent.join(format!("{stem}_{}{ext}", crate::models::new_id("f")))
 }
 
+/// Where a shell or GUI extract writes. Settings-driven modes stay on the GUI path.
+/// Explorer verbs use the three explicit policies and ignore `output_mode`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DestinationPolicy {
+    FromSettings,
+    OverrideRoot(PathBuf),
+    FlatInParent,
+    SubfolderInParent,
+    FlatInDirectory(PathBuf),
+}
+
+pub fn job_parent_dir(job: &ArchiveJob) -> PathBuf {
+    job.parts
+        .first()
+        .and_then(|p| p.path.parent())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn resolve_destination(
+    job: &ArchiveJob,
+    settings: &EngineSettings,
+    policy: &DestinationPolicy,
+) -> (PathBuf, bool) {
+    match policy {
+        DestinationPolicy::FromSettings => compute_destination_dir(job, settings, None),
+        DestinationPolicy::OverrideRoot(root) => compute_destination_dir(job, settings, Some(root)),
+        DestinationPolicy::FlatInParent => (job_parent_dir(job), false),
+        DestinationPolicy::SubfolderInParent => (
+            job_parent_dir(job).join(clean_output_stem(&job.title)),
+            true,
+        ),
+        DestinationPolicy::FlatInDirectory(dir) => (dir.clone(), false),
+    }
+}
+
 pub fn compute_destination_dir(
     job: &ArchiveJob,
     settings: &EngineSettings,
@@ -825,24 +863,72 @@ fn promote_stage(
     Ok((final_dir, created_strings))
 }
 
-fn extract_zip_to_stage<F>(
+fn file_totals(job: &ArchiveJob) -> (usize, u64) {
+    let files: Vec<_> = job.members.iter().filter(|m| !m.is_dir).collect();
+    let total_entries = files.len();
+    let total_bytes = files.iter().map(|m| m.uncompressed_size).sum();
+    (total_entries, total_bytes)
+}
+
+fn progress_percent(written: u64, total_bytes: u64, completed: usize, total_entries: usize) -> u8 {
+    written
+        .saturating_mul(100)
+        .checked_div(total_bytes)
+        .or_else(|| {
+            (completed as u64)
+                .saturating_mul(100)
+                .checked_div(total_entries as u64)
+        })
+        .map(|value| value.min(100) as u8)
+        .unwrap_or(0)
+}
+
+fn emit_progress(
+    on_progress: &mut dyn FnMut(&ExtractProgress),
+    current_entry: &str,
+    completed: usize,
+    total_entries: usize,
+    written: u64,
+    total_bytes: u64,
+) {
+    on_progress(&ExtractProgress {
+        percent: progress_percent(written, total_bytes, completed, total_entries),
+        current_entry: current_entry.to_string(),
+        completed_entries: completed,
+        total_entries,
+        written_bytes: written,
+        total_bytes,
+        indeterminate: false,
+    });
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<(), ExtractError> {
+    if cancel.load(Ordering::Relaxed) {
+        Err(ExtractError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn extract_zip_to_stage(
     job: &ArchiveJob,
     stage_dir: &Path,
     settings: &EngineSettings,
     motw_raw: Option<&str>,
-    mut on_progress: F,
-) -> Result<usize, String>
-where
-    F: FnMut(u8),
-{
-    let stream = open_job_zip_stream(job).map_err(|e| e.to_string())?;
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(&ExtractProgress),
+) -> Result<usize, ExtractError> {
+    let stream = open_job_zip_stream(job).map_err(|e| ExtractError::engine(e.to_string()))?;
     let total_compressed = stream.total_size.max(1);
-    let mut archive = ZipArchive::new(stream).map_err(|e| e.to_string())?;
-    let count = archive.len().max(1);
+    let mut archive = ZipArchive::new(stream).map_err(|e| ExtractError::engine(e.to_string()))?;
+    let (total_entries, total_bytes) = file_totals(job);
+    let total_entries = total_entries.max(1);
     let mut blocked = 0usize;
     let mut written_bytes = 0u64;
+    let mut completed = 0usize;
 
     for i in 0..archive.len() {
+        check_cancel(cancel)?;
         let member_opt = job.members.iter().find(|m| m.entry_index == i);
         if member_opt
             .map(|m| m.raw_name_bytes.is_empty() && m.display_name.is_empty())
@@ -863,10 +949,10 @@ where
         let mut zf = match &job.matched_password {
             Some(pw) if member_opt.map(|m| m.is_encrypted).unwrap_or(false) => archive
                 .by_index_decrypt(i, pw.as_bytes())
-                .map_err(|e| format!("Failed to decrypt entry: {e}"))?,
+                .map_err(|e| ExtractError::engine(format!("Failed to decrypt entry: {e}")))?,
             _ => archive
                 .by_index(i)
-                .map_err(|e| format!("Failed to read entry: {e}"))?,
+                .map_err(|e| ExtractError::engine(format!("Failed to read entry: {e}")))?,
         };
         let effective_name = if display_name.is_empty() {
             zf.name()
@@ -887,33 +973,53 @@ where
         let target = stage_dir.join(&rel);
         let lp = long_path(&target);
         if zf.is_dir() {
-            fs::create_dir_all(&lp).map_err(|e| e.to_string())?;
+            fs::create_dir_all(&lp).map_err(|e| ExtractError::engine(e.to_string()))?;
         } else {
+            emit_progress(
+                on_progress,
+                &effective_name,
+                completed,
+                total_entries,
+                written_bytes,
+                total_bytes,
+            );
             if let Some(parent) = lp.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                fs::create_dir_all(parent).map_err(|e| ExtractError::engine(e.to_string()))?;
             }
-            let mut out = File::create(&lp).map_err(|e| e.to_string())?;
+            let mut out = File::create(&lp).map_err(|e| ExtractError::engine(e.to_string()))?;
             let mut buf = [0u8; 65536];
             loop {
-                let n = zf.read(&mut buf).map_err(|e| e.to_string())?;
+                check_cancel(cancel)?;
+                let n = zf
+                    .read(&mut buf)
+                    .map_err(|e| ExtractError::engine(e.to_string()))?;
                 if n == 0 {
                     break;
                 }
-                out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                out.write_all(&buf[..n])
+                    .map_err(|e| ExtractError::engine(e.to_string()))?;
                 written_bytes += n as u64;
+                emit_progress(
+                    on_progress,
+                    &effective_name,
+                    completed,
+                    total_entries,
+                    written_bytes,
+                    total_bytes,
+                );
                 if written_bytes > settings.max_total_uncompressed_bytes {
-                    return Err(format!(
+                    return Err(ExtractError::engine(format!(
                         "Extraction aborted: output exceeds {} MB limit.",
                         settings.max_total_uncompressed_bytes / (1024 * 1024)
-                    ));
+                    )));
                 }
                 if written_bytes >= settings.min_ratio_check_bytes {
                     let ratio = written_bytes as f64 / total_compressed as f64;
                     if ratio > settings.max_compression_ratio {
-                        return Err(format!(
+                        return Err(ExtractError::engine(format!(
                             "Zip-bomb guard triggered: expansion ratio {ratio:.1}x exceeds {:.0}x.",
                             settings.max_compression_ratio
-                        ));
+                        )));
                     }
                 }
             }
@@ -921,8 +1027,16 @@ where
             if settings.preserve_motw {
                 write_zone_identifier(&target, motw_raw);
             }
+            completed += 1;
+            emit_progress(
+                on_progress,
+                &effective_name,
+                completed,
+                total_entries,
+                written_bytes,
+                total_bytes,
+            );
         }
-        on_progress((((i + 1) * 80) / count).min(80) as u8);
     }
 
     Ok(blocked)
@@ -938,9 +1052,10 @@ pub fn extract_job_single(
     job: &mut ArchiveJob,
     vault: &mut PasswordVault,
     settings: &EngineSettings,
-    override_root: Option<&Path>,
-    mut on_progress: impl FnMut(u8),
-) -> Result<(PathBuf, Vec<String>, usize), String> {
+    policy: &DestinationPolicy,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(&ExtractProgress),
+) -> Result<(PathBuf, Vec<String>, usize), ExtractError> {
     let mut visited = HashSet::new();
     visited.insert(job_signature(job));
     let mut inherited = Vec::new();
@@ -956,30 +1071,38 @@ pub fn extract_job_single(
         job,
         vault,
         settings,
-        override_root,
+        policy,
+        cancel,
         &mut visited,
         &inherited,
         &mut on_progress,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_job_recursive(
     job: &mut ArchiveJob,
     vault: &mut PasswordVault,
     settings: &EngineSettings,
-    override_root: Option<&Path>,
+    policy: &DestinationPolicy,
+    cancel: &AtomicBool,
     visited_sigs: &mut HashSet<Vec<String>>,
     inherited_passwords: &[(String, String)],
-    on_progress: &mut dyn FnMut(u8),
-) -> Result<(PathBuf, Vec<String>, usize), String> {
+    on_progress: &mut dyn FnMut(&ExtractProgress),
+) -> Result<(PathBuf, Vec<String>, usize), ExtractError> {
+    check_cancel(cancel)?;
     if !matches!(job.status.as_str(), "ready" | "warning" | "extracting") {
-        return Err(format!("Job is not ready ({}).", job.status));
+        return Err(ExtractError::engine(format!(
+            "Job is not ready ({}).",
+            job.status
+        )));
     }
     job.status = "extracting".to_string();
-    job.progress = 5;
-    on_progress(5);
+    job.progress = 0;
+    let (total_entries, total_bytes) = file_totals(job);
+    emit_progress(on_progress, "", 0, total_entries, 0, total_bytes);
 
-    let (dest_base, create_unique) = compute_destination_dir(job, settings, override_root);
+    let (dest_base, create_unique) = resolve_destination(job, settings, policy);
     let stage_parent = dest_base
         .parent()
         .filter(|p| p.exists())
@@ -990,23 +1113,32 @@ fn extract_job_recursive(
     if fs::create_dir_all(&stage_dir).is_err() {
         stage_dir =
             std::env::temp_dir().join(format!("unveilzip_stage_{}", crate::models::new_id("s")));
-        fs::create_dir_all(&stage_dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&stage_dir).map_err(|e| ExtractError::engine(e.to_string()))?;
     }
 
     let motw_raw = job.parts.iter().find_map(|p| p.motw_raw.clone());
     let fmt = job.archive_format.as_deref().unwrap_or("");
 
+    let fail_stage = |job: &mut ArchiveJob, err: ExtractError| -> ExtractError {
+        let _ = remove_tree(&stage_dir);
+        if let ExtractError::Engine(ref msg) = err {
+            job.status = "error".to_string();
+            job.status_message = ui_error_from_engine(msg);
+        }
+        err
+    };
+
     let blocked = if fmt == "zip" {
-        match extract_zip_to_stage(job, &stage_dir, settings, motw_raw.as_deref(), |p| {
-            on_progress(p);
-        }) {
+        match extract_zip_to_stage(
+            job,
+            &stage_dir,
+            settings,
+            motw_raw.as_deref(),
+            cancel,
+            on_progress,
+        ) {
             Ok(b) => b,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&stage_dir);
-                job.status = "error".to_string();
-                job.status_message = ui_error_from_engine(&e);
-                return Err(e);
-            }
+            Err(e) => return Err(fail_stage(job, e)),
         }
     } else if fmt == "7z" && job.backend != "7z" {
         match extract_7z_builtin(
@@ -1015,78 +1147,67 @@ fn extract_job_recursive(
             job.matched_password.as_deref(),
             settings,
             motw_raw.as_deref(),
-            |p| {
-                on_progress(p);
-            },
+            cancel,
+            on_progress,
         ) {
             Ok((_files, b)) => b,
-            Err((true, _unsup)) => {
-                // Retry with external 7z.exe
-                let _ = fs::remove_dir_all(&stage_dir);
+            Err(Builtin7zExtractFail::Unsupported(reason)) => {
+                let _ = remove_tree(&stage_dir);
                 let _ = fs::create_dir_all(&stage_dir);
                 let Some(exe) = find_seven_zip(&settings.seven_zip_path) else {
-                    let _ = fs::remove_dir_all(&stage_dir);
-                    let msg = "7z archive uses a codec requiring external 7z.exe.".to_string();
-                    job.status = "error".to_string();
-                    job.status_message = ui_error_from_engine(&msg);
-                    return Err(msg);
+                    let msg =
+                        format!("7z archive uses a codec requiring external 7z.exe. {reason}");
+                    return Err(fail_stage(job, ExtractError::engine(msg)));
                 };
                 job.backend = "7z".to_string();
-                extract_with_external_7z(
+                match extract_with_external_7z(
                     &exe,
                     job,
                     &stage_dir,
                     job.matched_password.as_deref(),
                     settings,
                     motw_raw.as_deref(),
-                )
-                .inspect_err(|e| {
-                    let _ = fs::remove_dir_all(&stage_dir);
-                    job.status = "error".to_string();
-                    job.status_message = ui_error_from_engine(e);
-                })?
-                .1
+                    cancel,
+                    on_progress,
+                ) {
+                    Ok((_files, b)) => b,
+                    Err(e) => return Err(fail_stage(job, e)),
+                }
             }
-            Err((false, e)) => {
-                let _ = fs::remove_dir_all(&stage_dir);
-                job.status = "error".to_string();
-                job.status_message = ui_error_from_engine(&e);
-                return Err(e);
+            Err(Builtin7zExtractFail::Cancelled) => {
+                return Err(fail_stage(job, ExtractError::Cancelled))
+            }
+            Err(Builtin7zExtractFail::Engine(e)) => {
+                return Err(fail_stage(job, ExtractError::engine(e)))
             }
         }
     } else {
         let Some(exe) = find_seven_zip(&settings.seven_zip_path) else {
-            let _ = fs::remove_dir_all(&stage_dir);
             let msg = "External 7z.exe not configured.".to_string();
-            job.status = "error".to_string();
-            job.status_message = ui_error_from_engine(&msg);
-            return Err(msg);
+            return Err(fail_stage(job, ExtractError::engine(msg)));
         };
-        extract_with_external_7z(
+        match extract_with_external_7z(
             &exe,
             job,
             &stage_dir,
             job.matched_password.as_deref(),
             settings,
             motw_raw.as_deref(),
-        )
-        .inspect_err(|e| {
-            let _ = fs::remove_dir_all(&stage_dir);
-            job.status = "error".to_string();
-            job.status_message = ui_error_from_engine(e);
-        })?
-        .1
+            cancel,
+            on_progress,
+        ) {
+            Ok((_files, b)) => b,
+            Err(e) => return Err(fail_stage(job, e)),
+        }
     };
 
+    if let Err(err) = check_cancel(cancel) {
+        return Err(fail_stage(job, err));
+    }
+
     let (final_dir, mut created_paths) = promote_stage(&stage_dir, &dest_base, create_unique)
-        .map_err(|e| {
-            let _ = fs::remove_dir_all(&stage_dir);
-            let raw = e.to_string();
-            job.status = "error".to_string();
-            job.status_message = ui_error_from_engine(&raw);
-            raw
-        })?;
-    let _ = fs::remove_dir_all(&stage_dir);
+        .map_err(|e| fail_stage(job, ExtractError::engine(e.to_string())))?;
+    let _ = remove_tree(&stage_dir);
 
     let mut total_blocked = blocked;
     if settings.extract_nested {
@@ -1106,7 +1227,9 @@ fn extract_job_recursive(
             settings,
             visited_sigs,
             &next_inherited,
-        );
+            cancel,
+            on_progress,
+        )?;
         total_blocked += extra_blocked;
     }
 
@@ -1123,7 +1246,15 @@ fn extract_job_recursive(
             .var("dir", &dir)
             .var("count", unpacked)
     };
-    on_progress(100);
+    on_progress(&ExtractProgress {
+        percent: 100,
+        current_entry: String::new(),
+        completed_entries: total_entries,
+        total_entries,
+        written_bytes: total_bytes,
+        total_bytes,
+        indeterminate: false,
+    });
     Ok((final_dir, created_paths, total_blocked))
 }
 
@@ -1131,6 +1262,7 @@ fn unpacked_nested_count(reports: &[NestedLayerReport]) -> usize {
     reports.iter().filter(|r| r.status == "done").count()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_nested_pass(
     parent_job: &mut ArchiveJob,
     created_paths: &mut Vec<String>,
@@ -1138,7 +1270,9 @@ fn run_nested_pass(
     settings: &EngineSettings,
     visited_sigs: &mut HashSet<Vec<String>>,
     inherited_passwords: &[(String, String)],
-) -> usize {
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(&ExtractProgress),
+) -> Result<usize, ExtractError> {
     let mut by_dir: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     for raw in created_paths.iter() {
         let p = PathBuf::from(raw);
@@ -1198,15 +1332,17 @@ fn run_nested_pass(
             }
 
             if child.status == "ready" {
-                let mut noop = |_: u8| {};
+                check_cancel(cancel)?;
+                let policy = DestinationPolicy::OverrideRoot(dir.clone());
                 match extract_job_recursive(
                     &mut child,
                     vault,
                     settings,
-                    Some(&dir),
+                    &policy,
+                    cancel,
                     visited_sigs,
                     inherited_passwords,
-                    &mut noop,
+                    on_progress,
                 ) {
                     Ok((child_out, child_created, child_blocked)) => {
                         total_blocked += child_blocked;
@@ -1242,7 +1378,8 @@ fn run_nested_pass(
                         parent_job.nested_reports.extend(child.nested_reports);
                         parent_job.followup_jobs.extend(child.followup_jobs);
                     }
-                    Err(err) => {
+                    Err(ExtractError::Cancelled) => return Err(ExtractError::Cancelled),
+                    Err(ExtractError::Engine(err)) => {
                         parent_job.nested_reports.push(NestedLayerReport {
                             depth: next_depth,
                             title: child.title.clone(),
@@ -1276,5 +1413,5 @@ fn run_nested_pass(
         }
     }
 
-    total_blocked
+    Ok(total_blocked)
 }

@@ -1,5 +1,7 @@
 use crate::models::{new_id, utc_now_str, VaultEntry, PW_SAVED};
-use crate::win32::{dpapi_protect, dpapi_unprotect};
+use crate::win32::{
+    dpapi_protect, dpapi_unprotect, replace_file_unique, sibling_lock_path, CrossProcessLock,
+};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD as B64;
@@ -155,19 +157,37 @@ impl PasswordVault {
     }
 
     pub fn set_passphrase(&mut self, passphrase: &str) -> Result<(), String> {
+        if self.read_only {
+            return Ok(());
+        }
         let mut salt = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut salt);
-        self.passphrase_key = Some(derive_key(passphrase, &salt));
-        self.passphrase_salt = Some(salt);
-        self.scheme = if cfg!(windows) {
+        let new_key = derive_key(passphrase, &salt);
+        let new_scheme = if cfg!(windows) {
             "dpapi_gcm"
         } else {
             "passphrase_gcm"
         }
         .to_string();
+        let _lock = CrossProcessLock::acquire(&self.lock_path()).map_err(|e| e.to_string())?;
+        // Merge with the current key. save() would re-read the old file with
+        // the new key and fail decryption.
+        self.merge_disk_entries()?;
+        let previous_key = self.passphrase_key;
+        let previous_salt = self.passphrase_salt;
+        let previous_scheme = self.scheme.clone();
+        self.passphrase_key = Some(new_key);
+        self.passphrase_salt = Some(salt);
+        self.scheme = new_scheme;
         self.is_locked = false;
         self.locked_disk = None;
-        self.save()
+        if let Err(err) = self.write_entries(&self.entries) {
+            self.passphrase_key = previous_key;
+            self.passphrase_salt = previous_salt;
+            self.scheme = previous_scheme;
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub fn unlock(&mut self, passphrase: &str) -> bool {
@@ -217,14 +237,68 @@ impl PasswordVault {
         }
     }
 
-    pub fn save(&self) -> Result<(), String> {
+    fn lock_path(&self) -> PathBuf {
+        sibling_lock_path(&self.path)
+    }
+
+    fn read_disk_entries(&self) -> Option<Vec<VaultEntry>> {
+        let raw = std::fs::read_to_string(&self.path).ok()?;
+        let disk: VaultDiskFile = serde_json::from_str(&raw).ok()?;
+        let plain = match disk.scheme.as_str() {
+            "plain_posix" => B64.decode(&disk.payload_b64).ok()?,
+            "dpapi" => {
+                let blob = B64.decode(&disk.payload_b64).ok()?;
+                dpapi_unprotect(&blob).ok()?
+            }
+            "passphrase_gcm" | "dpapi_gcm" => {
+                let key = self.passphrase_key?;
+                let salt_b64 = disk.salt_b64.as_ref()?;
+                let nonce_b64 = disk.nonce_b64.as_ref()?;
+                let nonce_vec = B64.decode(nonce_b64).ok()?;
+                let nonce: [u8; 12] = nonce_vec.as_slice().try_into().ok()?;
+                let raw_payload = B64.decode(&disk.payload_b64).ok()?;
+                let ct = if disk.scheme == "dpapi_gcm" {
+                    dpapi_unprotect(&raw_payload).ok()?
+                } else {
+                    raw_payload
+                };
+                let _ = salt_b64;
+                aes_decrypt(&key, &nonce, &ct).ok()?
+            }
+            _ => return None,
+        };
+        serde_json::from_slice(&plain).ok()
+    }
+
+    fn merge_disk_entries(&mut self) -> Result<(), String> {
+        if !self.path.exists() {
+            return Ok(());
+        }
+        let Some(disk_entries) = self.read_disk_entries() else {
+            return Err("could not read vault".to_string());
+        };
+        for entry in disk_entries {
+            if !self.entries.iter().any(|e| e.entry_id == entry.entry_id) {
+                self.entries.push(entry);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn save(&mut self) -> Result<(), String> {
         if self.is_locked || self.read_only {
             return Ok(());
         }
+        let _lock = CrossProcessLock::acquire(&self.lock_path()).map_err(|e| e.to_string())?;
+        self.merge_disk_entries()?;
+        self.write_entries(&self.entries)
+    }
+
+    fn write_entries(&self, entries: &[VaultEntry]) -> Result<(), String> {
         if let Some(parent) = self.path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let plain = serde_json::to_vec(&self.entries).map_err(|e| e.to_string())?;
+        let plain = serde_json::to_vec(entries).map_err(|e| e.to_string())?;
         let disk = if let (Some(key), Some(salt)) = (&self.passphrase_key, &self.passphrase_salt) {
             let (nonce, ct) = aes_encrypt(key, &plain)?;
             let wrapped = if cfg!(windows) {
@@ -264,27 +338,8 @@ impl PasswordVault {
             }
         };
         let data = serde_json::to_vec_pretty(&disk).map_err(|e| e.to_string())?;
-        let tmp = self.path.with_extension("json.tmp");
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)
-                .map_err(|e| e.to_string())?;
-            f.write_all(&data).map_err(|e| e.to_string())?;
-        }
-        #[cfg(not(unix))]
-        std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
-        let _ = std::fs::rename(&tmp, &self.path).or_else(|_| {
-            let _ = std::fs::remove_file(&self.path);
-            std::fs::rename(&tmp, &self.path)
-        });
-        Ok(())
+        let mode = if cfg!(unix) { Some(0o600) } else { None };
+        replace_file_unique(&self.path, &data, mode).map_err(|e| e.to_string())
     }
 
     fn normalize_tag(tag: &str) -> String {
@@ -345,8 +400,20 @@ impl PasswordVault {
     }
 
     pub fn remove(&mut self, entry_id: &str) {
-        self.entries.retain(|e| e.entry_id != entry_id);
-        let _ = self.save();
+        let id = entry_id.to_string();
+        if self.is_locked || self.read_only {
+            self.entries.retain(|e| e.entry_id != id);
+            return;
+        }
+        let Ok(_lock) = CrossProcessLock::acquire(&self.lock_path()) else {
+            return;
+        };
+        let Some(mut disk) = self.read_disk_entries() else {
+            return;
+        };
+        disk.retain(|entry| entry.entry_id != id);
+        self.entries = disk;
+        let _ = self.write_entries(&self.entries);
     }
 
     pub fn get_secret(&self, entry_id: &str) -> String {
@@ -428,4 +495,59 @@ pub fn extract_passwords_from_text(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PasswordVault;
+
+    #[test]
+    fn save_does_not_overwrite_a_vault_it_cannot_read() {
+        let dir = std::env::temp_dir().join(format!("unveil_vault_{}", crate::models::new_id("v")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("vault.json");
+        let original = br#"{"version":2,"scheme":"dpapi","salt_b64":null,"nonce_b64":null,"payload_b64":"AAAA"}"#;
+        std::fs::write(&path, original).unwrap();
+        let mut vault = PasswordVault::open(&path);
+        assert!(vault.save().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_passphrase_rotates_an_existing_vault() {
+        let dir = std::env::temp_dir().join(format!(
+            "unveil_vault_rotate_{}",
+            crate::models::new_id("v")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("vault.json");
+        {
+            let mut vault = PasswordVault::open(&path);
+            vault.set_passphrase("old-secret").unwrap();
+            assert!(vault.add("stored-secret", "label", Vec::new(), false));
+            vault.set_passphrase("new-secret").unwrap();
+        }
+        let mut opened = PasswordVault::open(&path);
+        assert!(opened.is_locked);
+        assert!(opened.unlock("new-secret"));
+        assert!(opened.entries.iter().any(|e| e.secret == "stored-secret"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_does_not_write_when_the_file_cannot_be_read() {
+        let dir = std::env::temp_dir().join(format!(
+            "unveil_vault_remove_{}",
+            crate::models::new_id("v")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("vault.json");
+        let original = br#"{"version":2,"scheme":"dpapi","salt_b64":null,"nonce_b64":null,"payload_b64":"AAAA"}"#;
+        std::fs::write(&path, original).unwrap();
+        let mut vault = PasswordVault::open(&path);
+        vault.remove("missing");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

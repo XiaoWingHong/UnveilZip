@@ -1,5 +1,6 @@
 use crate::extractor::{
     apply_encoding_to_job, compute_destination_dir, extract_job_single, inspect_job,
+    DestinationPolicy,
 };
 use crate::grouper::{auto_solve_job_order, group_paths_into_jobs, verify_job_part_order};
 use crate::history::HistoryStore;
@@ -15,6 +16,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 pub trait UiHost: Send + Sync {
@@ -474,15 +476,25 @@ impl AppBridge {
                 .vault
                 .read_only_snapshot();
 
+            let policy = match override_root {
+                Some(root) => DestinationPolicy::OverrideRoot(root.to_path_buf()),
+                None => DestinationPolicy::FromSettings,
+            };
+            let cancel = AtomicBool::new(false);
+            let mut gate = crate::models::ProgressGate::new();
             let res = extract_job_single(
                 &mut job,
                 &mut vault_snap,
                 &settings_snap,
-                override_root,
-                |pct| {
+                &policy,
+                &cancel,
+                |progress| {
+                    if !gate.allow(progress) {
+                        return;
+                    }
                     host.emit(
                         "job_progress",
-                        json!({ "jobId": jid_clone, "progress": pct }),
+                        json!({ "jobId": jid_clone, "progress": progress.percent }),
                     );
                 },
             );
@@ -532,11 +544,12 @@ impl AppBridge {
                     extracted += 1;
                 }
                 Err(e) => {
+                    let msg = e.message().to_string();
                     if let Some(slot) = st.jobs.iter_mut().find(|j| j.job_id == *jid) {
                         slot.status = "error".to_string();
-                        slot.status_message = ui_error_from_engine(&e);
+                        slot.status_message = ui_error_from_engine(&msg);
                     }
-                    errors.push(e);
+                    errors.push(msg);
                 }
             }
         }

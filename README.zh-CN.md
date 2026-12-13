@@ -62,6 +62,16 @@
 
 ### 注册资源管理器右键菜单（无需管理员权限）
 
+为文件和文件夹注册 **UnveilZip** 子菜单（`HKCU`）。再次注册会删掉旧的直接命令 **Unveil with UnveilZip**，避免资源管理器留下那个动词。子菜单文案是英文：
+
+- Extract Here
+- Extract to "*\"
+- Extract files...
+
+Extract Here 和 Extract to "*\" 会打开一个小进度窗口，解压完成后窗口关闭，并且不会打开主界面。Extract files... 会先选择一个目标文件夹；取消选择则直接退出，不显示进度窗口。需要密码、安全确认或失败时，窗口保持打开。在警告或失败里选择 Open in UnveilZip 才会启动主界面。
+
+资源管理器会为每个选中的文件启动一个进程。这些进程共用 `%LOCALAPPDATA%\UnveilZip\shell-batch-<action>.json`，只显示一个进度窗口。这个锁不是 `instance.json`，已经打开的主窗口不会把这次解压抢走。
+
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\installer\register_context_menu.ps1
 ```
@@ -81,6 +91,7 @@ powershell -ExecutionPolicy Bypass -File .\installer\unregister_context_menu.ps1
 ```powershell
 .\UnveilZip.exe --inspect-only .\file1.mp4 .\file2.jpg
 .\UnveilZip.exe --extract -o D:\Unpacked -p secret123 --save-password .\disguised.mp4
+.\UnveilZip.exe --action extract-here .\archive.zip
 ```
 
 ## 从源码构建

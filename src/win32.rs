@@ -1,3 +1,4 @@
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 pub fn get_app_data_dir() -> PathBuf {
@@ -46,6 +47,11 @@ pub fn long_path(path: &Path) -> PathBuf {
 #[cfg(not(windows))]
 pub fn long_path(path: &Path) -> PathBuf {
     path.to_path_buf()
+}
+
+/// Remove a stage directory. Uses the same long-path prefix as extraction.
+pub fn remove_tree(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_dir_all(long_path(path))
 }
 
 pub fn get_windows_ui_lcid() -> Option<u32> {
@@ -331,4 +337,216 @@ pub fn set_window_dark_titlebar(hwnd: isize, dark: bool) {
             let _ = DwmSetWindowAttribute(hwnd as _, 19, (&value as *const i32).cast(), size);
         }
     }
+}
+
+pub fn sibling_lock_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "data".to_string());
+    path.with_file_name(format!("{name}.lock"))
+}
+
+/// Exclusive cross-process lock. Released when dropped, including on crash
+/// (the OS drops flock / LockFileEx with the handle).
+pub struct CrossProcessLock {
+    file: File,
+}
+
+impl CrossProcessLock {
+    pub fn acquire(path: &Path) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        lock_exclusive(&file, true)?;
+        Ok(Self { file })
+    }
+
+    pub fn try_acquire(path: &Path) -> std::io::Result<Option<Self>> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        match lock_exclusive(&file, false) {
+            Ok(()) => Ok(Some(Self { file })),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+impl Drop for CrossProcessLock {
+    fn drop(&mut self) {
+        let _ = unlock_exclusive(&self.file);
+    }
+}
+
+pub fn replace_file_unique(
+    dest: &Path,
+    bytes: &[u8],
+    unix_mode: Option<u32>,
+) -> std::io::Result<()> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "data".to_string());
+    let tmp_name = format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        crate::models::new_id("w")
+    );
+    let tmp = dest.with_file_name(tmp_name);
+    if let Err(err) = write_bytes(&tmp, bytes, unix_mode) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if std::fs::rename(&tmp, dest).is_err() {
+        let _ = std::fs::remove_file(dest);
+        if let Err(err) = std::fs::rename(&tmp, dest) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+fn write_bytes(path: &Path, bytes: &[u8], unix_mode: Option<u32>) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        if let Some(mode) = unix_mode {
+            opts.mode(mode);
+        }
+        let mut file = opts.open(path)?;
+        file.write_all(bytes)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = unix_mode;
+        std::fs::write(path, bytes)
+    }
+}
+
+#[cfg(unix)]
+fn lock_exclusive(file: &File, blocking: bool) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let flags = if blocking { 2 } else { 2 | 4 };
+    let rc = unsafe { flock(file.as_raw_fd(), flags) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        let err = std::io::Error::last_os_error();
+        if !blocking {
+            Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, err))
+        } else {
+            Err(err)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn unlock_exclusive(file: &File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let rc = unsafe { flock(file.as_raw_fd(), 8) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn flock(fd: i32, op: i32) -> i32;
+}
+
+#[cfg(windows)]
+fn lock_exclusive(file: &File, blocking: bool) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    let mut overlapped = zero_overlapped();
+    let mut flags = 2u32;
+    if !blocking {
+        flags |= 1;
+    }
+    let rc = unsafe { LockFileEx(file.as_raw_handle() as _, flags, 0, 1, 0, &mut overlapped) };
+    if rc != 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if !blocking && err.raw_os_error() == Some(33) {
+        Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, err))
+    } else {
+        Err(err)
+    }
+}
+
+#[cfg(windows)]
+fn unlock_exclusive(file: &File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    let mut overlapped = zero_overlapped();
+    let rc = unsafe { UnlockFileEx(file.as_raw_handle() as _, 0, 1, 0, &mut overlapped) };
+    if rc != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn zero_overlapped() -> WinOverlapped {
+    WinOverlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: 0,
+        offset_high: 0,
+        h_event: std::ptr::null_mut(),
+    }
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct WinOverlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    h_event: *mut core::ffi::c_void,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LockFileEx(
+        hfile: *mut core::ffi::c_void,
+        flags: u32,
+        reserved: u32,
+        bytes_low: u32,
+        bytes_high: u32,
+        overlapped: *mut WinOverlapped,
+    ) -> i32;
+    fn UnlockFileEx(
+        hfile: *mut core::ffi::c_void,
+        reserved: u32,
+        bytes_low: u32,
+        bytes_high: u32,
+        overlapped: *mut WinOverlapped,
+    ) -> i32;
 }

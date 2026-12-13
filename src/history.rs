@@ -1,5 +1,5 @@
 use crate::models::{new_id, utc_now_str, HistoryRecord, NestedLayerReport};
-use crate::win32::long_path;
+use crate::win32::{long_path, replace_file_unique, sibling_lock_path, CrossProcessLock};
 use std::path::{Path, PathBuf};
 
 pub struct HistoryStore {
@@ -19,19 +19,45 @@ impl HistoryStore {
         }
     }
 
-    fn save(&self) {
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(data) = serde_json::to_vec_pretty(&self.records) {
-            let tmp = self.path.with_extension("json.tmp");
-            if std::fs::write(&tmp, data).is_ok() {
-                let _ = std::fs::rename(&tmp, &self.path).or_else(|_| {
-                    let _ = std::fs::remove_file(&self.path);
-                    std::fs::rename(&tmp, &self.path)
-                });
+    fn lock_path(&self) -> PathBuf {
+        sibling_lock_path(&self.path)
+    }
+
+    /// False when the file is present but cannot be read or parsed. A missing
+    /// file is an empty history and is safe to create.
+    fn reload(&mut self) -> bool {
+        match std::fs::read_to_string(&self.path) {
+            Ok(raw) => match serde_json::from_str(&raw) {
+                Ok(records) => {
+                    self.records = records;
+                    true
+                }
+                Err(_) => false,
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.records = Vec::new();
+                true
             }
+            Err(_) => false,
         }
+    }
+
+    fn write_records(&self) {
+        if let Ok(data) = serde_json::to_vec_pretty(&self.records) {
+            let _ = replace_file_unique(&self.path, &data, None);
+        }
+    }
+
+    fn update<R>(&mut self, mutate: impl FnOnce(&mut Vec<HistoryRecord>) -> R) -> R {
+        let Ok(_lock) = CrossProcessLock::acquire(&self.lock_path()) else {
+            return mutate(&mut self.records);
+        };
+        if !self.reload() {
+            return mutate(&mut self.records);
+        }
+        let out = mutate(&mut self.records);
+        self.write_records();
+        out
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -68,11 +94,12 @@ impl HistoryStore {
             status: status.to_string(),
             created_utc: utc_now_str(),
         };
-        self.records.insert(0, rec.clone());
-        if self.records.len() > 250 {
-            self.records.truncate(250);
-        }
-        self.save();
+        self.update(|records| {
+            records.insert(0, rec.clone());
+            if records.len() > 250 {
+                records.truncate(250);
+            }
+        });
         rec
     }
 
@@ -81,33 +108,113 @@ impl HistoryStore {
     }
 
     pub fn undo(&mut self, record_id: &str) -> (bool, usize, Option<HistoryRecord>) {
-        let Some(rec) = self.records.iter_mut().find(|r| r.record_id == record_id) else {
-            return (false, 0, None);
-        };
-        if rec.status == "undone" {
-            return (false, 0, Some(rec.clone()));
-        }
-        let mut paths = rec.created_paths.clone();
-        paths.sort_by_key(|p| std::cmp::Reverse(p.len()));
-        let mut removed = 0usize;
-        for raw in paths {
-            let p = long_path(Path::new(&raw));
-            if p.is_file() || p.is_symlink() {
-                if std::fs::remove_file(&p).is_ok() {
+        let id = record_id.to_string();
+        self.update(|records| {
+            let Some(rec) = records.iter_mut().find(|r| r.record_id == id) else {
+                return (false, 0, None);
+            };
+            if rec.status == "undone" {
+                return (false, 0, Some(rec.clone()));
+            }
+            let mut paths = rec.created_paths.clone();
+            paths.sort_by_key(|p| std::cmp::Reverse(p.len()));
+            let mut removed = 0usize;
+            for raw in paths {
+                let p = long_path(Path::new(&raw));
+                if p.is_file() || p.is_symlink() {
+                    if std::fs::remove_file(&p).is_ok() {
+                        removed += 1;
+                    }
+                } else if p.is_dir() && std::fs::remove_dir(&p).is_ok() {
                     removed += 1;
                 }
-            } else if p.is_dir() && std::fs::remove_dir(&p).is_ok() {
-                removed += 1;
             }
-        }
-        rec.status = "undone".to_string();
-        let snapshot = rec.clone();
-        self.save();
-        (true, removed, Some(snapshot))
+            rec.status = "undone".to_string();
+            (true, removed, Some(rec.clone()))
+        })
     }
 
     pub fn clear(&mut self) {
-        self.records.clear();
-        self.save();
+        self.update(|records| records.clear());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HistoryStore;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    #[test]
+    fn concurrent_history_append_keeps_both_records() {
+        let dir = std::env::temp_dir().join(format!("unveil_hist_{}", crate::models::new_id("h")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.json");
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for title in ["alpha", "beta"] {
+            let path = path.clone();
+            let barrier = Arc::clone(&barrier);
+            let title = title.to_string();
+            handles.push(thread::spawn(move || {
+                let mut store = HistoryStore::open(&path);
+                barrier.wait();
+                store.append(
+                    "job",
+                    &title,
+                    "",
+                    "zip",
+                    "/out",
+                    Vec::new(),
+                    Vec::new(),
+                    "",
+                    Vec::new(),
+                    0,
+                    false,
+                    false,
+                    "verified",
+                );
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let store = HistoryStore::open(&path);
+        let titles: Vec<_> = store.list_recent(10).into_iter().map(|r| r.title).collect();
+        assert!(titles.contains(&"alpha".into()), "{titles:?}");
+        assert!(titles.contains(&"beta".into()), "{titles:?}");
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.ends_with(".tmp"), "temp file left behind: {name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_history_read_does_not_write_an_empty_file() {
+        let dir =
+            std::env::temp_dir().join(format!("unveil_histbad_{}", crate::models::new_id("h")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.json");
+        let original = b"{not-json";
+        std::fs::write(&path, original).unwrap();
+        let mut store = HistoryStore::open(&path);
+        store.append(
+            "job",
+            "should-not-land",
+            "",
+            "zip",
+            "/out",
+            Vec::new(),
+            Vec::new(),
+            "",
+            Vec::new(),
+            0,
+            false,
+            false,
+            "verified",
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

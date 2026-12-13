@@ -74,7 +74,15 @@ Shared files on forums and file hosts are often renamed with unrelated filenames
 
 ### Optional Windows Explorer Right-Click Menu
 
-Adds **"Unveil with UnveilZip"** for files and folders under the current user (`HKCU`, no administrator rights required):
+Adds an **UnveilZip** submenu for files and folders under the current user (`HKCU`, no administrator rights). Registering deletes the older direct **Unveil with UnveilZip** command so Explorer does not keep that verb. The submenu labels are:
+
+- Extract Here
+- Extract to "*\"
+- Extract files...
+
+Extract Here and Extract to "*\" open a small progress window and close it when the extract finishes. They do not open the main window. Extract files... asks for one destination folder first; cancelling that picker exits without showing the progress window. A password prompt, a safety warning, or a failure stays in the progress window. Open in UnveilZip, from a warning or a failure, starts the main window.
+
+Explorer starts one process per selected file. Those processes share `%LOCALAPPDATA%\UnveilZip\shell-batch-<action>.json` and show one progress window. That lock is not `instance.json`, so a main window that is already open does not take the extract.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\installer\register_context_menu.ps1
@@ -86,7 +94,7 @@ To remove the menu entries:
 powershell -ExecutionPolicy Bypass -File .\installer\unregister_context_menu.ps1
 ```
 
-Multiple files invoked from Explorer are forwarded over authenticated localhost IPC to the already-running UnveilZip window and coalesced into a single drop batch so split parts stay grouped together.
+Dropping several files on an already running main window still forwards them over authenticated localhost IPC (`instance.json`) and coalesces that drop into one batch.
 
 ### Installer Script (Inno Setup 6)
 
@@ -94,7 +102,7 @@ To build a traditional per-user Windows installer (`UnveilZipSetup-<version>-x64
 
 ## Localization
 
-UnveilZip reads the Windows UI language (`GetUserDefaultUILanguage`) on launch and can be overridden anytime from the top bar or **Settings**. All 221 UI keys are parity-checked in CI.
+UnveilZip reads the Windows UI language (`GetUserDefaultUILanguage`) on launch and can be overridden anytime from the top bar or **Settings**. All 268 UI keys are parity-checked in CI.
 
 | Locale | Display Language | Auto-Detected From |
 | --- | --- | --- |
@@ -110,6 +118,7 @@ The same binary supports scripting and inspection (including on Linux/macOS):
 UnveilZip.exe [options] [files...]
   --inspect-only       Inspect paths and print JSON queue state
   --extract            Extract ready archives headlessly
+  --action <name>      extract-here, extract-to-folder, or extract-files
   -o, --output <dir>   Override destination root folder
   -p, --password <pw>  Try an extra password (repeatable)
   --save-password      Persist matched -p password(s) to the Vault
