@@ -4,6 +4,16 @@ All notable changes to **UnveilZip** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-13
+
+### Added
+- The Explorer menu has Extract Here, Extract to "*\", and Extract files.... The extract runs in a small progress window and closes when it finishes.
+- A password prompt, a safety warning, or a failed extract stays in that window. A clean extract does not open the main app.
+- Right-clicking a folder extracts the archives inside it and leaves the other files alone.
+
+### Changed
+- The single Unveil with UnveilZip context-menu item is replaced by that submenu.
+
 ## [0.1.1] - 2026-12-13
 
 ### Changed
