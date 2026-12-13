@@ -784,6 +784,58 @@ fn test_16_encrypted_7z_builtin_aes256() {
 }
 
 #[test]
+fn test_16_solid_aes256_smallest_file_not_first() {
+    use sevenz_rust::{
+        AesEncoderOptions, Password, SeqReader, SevenZMethod, SevenZMethodConfiguration,
+        SourceReader,
+    };
+    let tmp = TempDir::new("solid7z");
+    let sz_path = tmp.join("solid_order.7z");
+    let mut sz = SevenZWriter::create(&sz_path).unwrap();
+    sz.set_content_methods(vec![
+        AesEncoderOptions::new(Password::from("123")).into(),
+        SevenZMethodConfiguration::new(SevenZMethod::LZMA2),
+    ]);
+    let a: &[u8] = b"0123456789";
+    let b: &[u8] = b"123456789";
+    let mut entry_a = SevenZArchiveEntry::new();
+    entry_a.name = "a.txt".to_string();
+    entry_a.has_stream = true;
+    entry_a.size = a.len() as u64;
+    let mut entry_b = SevenZArchiveEntry::new();
+    entry_b.name = "b.txt".to_string();
+    entry_b.has_stream = true;
+    entry_b.size = b.len() as u64;
+    sz.push_archive_entries(
+        vec![entry_a, entry_b],
+        SeqReader::new(vec![
+            SourceReader::new(Cursor::new(a)),
+            SourceReader::new(Cursor::new(b)),
+        ]),
+    )
+    .unwrap();
+    sz.finish().unwrap();
+
+    let bridge = AppBridge::new(&tmp.join("data"));
+    let (ids, _) = bridge.enqueue_paths(&[sz_path], false);
+    let st = bridge.get_bootstrap_state(false);
+    assert_eq!(st["jobs"][0]["status"], "locked");
+
+    let (bad, _) = bridge.try_job_password(&ids[0], "wrong", false);
+    assert!(!bad);
+    let (good, st2) = bridge.try_job_password(&ids[0], "123", false);
+    assert!(good, "status={}", st2["jobs"][0]["status"]);
+    assert_eq!(st2["jobs"][0]["status"], "ready");
+
+    let out = tmp.join("out");
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out));
+    assert_eq!(ok, 1, "errs={errs:?}");
+    assert!(errs.is_empty(), "errs={errs:?}");
+    assert_eq!(fs::read(out.join("solid_order/a.txt")).unwrap(), a);
+    assert_eq!(fs::read(out.join("solid_order/b.txt")).unwrap(), b);
+}
+
+#[test]
 fn test_17_nested_extract_preserves_passphrase_vault() {
     let tmp = TempDir::new("vault_preserve");
     let data_dir = tmp.join("data");
