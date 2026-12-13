@@ -1,11 +1,13 @@
-use crate::detector::read_hex_window;
 use crate::extractor::{
     apply_encoding_to_job, compute_destination_dir, extract_job_single, inspect_job,
 };
 use crate::grouper::{auto_solve_job_order, group_paths_into_jobs, verify_job_part_order};
 use crate::history::HistoryStore;
-use crate::i18n::{detect_system_locale, resolve_locale, translations};
-use crate::models::{disguise_label, ArchiveJob, EngineSettings, APP_VERSION};
+use crate::i18n::{detect_system_locale, resolve_locale, t, translations};
+use crate::models::{
+    cover_format_of, has_legacy_encoding, history_disguise_key, is_disguised, ui_error_from_engine,
+    ui_msg, ArchiveJob, EngineSettings, APP_VERSION, PW_ENTERED, PW_FORUM,
+};
 use crate::sevenz::find_seven_zip;
 use crate::vault::{extract_passwords_from_text, PasswordVault};
 use crate::win32::{reveal_in_explorer, send_to_recycle_bin};
@@ -19,22 +21,22 @@ pub trait UiHost: Send + Sync {
     fn emit(&self, event: &str, payload: Value);
     fn set_mini_orb(&self, enabled: bool);
     fn set_dark_titlebar(&self, _dark: bool) {}
-    fn pick_files(&self) -> Vec<PathBuf>;
+    fn pick_files(&self, title: &str) -> Vec<PathBuf>;
     fn pick_folder(&self, title: &str) -> Option<PathBuf>;
-    fn pick_seven_zip_file(&self) -> Option<PathBuf>;
+    fn pick_seven_zip_file(&self, title: &str) -> Option<PathBuf>;
 }
 
 pub struct HeadlessHost;
 impl UiHost for HeadlessHost {
     fn emit(&self, _event: &str, _payload: Value) {}
     fn set_mini_orb(&self, _enabled: bool) {}
-    fn pick_files(&self) -> Vec<PathBuf> {
+    fn pick_files(&self, _title: &str) -> Vec<PathBuf> {
         Vec::new()
     }
     fn pick_folder(&self, _title: &str) -> Option<PathBuf> {
         None
     }
-    fn pick_seven_zip_file(&self) -> Option<PathBuf> {
+    fn pick_seven_zip_file(&self, _title: &str) -> Option<PathBuf> {
         None
     }
 }
@@ -136,19 +138,13 @@ impl AppBridge {
         }
     }
 
+    fn dialog_title(&self, key: &str) -> String {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        t(&resolve_locale(&st.settings.language), key)
+    }
+
     fn serialize_job(job: &ArchiveJob, settings: &EngineSettings) -> Value {
         let (dest, _) = compute_destination_dir(job, settings, None);
-        let hex = job
-            .parts
-            .first()
-            .map(|p| read_hex_window(&p.path, job.archive_offset, 128))
-            .map(|h| json!({ "base": h.base, "bytes": h.bytes }))
-            .unwrap_or_else(|| json!({ "base": 0, "bytes": [] }));
-        let motw_zone = job
-            .parts
-            .first()
-            .map(|p| p.motw_zone_label.clone())
-            .unwrap_or_else(|| "Local".to_string());
         let parts: Vec<Value> = job
             .parts
             .iter()
@@ -190,32 +186,32 @@ impl AppBridge {
         json!({
             "id": job.job_id,
             "title": job.title,
-            "disguiseLabel": disguise_label(job),
             "kind": job.kind,
+            "isDisguised": is_disguised(job),
+            "coverFormat": cover_format_of(job),
             "archiveFormat": job.archive_format,
             "archiveOffset": job.archive_offset,
             "totalBytes": job.total_bytes,
             "expectedTotalBytes": job.expected_total_bytes,
             "status": job.status,
-            "statusDetail": job.status_detail,
+            "statusMessage": job.status_message,
             "orderConfidence": job.order_confidence,
             "headerEncrypted": job.header_encrypted,
             "matchedLabel": job.matched_password_label,
             "detectedEncoding": job.detected_encoding,
             "selectedEncoding": job.selected_encoding,
-            "warnings": job.warnings,
+            "hasLegacyEncoding": has_legacy_encoding(job),
+            "warningMessages": job.warning_messages,
             "destPreview": dest.to_string_lossy(),
             "outputDir": job.output_dir,
             "progress": job.progress,
             "depth": job.depth,
             "parentTitle": job.parent_title,
             "backend": job.backend,
-            "motwZone": motw_zone,
             "nestedReports": job.nested_reports,
             "parts": parts,
             "members": members,
             "memberTotalCount": member_total,
-            "hex": hex,
         })
     }
 
@@ -275,17 +271,25 @@ impl AppBridge {
         raw_paths: &[PathBuf],
         emit_event: bool,
     ) -> (Vec<String>, usize) {
-        let (settings_snap, existing_hashes) = {
+        let (settings_snap, existing_hashes, incomplete_sets) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let mut hashes = HashSet::new();
+            let mut incomplete_sets = Vec::new();
             for j in &st.jobs {
-                if j.status != "done" {
-                    for p in &j.parts {
-                        hashes.insert(p.quick_hash.clone());
+                if j.status == "done" {
+                    continue;
+                }
+                for p in &j.parts {
+                    hashes.insert(p.quick_hash.clone());
+                }
+                if j.status == "incomplete" {
+                    let paths: HashSet<PathBuf> = j.parts.iter().map(|p| p.path.clone()).collect();
+                    if !paths.is_empty() {
+                        incomplete_sets.push(paths);
                     }
                 }
             }
-            (st.settings.clone(), hashes)
+            (st.settings.clone(), hashes, incomplete_sets)
         };
 
         let mut expanded = Vec::new();
@@ -303,18 +307,45 @@ impl AppBridge {
             }
         }
 
-        let (mut new_jobs, dupes) = group_paths_into_jobs(&expanded, &settings_snap, 0, None);
-        let mut dupe_count = dupes.len();
-        new_jobs.retain(|j| {
-            let is_dup = !j.parts.is_empty()
-                && j.parts
-                    .iter()
-                    .all(|p| existing_hashes.contains(&p.quick_hash));
-            if is_dup {
-                dupe_count += 1;
+        let mut group_inputs = expanded.clone();
+        for set in &incomplete_sets {
+            for path in set {
+                if !group_inputs.iter().any(|p| p == path) {
+                    group_inputs.push(path.clone());
+                }
             }
-            !is_dup
-        });
+        }
+
+        let (grouped, dupes) = group_paths_into_jobs(&group_inputs, &settings_snap, 0, None);
+        let expanded_set: HashSet<PathBuf> = expanded.iter().cloned().collect();
+        let mut dupe_count = dupes.len();
+        let mut new_jobs = Vec::new();
+        for job in grouped {
+            let paths: HashSet<PathBuf> = job.parts.iter().map(|p| p.path.clone()).collect();
+            if paths.is_empty() || !paths.iter().any(|p| expanded_set.contains(p)) {
+                continue;
+            }
+            if incomplete_sets.iter().any(|old| old == &paths) {
+                dupe_count += 1;
+                continue;
+            }
+            let supersedes = incomplete_sets
+                .iter()
+                .any(|old| old.is_subset(&paths) && paths.len() > old.len());
+            if supersedes {
+                new_jobs.push(job);
+                continue;
+            }
+            let already = job
+                .parts
+                .iter()
+                .all(|p| existing_hashes.contains(&p.quick_hash));
+            if already {
+                dupe_count += 1;
+                continue;
+            }
+            new_jobs.push(job);
+        }
 
         let mut added_ids = Vec::new();
         let mut auto_ids = Vec::new();
@@ -328,6 +359,22 @@ impl AppBridge {
                     auto_ids.push(j.job_id.clone());
                 }
             }
+            let new_sets: Vec<HashSet<PathBuf>> = new_jobs
+                .iter()
+                .map(|job| job.parts.iter().map(|p| p.path.clone()).collect())
+                .collect();
+            st.jobs.retain(|old| {
+                if old.status != "incomplete" {
+                    return true;
+                }
+                let old_set: HashSet<PathBuf> = old.parts.iter().map(|p| p.path.clone()).collect();
+                if old_set.is_empty() {
+                    return true;
+                }
+                !new_sets
+                    .iter()
+                    .any(|newer| old_set.is_subset(newer) && newer.len() > old_set.len())
+            });
             // Insert newest first
             for j in new_jobs.into_iter().rev() {
                 st.jobs.insert(0, j);
@@ -359,7 +406,7 @@ impl AppBridge {
         };
         let mut job = st.jobs[pos].clone();
         let title_hint = job.title.clone();
-        let extra = vec![(password.to_string(), "Entered password".to_string())];
+        let extra = vec![(password.to_string(), PW_ENTERED.to_string())];
         inspect_job(&mut job, &mut st.vault, &cfg, &extra);
         let ok = job.matched_password.as_deref() == Some(password);
         if ok {
@@ -410,7 +457,7 @@ impl AppBridge {
                 let Some(j) = st.jobs.iter_mut().find(|j| j.job_id == *jid) else {
                     continue;
                 };
-                if !matches!(j.status.as_str(), "ready" | "warning") {
+                if !matches!(j.status.as_str(), "ready" | "warning" | "extracting") {
                     continue;
                 }
                 j.status = "extracting".to_string();
@@ -461,7 +508,7 @@ impl AppBridge {
                     st.history.append(
                         &job.job_id,
                         &job.title,
-                        &disguise_label(&job),
+                        &history_disguise_key(&job),
                         job.archive_format.as_deref().unwrap_or(""),
                         &final_dir.to_string_lossy(),
                         src_paths
@@ -487,7 +534,7 @@ impl AppBridge {
                 Err(e) => {
                     if let Some(slot) = st.jobs.iter_mut().find(|j| j.job_id == *jid) {
                         slot.status = "error".to_string();
-                        slot.status_detail = e.clone();
+                        slot.status_message = ui_error_from_engine(&e);
                     }
                     errors.push(e);
                 }
@@ -507,20 +554,38 @@ impl AppBridge {
         pick_destination: bool,
     ) -> Value {
         let override_root = if pick_destination {
-            match self.host().pick_folder("Select destination folder") {
+            match self
+                .host()
+                .pick_folder(&self.dialog_title("dialog.pickDest"))
+            {
                 Some(p) => Some(p),
-                None => return json!({ "started": false }),
+                None => return json!({ "started": false, "cancelled": true }),
             }
         } else {
             None
         };
 
-        {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.extracting || job_ids.is_empty() {
                 return json!({ "started": false, "state": Self::build_bootstrap_state(&st, false) });
             }
-        }
+            let mut marked = 0usize;
+            for job in st.jobs.iter_mut() {
+                if job_ids.iter().any(|id| id == &job.job_id)
+                    && matches!(job.status.as_str(), "ready" | "warning")
+                {
+                    job.status = "extracting".to_string();
+                    job.progress = 2;
+                    marked += 1;
+                }
+            }
+            if marked == 0 {
+                return json!({ "started": false, "state": Self::build_bootstrap_state(&st, false) });
+            }
+            st.extracting = true;
+            Self::build_bootstrap_state(&st, false)
+        };
 
         let this = Arc::clone(self);
         std::thread::Builder::new()
@@ -539,7 +604,7 @@ impl AppBridge {
             })
             .ok();
 
-        json!({ "started": true })
+        json!({ "started": true, "state": state })
     }
 
     pub fn toggle_mini_orb(&self, enabled: Option<bool>, reveal_vault: bool) -> Value {
@@ -625,6 +690,26 @@ impl AppBridge {
             }
             let new_watch = (s.watch_enabled, s.watch_dir.clone(), s.watch_debounce_sec);
             let theme_changed = (s.theme != old_theme).then(|| s.theme == "dark");
+            let reinspect = [
+                "seven_zip_path",
+                "warn_executables",
+                "block_zip_slip",
+                "max_compression_ratio",
+                "default_encoding",
+            ]
+            .iter()
+            .any(|key| patch.contains_key(*key));
+            if reinspect {
+                let cfg = st.settings.clone();
+                for idx in 0..st.jobs.len() {
+                    if matches!(st.jobs[idx].status.as_str(), "done" | "extracting") {
+                        continue;
+                    }
+                    let mut job = st.jobs[idx].clone();
+                    inspect_job(&mut job, &mut st.vault, &cfg, &[]);
+                    st.jobs[idx] = job;
+                }
+            }
             Self::save_settings(&st);
             (
                 old_watch != new_watch,
@@ -659,9 +744,11 @@ impl AppBridge {
         match method {
             "get_bootstrap_state" => Ok(self.get_bootstrap_state(arg_bool(0))),
             "browse_files" => {
-                let paths = self.host().pick_files();
+                let paths = self
+                    .host()
+                    .pick_files(&self.dialog_title("dialog.pickFiles"));
                 if paths.is_empty() {
-                    return Ok(json!({ "added_ids": [], "duplicates": 0 }));
+                    return Ok(json!({ "cancelled": true, "added_ids": [], "duplicates": 0 }));
                 }
                 let (added_ids, duplicates) = self.enqueue_paths(&paths, false);
                 Ok(json!({
@@ -673,9 +760,9 @@ impl AppBridge {
             "browse_folder" => {
                 let Some(dir) = self
                     .host()
-                    .pick_folder("Select folder containing masked files")
+                    .pick_folder(&self.dialog_title("dialog.pickFolder"))
                 else {
-                    return Ok(json!({ "added_ids": [], "duplicates": 0 }));
+                    return Ok(json!({ "cancelled": true, "added_ids": [], "duplicates": 0 }));
                 };
                 let (added_ids, duplicates) = self.enqueue_paths(&[dir], false);
                 Ok(json!({
@@ -686,7 +773,10 @@ impl AppBridge {
             }
             "pick_directory" => {
                 let key = arg_str(0);
-                let Some(dir) = self.host().pick_folder("Select folder") else {
+                let Some(dir) = self
+                    .host()
+                    .pick_folder(&self.dialog_title("dialog.pickDir"))
+                else {
                     return Ok(json!({ "ok": false }));
                 };
                 let mut patch = serde_json::Map::new();
@@ -694,7 +784,10 @@ impl AppBridge {
                 Ok(self.update_settings(&patch))
             }
             "pick_seven_zip" => {
-                let Some(file) = self.host().pick_seven_zip_file() else {
+                let Some(file) = self
+                    .host()
+                    .pick_seven_zip_file(&self.dialog_title("dialog.pickSevenZip"))
+                else {
                     return Ok(json!({ "ok": false }));
                 };
                 let mut patch = serde_json::Map::new();
@@ -703,6 +796,25 @@ impl AppBridge {
                     Value::String(file.to_string_lossy().into_owned()),
                 );
                 Ok(self.update_settings(&patch))
+            }
+            "retry_job" => {
+                let jid = arg_str(0);
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let cfg = st.settings.clone();
+                let mut ok = false;
+                if let Some(pos) = st.jobs.iter().position(|j| j.job_id == jid) {
+                    if st.jobs[pos].status == "error" {
+                        let mut job = st.jobs[pos].clone();
+                        job.status = "ready".to_string();
+                        inspect_job(&mut job, &mut st.vault, &cfg, &[]);
+                        st.jobs[pos] = job;
+                        ok = true;
+                    }
+                }
+                Ok(json!({
+                    "ok": ok,
+                    "state": Self::build_bootstrap_state(&st, false),
+                }))
             }
             "remove_job" => {
                 let jid = arg_str(0);
@@ -792,12 +904,12 @@ impl AppBridge {
                 if save {
                     for tok in &tokens {
                         st.vault
-                            .add(tok, "Forum Post Import", vec!["forum".to_string()], false);
+                            .add(tok, PW_FORUM, vec![PW_FORUM.to_string()], false);
                     }
                 }
                 let extra: Vec<(String, String)> = tokens
                     .iter()
-                    .map(|t| (t.clone(), "Forum import".to_string()))
+                    .map(|tok| (tok.clone(), PW_FORUM.to_string()))
                     .collect();
                 let unlocked = Self::retest_locked_internal(&mut st, &extra);
                 Ok(json!({
@@ -900,6 +1012,26 @@ impl AppBridge {
                 let id = arg_str(0);
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let (ok, removed, rec) = st.history.undo(&id);
+                if ok {
+                    if let Some(record) = rec.as_ref() {
+                        if let Some(job) = st.jobs.iter_mut().find(|j| j.job_id == record.job_id) {
+                            job.output_dir = None;
+                            job.created_paths.clear();
+                            job.nested_reports.clear();
+                            job.followup_jobs.clear();
+                            if job.status == "done" {
+                                job.progress = 0;
+                                job.status = if job.warning_messages.is_empty() {
+                                    "ready".to_string()
+                                } else {
+                                    "warning".to_string()
+                                };
+                                job.status_message =
+                                    ui_msg("msg.entriesReady").var("count", job.members.len());
+                            }
+                        }
+                    }
+                }
                 let title = rec.map(|r| r.title).unwrap_or_default();
                 Ok(json!({
                     "ok": ok,

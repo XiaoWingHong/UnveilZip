@@ -1,5 +1,11 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+
+pub const PW_ENTERED: &str = "pwSource.entered";
+pub const PW_FORUM: &str = "pwSource.forum";
+pub const PW_OUTER: &str = "pwSource.outer";
+pub const PW_SAVED: &str = "pwSource.saved";
 
 pub const APP_NAME: &str = "UnveilZip";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -95,6 +101,7 @@ pub struct FileProbe {
 
 #[derive(Debug, Clone)]
 pub struct ArchiveMember {
+    pub entry_index: usize,
     pub raw_name_bytes: Vec<u8>,
     pub display_name: String,
     pub utf8_flag: bool,
@@ -108,6 +115,62 @@ pub struct ArchiveMember {
     pub is_symlink: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct UiMessage {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, String>,
+}
+
+impl UiMessage {
+    pub fn new(key: &str) -> Self {
+        Self {
+            key: key.to_string(),
+            vars: BTreeMap::new(),
+        }
+    }
+
+    pub fn var(mut self, key: impl Into<String>, value: impl ToString) -> Self {
+        self.vars.insert(key.into(), value.to_string());
+        self
+    }
+}
+
+pub fn ui_msg(key: &str) -> UiMessage {
+    UiMessage::new(key)
+}
+
+pub fn ui_error_from_engine(raw: &str) -> UiMessage {
+    let l = raw.to_ascii_lowercase();
+    if l.contains("password") || l.contains("decrypt") {
+        return ui_msg("msg.wrongPassword");
+    }
+    if l.contains("bomb")
+        || l.contains("ratio")
+        || l.contains("exceeds")
+        || l.contains("byte limit")
+        || l.contains("safety ceiling")
+    {
+        return ui_msg("msg.bombAborted");
+    }
+    if l.contains("codec")
+        || l.contains("not configured")
+        || l.contains("install 7-zip")
+        || (l.contains("7z.exe") && (l.contains("configur") || l.contains("set ")))
+    {
+        return ui_msg("msg.needSevenZip");
+    }
+    if l.contains("could not open")
+        || l.contains("failed to open")
+        || l.contains("could not parse")
+        || l.contains("inspection failed")
+    {
+        return ui_msg("msg.openFailed");
+    }
+    ui_msg("msg.extractFailed")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NestedLayerReport {
     pub depth: u32,
@@ -116,7 +179,8 @@ pub struct NestedLayerReport {
     pub archive_format: String,
     pub parts_count: usize,
     pub status: String,
-    pub detail: String,
+    #[serde(default)]
+    pub message: UiMessage,
     pub matched_password_label: Option<String>,
     pub output_dir: Option<String>,
     pub cleaned_intermediate: bool,
@@ -134,7 +198,7 @@ pub struct ArchiveJob {
     pub kind: String, // single | polyglot | raw_split | multi_disk | rar_volume | skipped
     pub missing_pk_prefix: bool,
     pub status: String, // ready | locked | needs_order | incomplete | warning | skipped | error | extracting | done
-    pub status_detail: String,
+    pub status_message: UiMessage,
     pub order_confidence: String, // high | medium | manual | incomplete
     pub header_encrypted: bool,
     pub matched_password: Option<String>,
@@ -142,7 +206,7 @@ pub struct ArchiveJob {
     pub detected_encoding: String,
     pub selected_encoding: String,
     pub members: Vec<ArchiveMember>,
-    pub warnings: Vec<String>,
+    pub warning_messages: Vec<UiMessage>,
     pub output_dir: Option<String>,
     pub created_paths: Vec<String>,
     pub progress: u8,
@@ -183,63 +247,64 @@ pub struct HistoryRecord {
     pub created_utc: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct HexWindow {
-    pub base: u64,
-    pub bytes: Vec<u8>,
+pub fn extension_matches_archive(ext: &str, fmt: &str) -> bool {
+    let ext = ext.trim_start_matches('.').to_ascii_lowercase();
+    match fmt {
+        "zip" => matches!(ext.as_str(), "zip" | "zipx"),
+        "7z" => ext == "7z",
+        "rar4" | "rar5" | "rar" => matches!(ext.as_str(), "rar" | "cbr"),
+        "gzip" => matches!(ext.as_str(), "gz" | "gzip" | "tgz" | "tar.gz"),
+        "bzip2" => matches!(ext.as_str(), "bz2" | "bzip2" | "tbz" | "tbz2" | "tar.bz2"),
+        "xz" => matches!(ext.as_str(), "xz" | "txz" | "tar.xz"),
+        "zstd" => matches!(ext.as_str(), "zst" | "zstd" | "tzst" | "tar.zst"),
+        "tar" => ext == "tar",
+        _ => false,
+    }
 }
 
-pub fn disguise_label(job: &ArchiveJob) -> String {
-    let fmt = job.archive_format.as_deref().unwrap_or("").to_uppercase();
-    if fmt.is_empty() {
-        let ext = job
-            .parts
-            .first()
-            .map(|p| {
-                if p.claimed_ext.is_empty() {
-                    "FILE".to_string()
-                } else {
-                    p.claimed_ext.to_uppercase()
-                }
-            })
-            .unwrap_or_else(|| "FILE".to_string());
-        return format!("{ext} (Not archive)");
+fn is_split_suffix(ext: &str) -> bool {
+    let ext = ext.trim_start_matches('.').to_ascii_lowercase();
+    if !ext.is_empty() && ext.chars().all(|c| c.is_ascii_digit()) {
+        return true;
     }
-    if job.kind == "raw_split" {
-        return format!("{}-Part Split → {fmt}", job.parts.len());
-    }
-    if job.kind == "multi_disk" {
-        return format!("{}-Disk Spanned → {fmt}", job.parts.len());
-    }
-    if job.kind == "rar_volume" {
-        return format!("{}-Vol → {fmt}", job.parts.len());
-    }
-    if job.kind == "polyglot" {
-        let cover = job
-            .parts
-            .first()
-            .and_then(|p| p.cover_format.clone())
-            .unwrap_or_else(|| "FILE".to_string());
-        return format!("{cover} + {fmt} (Polyglot)");
+    (ext.starts_with('r') || ext.starts_with('z'))
+        && ext.len() > 1
+        && ext[1..].chars().all(|c| c.is_ascii_digit())
+}
+
+pub fn is_disguised(job: &ArchiveJob) -> bool {
+    if job.kind == "polyglot" || job.kind == "skipped" || job.archive_format.is_none() {
+        return false;
     }
     let ext = job
         .parts
         .first()
-        .map(|p| {
-            if p.claimed_ext.is_empty() {
-                "NONE".to_string()
-            } else {
-                p.claimed_ext.to_uppercase()
-            }
-        })
-        .unwrap_or_else(|| "NONE".to_string());
-    if job.missing_pk_prefix {
-        return format!("{ext} → {fmt} (+PK)");
+        .map(|p| p.claimed_ext.clone())
+        .unwrap_or_default();
+    if ext.is_empty() || is_split_suffix(&ext) {
+        return false;
     }
-    if job.header_encrypted {
-        return format!("{ext} → {fmt} (-mhe)");
+    !extension_matches_archive(&ext, job.archive_format.as_deref().unwrap_or(""))
+}
+
+pub fn has_legacy_encoding(job: &ArchiveJob) -> bool {
+    job.members
+        .iter()
+        .any(|m| !m.utf8_flag && m.raw_name_bytes.iter().any(|&b| b >= 0x80))
+}
+
+pub fn cover_format_of(job: &ArchiveJob) -> Option<String> {
+    job.parts.first().and_then(|p| p.cover_format.clone())
+}
+
+pub fn history_disguise_key(job: &ArchiveJob) -> String {
+    if job.kind == "polyglot" {
+        "queue.tagHidden".to_string()
+    } else if is_disguised(job) {
+        "queue.tagRenamed".to_string()
+    } else {
+        String::new()
     }
-    format!("{ext} → {fmt}")
 }
 
 pub fn new_id(prefix: &str) -> String {

@@ -204,9 +204,9 @@ mod desktop {
             let _ = self.proxy.send_event(UserEvent::SetDarkTitlebar(dark));
         }
 
-        fn pick_files(&self) -> Vec<PathBuf> {
+        fn pick_files(&self, title: &str) -> Vec<PathBuf> {
             rfd::FileDialog::new()
-                .set_title("Select masked archive files")
+                .set_title(title)
                 .pick_files()
                 .unwrap_or_default()
         }
@@ -215,10 +215,10 @@ mod desktop {
             rfd::FileDialog::new().set_title(title).pick_folder()
         }
 
-        fn pick_seven_zip_file(&self) -> Option<PathBuf> {
+        fn pick_seven_zip_file(&self, title: &str) -> Option<PathBuf> {
             rfd::FileDialog::new()
-                .set_title("Locate 7z.exe")
-                .add_filter("Executable", &["exe"])
+                .set_title(title)
+                .add_filter("7z", &["exe"])
                 .pick_file()
         }
     }
@@ -398,7 +398,9 @@ mod desktop {
                 show_error_dialog(
                     "UnveilZip — Edge WebView2 Required",
                     &format!(
-                        "UnveilZip requires the Microsoft Edge WebView2 Runtime (Evergreen) to render its interface.\n\n                         Install it from https://developer.microsoft.com/microsoft-edge/webview2/ and relaunch UnveilZip.\n\n                         Details: {err}"
+                        "UnveilZip requires the Microsoft Edge WebView2 Runtime (Evergreen) to render its interface.\n\n\
+                         Install it from https://developer.microsoft.com/microsoft-edge/webview2/ and relaunch UnveilZip.\n\n\
+                         Details: {err}"
                     ),
                 );
                 std::process::exit(1);
