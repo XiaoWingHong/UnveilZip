@@ -4,6 +4,17 @@ All notable changes to **UnveilZip** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-13
+
+### Changed
+- The unzip screen uses the selected language for status, warnings, and errors. A finished item shows the file name, the status, and Open Folder.
+- The hex tab, byte offsets, and engine names are no longer on the main screen.
+
+### Fixed
+- Ordinary files are no longer labeled as renamed, hidden in media, or garbled.
+- Dropping the remaining parts of a split archive completes the set.
+- The English path warning says those files were blocked.
+
 ## [0.1.0] - 2026-12-13
 
 ### Added
