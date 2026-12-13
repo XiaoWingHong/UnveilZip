@@ -4,8 +4,7 @@
 
 | Version | Supported |
 | --- | --- |
-| `2.x` (Rust) | Yes |
-| `1.x` (Legacy Python) | Security fixes discontinued; upgrade to `2.x` |
+| `0.1.x` | Yes |
 
 ## Reporting a Vulnerability
 
