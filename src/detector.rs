@@ -1,4 +1,4 @@
-use crate::models::{EngineSettings, FileProbe, HexWindow};
+use crate::models::{EngineSettings, FileProbe};
 use crate::win32::{long_path, read_zone_identifier};
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -40,7 +40,6 @@ pub struct EocdInfo {
     pub file_offset: u64,
     pub disk_number: u32,
     pub cd_start_disk: u32,
-    pub total_entries: u32,
     pub cd_size: u64,
     pub cd_offset: u64,
 }
@@ -76,7 +75,6 @@ pub fn parse_eocd_tail(tail: &[u8], tail_start: u64) -> Option<EocdInfo> {
                     file_offset: tail_start + pos as u64,
                     disk_number: u16::from_le_bytes([tail[pos + 4], tail[pos + 5]]) as u32,
                     cd_start_disk: u16::from_le_bytes([tail[pos + 6], tail[pos + 7]]) as u32,
-                    total_entries: u16::from_le_bytes([tail[pos + 10], tail[pos + 11]]) as u32,
                     cd_size: u32::from_le_bytes([
                         tail[pos + 12],
                         tail[pos + 13],
@@ -414,7 +412,7 @@ pub fn probe_file(path: &Path, settings: &EngineSettings) -> std::io::Result<Fil
         _ => (false, None),
     };
 
-    let (motw_raw, host_url, motw_zone_label) = read_zone_identifier(path);
+    let (motw_raw, host_url) = read_zone_identifier(path);
 
     Ok(FileProbe {
         path: path.to_path_buf(),
@@ -433,20 +431,10 @@ pub fn probe_file(path: &Path, settings: &EngineSettings) -> std::io::Result<Fil
         eocd_cd_offset: eocd.map(|e| e.cd_offset),
         eocd_disk_number: eocd.map(|e| e.disk_number).unwrap_or(0),
         eocd_cd_start_disk: eocd.map(|e| e.cd_start_disk).unwrap_or(0),
-        eocd_total_entries: eocd.map(|e| e.total_entries).unwrap_or(0),
         seven_zip_expected_total,
         rar_is_volume,
         rar_volume_number,
         host_url,
         motw_raw,
-        motw_zone_label,
     })
-}
-
-pub fn read_hex_window(path: &Path, offset: u64, length: usize) -> HexWindow {
-    let base = offset.saturating_sub(16);
-    let bytes = File::open(long_path(path))
-        .map(|mut fh| read_at(&mut fh, base, length))
-        .unwrap_or_default();
-    HexWindow { base, bytes }
 }

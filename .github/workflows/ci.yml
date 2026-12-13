@@ -73,6 +73,16 @@ jobs:
           print(f"Verified {len(base)} i18n keys across {len(locales)} locales and inline JS syntax.")
           EOF
 
+      - name: Verify rendered UI copy
+        if: matrix.run_asset_checks
+        run: |
+          if command -v google-chrome >/dev/null 2>&1 || command -v google-chrome-stable >/dev/null 2>&1 || command -v chromium >/dev/null 2>&1; then
+            cargo build --locked
+            UNVEILZIP_BIN="$PWD/target/debug/unveilzip" node scripts/verify_ui_i18n.mjs
+          else
+            echo "google-chrome is not installed on this runner; scripts/verify_ui_i18n.mjs is the local rendered-UI check."
+          fi
+
       - name: Build static-CRT Windows release executable
         if: matrix.build_release
         env:

@@ -1,5 +1,5 @@
 use crate::detector::{probe_file, LFH_SIG};
-use crate::models::{new_id, ArchiveJob, EngineSettings, FileProbe};
+use crate::models::{new_id, ui_msg, ArchiveJob, EngineSettings, FileProbe, UiMessage};
 use crate::streams::{open_raw_stream, open_spanned_zip_stream, VirtualSplitStream, CD_SIG};
 use crate::win32::long_path;
 use std::collections::{HashMap, HashSet};
@@ -627,16 +627,33 @@ pub fn auto_solve_job_order(job: &ArchiveJob) -> (Vec<FileProbe>, String) {
 }
 
 fn make_title(parts: &[FileProbe]) -> String {
-    let first = parts
+    parts
         .first()
         .and_then(|p| p.path.file_name())
         .and_then(|n| n.to_str())
-        .unwrap_or("archive");
-    if parts.len() > 1 {
-        format!("{first} (+{})", parts.len() - 1)
-    } else {
-        first.to_string()
+        .unwrap_or("archive")
+        .to_string()
+}
+
+fn rar_group_stem(path: &std::path::Path) -> String {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("archive")
+        .to_ascii_lowercase();
+    let mut stem = name.strip_suffix(".rar").unwrap_or(&name).to_string();
+    if let Some(idx) = stem.rfind(".part") {
+        let tail = &stem[idx + 5..];
+        if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+            stem.truncate(idx);
+        }
+    } else if let Some(idx) = stem.rfind('.') {
+        let ext = &stem[idx + 1..];
+        if ext.len() >= 2 && ext.starts_with('r') && ext[1..].chars().all(|c| c.is_ascii_digit()) {
+            stem.truncate(idx);
+        }
     }
+    stem
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -649,7 +666,7 @@ fn build_job(
     kind: &str,
     missing_pk_prefix: bool,
     status: &str,
-    status_detail: String,
+    status_message: UiMessage,
     order_confidence: &str,
     settings: &EngineSettings,
     depth: u32,
@@ -672,7 +689,7 @@ fn build_job(
         kind: kind.to_string(),
         missing_pk_prefix,
         status: status.to_string(),
-        status_detail,
+        status_message,
         order_confidence: order_confidence.to_string(),
         header_encrypted: false,
         matched_password: None,
@@ -680,7 +697,7 @@ fn build_job(
         detected_encoding: "utf-8".to_string(),
         selected_encoding: settings.default_encoding.clone(),
         members: Vec::new(),
-        warnings: Vec::new(),
+        warning_messages: Vec::new(),
         output_dir: None,
         created_paths: Vec::new(),
         progress: 0,
@@ -743,7 +760,7 @@ pub fn group_paths_into_jobs(
                         kind,
                         pr.missing_pk_prefix,
                         "ready",
-                        String::new(),
+                        UiMessage::default(),
                         "high",
                         settings,
                         depth,
@@ -832,9 +849,9 @@ pub fn group_paths_into_jobs(
                 "needs_order"
             };
             let detail = if conf != "manual" {
-                String::new()
+                UiMessage::default()
             } else {
-                "Native multi-disk ZIP middle slices need manual ordering.".to_string()
+                ui_msg("msg.needsOrder")
             };
             for p in &ordered {
                 consumed.insert(p.path.clone());
@@ -872,10 +889,7 @@ pub fn group_paths_into_jobs(
                 "multi_disk",
                 false,
                 "incomplete",
-                format!(
-                    "Missing {missing} volume(s) of spanned ZIP (expects {} disks total).",
-                    tail.eocd_disk_number + 1
-                ),
+                ui_msg("msg.missingParts").var("count", missing),
                 "incomplete",
                 settings,
                 depth,
@@ -963,10 +977,9 @@ pub fn group_paths_into_jobs(
                     "needs_order"
                 };
                 let detail = if conf != "manual" {
-                    String::new()
+                    UiMessage::default()
                 } else {
-                    "Middle slice order could not be uniquely verified; reorder in Split Parts."
-                        .to_string()
+                    ui_msg("msg.needsOrder")
                 };
                 for p in &ordered {
                     consumed.insert(p.path.clone());
@@ -1004,7 +1017,7 @@ pub fn group_paths_into_jobs(
                     "raw_split",
                     false,
                     "incomplete",
-                    format!("Missing {missing} chunk(s) of raw split ZIP."),
+                    ui_msg("msg.missingParts").var("count", missing),
                     "incomplete",
                     settings,
                     depth,
@@ -1125,9 +1138,9 @@ pub fn group_paths_into_jobs(
                     "needs_order"
                 },
                 if conf == "high" {
-                    String::new()
+                    UiMessage::default()
                 } else {
-                    "7z raw split tail CRC mismatch; verify slice order in Split Parts.".to_string()
+                    ui_msg("msg.needsOrder")
                 },
                 &conf,
                 settings,
@@ -1145,7 +1158,7 @@ pub fn group_paths_into_jobs(
                 "raw_split",
                 false,
                 "incomplete",
-                format!("7z Start Header expects {expected} bytes; drop remaining split parts together."),
+                ui_msg("msg.missingPartsUnknown"),
                 "incomplete",
                 settings,
                 depth,
@@ -1154,8 +1167,7 @@ pub fn group_paths_into_jobs(
         }
     }
 
-    // 5. RAR multi-volume sets
-    let mut rar_vols: Vec<FileProbe> = unique
+    let rar_vols: Vec<FileProbe> = unique
         .iter()
         .filter(|pr| {
             !consumed.contains(&pr.path)
@@ -1164,26 +1176,45 @@ pub fn group_paths_into_jobs(
         })
         .cloned()
         .collect();
-    if rar_vols.len() >= 2 {
-        rar_vols.sort_by_key(|p| (p.rar_volume_number.unwrap_or(u32::MAX), natural_sort_key(p)));
-        let fmt = rar_vols[0].detected_format.clone();
-        let off = rar_vols[0].archive_offset;
-        let total: u64 = rar_vols.iter().map(|p| p.size).sum();
-        let has_nums = rar_vols.iter().all(|p| p.rar_volume_number.is_some());
-        for p in &rar_vols {
+    let mut rar_groups: std::collections::BTreeMap<String, Vec<FileProbe>> =
+        std::collections::BTreeMap::new();
+    for pr in rar_vols {
+        rar_groups
+            .entry(rar_group_stem(&pr.path))
+            .or_default()
+            .push(pr);
+    }
+    for mut vols in rar_groups.into_values() {
+        vols.sort_by_key(|p| (p.rar_volume_number.unwrap_or(u32::MAX), natural_sort_key(p)));
+        let fmt = vols[0].detected_format.clone();
+        let off = vols[0].archive_offset;
+        let total: u64 = vols.iter().map(|p| p.size).sum();
+        let has_nums = vols.iter().all(|p| p.rar_volume_number.is_some());
+        let complete = vols.len() >= 2;
+        for p in &vols {
             consumed.insert(p.path.clone());
         }
         jobs.push(build_job(
-            rar_vols,
+            vols,
             fmt,
             off,
             total,
-            Some(total),
+            if complete { Some(total) } else { None },
             "rar_volume",
             false,
-            "ready",
-            String::new(),
-            if has_nums { "high" } else { "medium" },
+            if complete { "ready" } else { "incomplete" },
+            if complete {
+                UiMessage::default()
+            } else {
+                ui_msg("msg.missingPartsUnknown")
+            },
+            if !complete {
+                "incomplete"
+            } else if has_nums {
+                "high"
+            } else {
+                "medium"
+            },
             settings,
             depth,
             parent_title.clone(),
@@ -1206,8 +1237,7 @@ pub fn group_paths_into_jobs(
                     "raw_split",
                     false,
                     "incomplete",
-                    "ZIP starting header without EOCD — drop remaining split parts together."
-                        .to_string(),
+                    ui_msg("msg.missingPartsUnknown"),
                     "incomplete",
                     settings,
                     depth,
@@ -1223,8 +1253,7 @@ pub fn group_paths_into_jobs(
                     "multi_disk",
                     false,
                     "incomplete",
-                    "Spanned ZIP first disk (PK\\x07\\x08) — drop remaining volume disks together."
-                        .to_string(),
+                    ui_msg("msg.missingPartsUnknown"),
                     "incomplete",
                     settings,
                     depth,
@@ -1241,7 +1270,7 @@ pub fn group_paths_into_jobs(
                     kind,
                     false,
                     "ready",
-                    String::new(),
+                    UiMessage::default(),
                     "high",
                     settings,
                     depth,
@@ -1262,22 +1291,14 @@ pub fn group_paths_into_jobs(
                 },
                 false,
                 "incomplete",
-                format!(
-                    "ZIP tail volume with EOCD ({} entries), head slice missing.",
-                    pr.eocd_total_entries
-                ),
+                ui_msg("msg.missingPartsUnknown"),
                 "incomplete",
                 settings,
                 depth,
                 parent_title.clone(),
             ));
         } else {
-            let detail = match &pr.cover_format {
-                Some(cov) => {
-                    format!("Valid {cov} file with no embedded archive signature detected.")
-                }
-                None => "No recognized archive signature found.".to_string(),
-            };
+            let detail = ui_msg("msg.notArchive");
             jobs.push(build_job(
                 vec![pr.clone()],
                 None,
