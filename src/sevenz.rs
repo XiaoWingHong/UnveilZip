@@ -4,7 +4,7 @@ use crate::models::{
 };
 use crate::streams::open_raw_stream;
 use crate::win32::{long_path, remove_tree, write_zone_identifier};
-use sevenz_rust::{Password, SevenZReader};
+use sevenz_rust::{Archive, BlockDecoder, Password, SevenZReader};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
@@ -204,22 +204,45 @@ fn build_members_from_reader<R: Read + Seek>(
 }
 
 fn verify_7z_stream_password(job: &ArchiveJob, pw: &str) -> Result<(), (bool, bool, String)> {
-    let stream = open_raw_stream(&job.parts, job.archive_offset, false);
+    let mut stream = open_raw_stream(&job.parts, job.archive_offset, false);
     let len = stream.total_size;
-    let mut reader = SevenZReader::new(stream, len, Password::from(pw)).map_err(|e| {
+    let password = Password::from(pw);
+    let archive = Archive::read(&mut stream, len, password.as_slice()).map_err(|e| {
         let s = e.to_string();
         (is_password_error_msg(&s), is_unsupported_codec_msg(&s), s)
     })?;
 
-    let target_name = reader
-        .archive()
-        .files
+    let aes_folder: Vec<bool> = archive
+        .folders
         .iter()
-        .filter(|f| !f.is_directory() && f.has_stream() && !f.is_anti_item)
-        .min_by_key(|f| f.size())
-        .map(|f| (f.name().to_string(), f.size()));
+        .map(|folder| {
+            folder
+                .coders
+                .iter()
+                .any(|coder| coder.decompression_method_id() == AES_7Z_METHOD_ID)
+        })
+        .collect();
+    let restrict_to_aes = aes_folder.iter().any(|is_aes| *is_aes);
+    let target = archive
+        .folders
+        .iter()
+        .enumerate()
+        .filter_map(|(index, folder)| {
+            if restrict_to_aes && !aes_folder[index] {
+                return None;
+            }
+            let start = *archive.stream_map.folder_first_file_index.get(index)?;
+            let end = start
+                .saturating_add(folder.num_unpack_sub_streams)
+                .min(archive.files.len());
+            let first = archive.files[start..end]
+                .iter()
+                .find(|file| file.has_stream() && file.size() > 0)?;
+            Some((index, first.size()))
+        })
+        .min_by_key(|(_, size)| *size);
 
-    let Some((target, size)) = target_name else {
+    let Some((folder_index, size)) = target else {
         return Ok(());
     };
 
@@ -230,13 +253,14 @@ fn verify_7z_stream_password(job: &ArchiveJob, pw: &str) -> Result<(), (bool, bo
         256 * 1024
     };
     let mut buf = [0u8; 16384];
-    let res = reader.for_each_entries(|entry, r| {
-        if entry.name() != target {
+    let decoder = BlockDecoder::new(folder_index, &archive, password.as_slice(), &mut stream);
+    let res = decoder.for_each_entries(&mut |entry, reader| {
+        if !(entry.has_stream() && entry.size() > 0) {
             return Ok(true);
         }
         let mut read_total = 0u64;
         loop {
-            let n = r.read(&mut buf)?;
+            let n = reader.read(&mut buf)?;
             if n == 0 {
                 break;
             }
@@ -249,7 +273,7 @@ fn verify_7z_stream_password(job: &ArchiveJob, pw: &str) -> Result<(), (bool, bo
     });
 
     match res {
-        Ok(()) => Ok(()),
+        Ok(_) => Ok(()),
         Err(e) => {
             let s = e.to_string();
             Err((is_password_error_msg(&s), is_unsupported_codec_msg(&s), s))
@@ -423,11 +447,13 @@ pub fn extract_7z_builtin(
         }
         let (rel_opt, escaped, _risky) =
             sanitize_member_relpath(entry.name(), settings.block_zip_slip);
-        if escaped && settings.block_zip_slip {
-            blocked += 1;
-            return Ok(true);
-        }
         let Some(rel) = rel_opt else {
+            if escaped && settings.block_zip_slip {
+                blocked += 1;
+            }
+            if entry.has_stream() && entry.size() > 0 {
+                io::copy(r, &mut io::sink())?;
+            }
             return Ok(true);
         };
         let target = stage_dir.join(&rel);
