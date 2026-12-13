@@ -90,13 +90,11 @@ pub struct FileProbe {
     pub eocd_cd_offset: Option<u64>,
     pub eocd_disk_number: u32,
     pub eocd_cd_start_disk: u32,
-    pub eocd_total_entries: u32,
     pub seven_zip_expected_total: Option<u64>,
     pub rar_is_volume: bool,
     pub rar_volume_number: Option<u32>,
     pub host_url: Option<String>,
     pub motw_raw: Option<String>,
-    pub motw_zone_label: String,
 }
 
 #[derive(Debug, Clone)]

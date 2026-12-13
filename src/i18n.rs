@@ -96,11 +96,3 @@ pub fn t(locale: &str, key: &str) -> String {
         .or_else(|| lookup("en_US", key))
         .unwrap_or_else(|| key.to_string())
 }
-
-pub fn t_fill(locale: &str, key: &str, vars: &[(&str, &str)]) -> String {
-    let mut text = t(locale, key);
-    for (name, value) in vars {
-        text = text.replace(&format!("{{{name}}}"), value);
-    }
-    text
-}
