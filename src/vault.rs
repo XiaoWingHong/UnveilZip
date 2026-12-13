@@ -1,4 +1,4 @@
-use crate::models::{new_id, utc_now_str, VaultEntry};
+use crate::models::{new_id, utc_now_str, VaultEntry, PW_SAVED};
 use crate::win32::{dpapi_protect, dpapi_unprotect};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -287,6 +287,15 @@ impl PasswordVault {
         Ok(())
     }
 
+    fn normalize_tag(tag: &str) -> String {
+        let trimmed = tag.trim();
+        if trimmed.starts_with("pwSource.") {
+            trimmed.to_string()
+        } else {
+            trimmed.to_lowercase()
+        }
+    }
+
     pub fn add(&mut self, secret: &str, label: &str, tags: Vec<String>, pinned: bool) -> bool {
         let sec = secret.trim();
         if sec.is_empty() || self.is_locked {
@@ -294,7 +303,7 @@ impl PasswordVault {
         }
         let clean_tags: Vec<String> = tags
             .into_iter()
-            .map(|t| t.trim().to_lowercase())
+            .map(|t| Self::normalize_tag(&t))
             .filter(|t| !t.is_empty())
             .collect();
         if let Some(existing) = self.entries.iter_mut().find(|e| e.secret == sec) {
@@ -313,7 +322,7 @@ impl PasswordVault {
         let entry = VaultEntry {
             entry_id: new_id("pw"),
             label: if label.trim().is_empty() {
-                "Saved Key".to_string()
+                PW_SAVED.to_string()
             } else {
                 label.trim().to_string()
             },

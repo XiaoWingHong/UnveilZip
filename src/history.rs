@@ -100,10 +100,6 @@ impl HistoryStore {
                 removed += 1;
             }
         }
-        let out_dir = long_path(Path::new(&rec.output_dir));
-        if out_dir.is_dir() {
-            let _ = std::fs::remove_dir(&out_dir);
-        }
         rec.status = "undone".to_string();
         let snapshot = rec.clone();
         self.save();

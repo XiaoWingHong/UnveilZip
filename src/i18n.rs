@@ -78,3 +78,29 @@ pub fn resolve_locale(pref: &str) -> String {
         _ => detect_system_locale().to_string(),
     }
 }
+
+fn lookup(locale: &str, key: &str) -> Option<String> {
+    translations()
+        .get(locale)
+        .and_then(|loc| loc.get(key))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+pub fn t(locale: &str, key: &str) -> String {
+    let loc = match locale {
+        "en_US" | "zh_CN" | "zh_TW" => locale,
+        _ => "en_US",
+    };
+    lookup(loc, key)
+        .or_else(|| lookup("en_US", key))
+        .unwrap_or_else(|| key.to_string())
+}
+
+pub fn t_fill(locale: &str, key: &str, vars: &[(&str, &str)]) -> String {
+    let mut text = t(locale, key);
+    for (name, value) in vars {
+        text = text.replace(&format!("{{{name}}}"), value);
+    }
+    text
+}

@@ -1,4 +1,4 @@
-use crate::models::{EngineSettings, FileProbe, HexWindow};
+use crate::models::{EngineSettings, FileProbe};
 use crate::win32::{long_path, read_zone_identifier};
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -441,12 +441,4 @@ pub fn probe_file(path: &Path, settings: &EngineSettings) -> std::io::Result<Fil
         motw_raw,
         motw_zone_label,
     })
-}
-
-pub fn read_hex_window(path: &Path, offset: u64, length: usize) -> HexWindow {
-    let base = offset.saturating_sub(16);
-    let bytes = File::open(long_path(path))
-        .map(|mut fh| read_at(&mut fh, base, length))
-        .unwrap_or_default();
-    HexWindow { base, bytes }
 }
