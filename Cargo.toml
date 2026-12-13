@@ -1,6 +1,6 @@
 [package]
 name = "unveilzip"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 authors = ["UnveilZip Contributors"]
 description = "Fast native Windows desktop utility to auto-detect, reassemble, and recursively unpack disguised and nested archives."
