@@ -34,7 +34,7 @@
 - **本機加密密碼保險庫：** 在 Windows 上使用 **DPAPI**（`CryptProtectData`）加密儲存密碼，並支援以 **PBKDF2-HMAC-SHA256（600,000 次迭代）+ AES-256-GCM** 雙層保護。自動依「來源網址／標籤命中 → 置頂 → 歷史命中次數」順序嘗試。
 - **貼文密碼擷取：** 貼上英文、繁體中文或簡體中文分享帖文字（支援 `pass:`、`pwd=`、`提取码:`、`解压密码：`、`解壓密碼：`、`口令：` 等標記），於本機提取候選密碼並立即重試鎖定任務。
 - **舊版 CJK 檔名自動修復：** 針對未標記 UTF-8 旗標的 ZIP 條目自動評分判斷 Big5、GB18030、Shift_JIS、EUC-KR 或 CP437，亦可於解壓前針對單一任務手動切換。
-- **安全防護機制：** 先解壓至暫存資料夾再移入目的地；封鎖路徑穿越（Zip Slip）與符號連結；自動轉義 Windows 保留裝置名稱（`CON`、`PRN`、`NUL`、`COM1`–`COM9` 等）；標示可執行檔與指令碼；攔截異常膨脹率（壓縮炸彈）；繼承 NTFS 下載來源標記（`Zone.Identifier`）；可選在成功後將原檔移至資源回收筒。
+- **安全防護機制：** 先解壓至暫存資料夾再移入目的地；封鎖路徑穿越（Zip Slip）與符號連結；自動轉義 Windows 保留裝置名稱（`CON`、`PRN`、`NUL`、`COM1`–`COM9` 等）；標示可執行檔與指令碼；攔截異常膨脹率（壓縮炸彈）；繼承 NTFS 下載來源標記（`Zone.Identifier`）；可選在成功後將原檔移至資源回收筒，或在解壓成功後永久刪除原壓縮檔（預設關閉，與移至資源回收筒互斥）。
 - **可復原的解壓紀錄：** 記錄每次實際寫入的檔案路徑，復原時只刪除 UnveilZip 產生的檔案，不影響目錄中原有項目。
 - **輕量原生執行檔：** 單一約 3.25 MiB 的靜態 CRT Windows x64 執行檔，由 Rust（`tao` + `wry`）驅動，透過內建 Edge WebView2 呈現離線 Fluent 介面（支援淺色／深色主題與原生標題列同步）。免安裝 Python 與 VC++ 轉散發套件，零遙測連線。
 
@@ -91,6 +91,7 @@ powershell -ExecutionPolicy Bypass -File .\installer\unregister_context_menu.ps1
 ```powershell
 .\UnveilZip.exe --inspect-only .\file1.mp4 .\file2.jpg
 .\UnveilZip.exe --extract -o D:\Unpacked -p secret123 --save-password .\disguised.mp4
+.\UnveilZip.exe --extract --delete-source .\disguised.mp4
 .\UnveilZip.exe --action extract-here .\archive.zip
 ```
 

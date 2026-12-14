@@ -44,6 +44,7 @@ pub enum LaunchCommand {
         passwords: Vec<String>,
         save_password: bool,
         output: Option<PathBuf>,
+        delete_source: bool,
     },
     OpenGui {
         paths: Vec<PathBuf>,
@@ -61,6 +62,7 @@ pub enum CliParseError {
     UnknownAction(String),
     ConflictingMode,
     ShellFlagsNotAllowed(String),
+    DeleteSourceRequiresExtract,
 }
 
 impl std::fmt::Display for CliParseError {
@@ -78,6 +80,9 @@ impl std::fmt::Display for CliParseError {
             ),
             Self::ShellFlagsNotAllowed(flag) => {
                 write!(f, "{flag} cannot be used with --action")
+            }
+            Self::DeleteSourceRequiresExtract => {
+                write!(f, "--delete-source can only be used with --extract")
             }
         }
     }
@@ -98,6 +103,7 @@ pub fn help_text(version: &str) -> String {
          Usage: UnveilZip.exe [options] [files...]\n\
            --inspect-only       Inspect paths and print JSON queue state\n\
            --extract            Extract ready archives headlessly\n\
+           --delete-source      Permanently delete source file(s) after --extract succeeds\n\
            -o, --output <dir>   Override output root folder\n\
            -p, --password <pw>  Try extra password (repeatable)\n\
            --save-password      Persist valid -p password(s) to Vault\n\
@@ -115,6 +121,7 @@ pub fn parse_launch(args: &[String]) -> Result<LaunchCommand, CliParseError> {
     let mut output: Option<PathBuf> = None;
     let mut passwords = Vec::new();
     let mut save_password = false;
+    let mut delete_source = false;
     let mut paths = Vec::new();
     let mut end_opts = false;
     let mut i = 0;
@@ -137,6 +144,11 @@ pub fn parse_launch(args: &[String]) -> Result<LaunchCommand, CliParseError> {
                 }
                 "--extract" => {
                     extract = true;
+                    i += 1;
+                    continue;
+                }
+                "--delete-source" => {
+                    delete_source = true;
                     i += 1;
                     continue;
                 }
@@ -187,6 +199,9 @@ pub fn parse_launch(args: &[String]) -> Result<LaunchCommand, CliParseError> {
         return Err(CliParseError::ConflictingMode);
     }
     if inspect {
+        if delete_source {
+            return Err(CliParseError::DeleteSourceRequiresExtract);
+        }
         return Ok(LaunchCommand::HeadlessInspect {
             paths,
             passwords,
@@ -199,6 +214,7 @@ pub fn parse_launch(args: &[String]) -> Result<LaunchCommand, CliParseError> {
             passwords,
             save_password,
             output,
+            delete_source,
         });
     }
     if let Some(action) = action {
@@ -213,7 +229,15 @@ pub fn parse_launch(args: &[String]) -> Result<LaunchCommand, CliParseError> {
                 "--save-password".to_string(),
             ));
         }
+        if delete_source {
+            return Err(CliParseError::ShellFlagsNotAllowed(
+                "--delete-source".to_string(),
+            ));
+        }
         return Ok(LaunchCommand::ShellAction { action, paths });
+    }
+    if delete_source {
+        return Err(CliParseError::DeleteSourceRequiresExtract);
     }
     Ok(LaunchCommand::OpenGui { paths })
 }
@@ -273,11 +297,13 @@ mod tests {
                 passwords,
                 save_password,
                 output,
+                delete_source,
             } => {
                 assert_eq!(paths, vec![PathBuf::from("b.zip")]);
                 assert_eq!(passwords, vec!["one".to_string(), "two".to_string()]);
                 assert!(save_password);
                 assert_eq!(output, Some(PathBuf::from("out")));
+                assert!(!delete_source);
             }
             other => panic!("extract parsed as {other:?}"),
         }
@@ -370,5 +396,80 @@ mod tests {
             LaunchCommand::OpenGui { paths: got } => assert_eq!(got, paths),
             other => panic!("gui args parsed as {other:?}"),
         }
+    }
+
+    #[test]
+    fn delete_source_parses_with_extract_and_defaults_off() {
+        let help = help_text("0");
+        assert!(help.contains("--delete-source"));
+        assert!(help.contains("Permanently delete source file(s) after --extract succeeds"));
+        match parse_launch(&args(&["--extract", "a.zip"])).unwrap() {
+            LaunchCommand::HeadlessExtract {
+                delete_source,
+                paths,
+                ..
+            } => {
+                assert!(!delete_source);
+                assert_eq!(paths, vec![PathBuf::from("a.zip")]);
+            }
+            other => panic!("extract parsed as {other:?}"),
+        }
+        match parse_launch(&args(&[
+            "--delete-source",
+            "--extract",
+            "-o",
+            "out",
+            "a.zip",
+        ]))
+        .unwrap()
+        {
+            LaunchCommand::HeadlessExtract {
+                delete_source,
+                paths,
+                output,
+                save_password,
+                passwords,
+            } => {
+                assert!(delete_source);
+                assert_eq!(paths, vec![PathBuf::from("a.zip")]);
+                assert_eq!(output, Some(PathBuf::from("out")));
+                assert!(!save_password);
+                assert!(passwords.is_empty());
+            }
+            other => panic!("extract parsed as {other:?}"),
+        }
+        assert!(matches!(
+            parse_launch(&args(&["--extract", "-d"])),
+            Err(CliParseError::UnknownFlag(_))
+        ));
+    }
+
+    #[test]
+    fn delete_source_rejected_outside_extract() {
+        assert_eq!(
+            CliParseError::DeleteSourceRequiresExtract.to_string(),
+            "--delete-source can only be used with --extract"
+        );
+        assert!(matches!(
+            parse_launch(&args(&["--inspect-only", "--delete-source", "a.zip"])),
+            Err(CliParseError::DeleteSourceRequiresExtract)
+        ));
+        assert!(matches!(
+            parse_launch(&args(&[
+                "--action",
+                "extract-here",
+                "--delete-source",
+                "a.zip"
+            ])),
+            Err(CliParseError::ShellFlagsNotAllowed(_))
+        ));
+        assert!(matches!(
+            parse_launch(&args(&["--delete-source", "plain.zip"])),
+            Err(CliParseError::DeleteSourceRequiresExtract)
+        ));
+        assert!(matches!(
+            parse_launch(&args(&["--delete-source"])),
+            Err(CliParseError::DeleteSourceRequiresExtract)
+        ));
     }
 }

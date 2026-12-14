@@ -75,6 +75,7 @@ impl HistoryStore {
         blocked_count: usize,
         motw_preserved: bool,
         sources_recycled: bool,
+        sources_deleted: bool,
         status: &str,
     ) -> HistoryRecord {
         let rec = HistoryRecord {
@@ -91,6 +92,7 @@ impl HistoryStore {
             blocked_count,
             motw_preserved,
             sources_recycled,
+            sources_deleted,
             status: status.to_string(),
             created_utc: utc_now_str(),
         };
@@ -114,6 +116,9 @@ impl HistoryStore {
                 return (false, 0, None);
             };
             if rec.status == "undone" {
+                return (false, 0, Some(rec.clone()));
+            }
+            if rec.sources_deleted {
                 return (false, 0, Some(rec.clone()));
             }
             let mut paths = rec.created_paths.clone();
@@ -172,6 +177,7 @@ mod tests {
                     0,
                     false,
                     false,
+                    false,
                     "verified",
                 );
             }));
@@ -212,9 +218,75 @@ mod tests {
             0,
             false,
             false,
+            false,
             "verified",
         );
         assert_eq!(std::fs::read(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_history_without_sources_deleted_deserializes_as_false() {
+        let dir =
+            std::env::temp_dir().join(format!("unveil_histleg_{}", crate::models::new_id("h")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.json");
+        std::fs::write(
+            &path,
+            r#"[{
+                "record_id":"h1","job_id":"j1","title":"old","disguise_label":"",
+                "archive_format":"zip","output_dir":"/tmp/out","source_paths":[],
+                "created_paths":[],"password_label":"","nested_layers":[],
+                "blocked_count":0,"motw_preserved":false,"sources_recycled":true,
+                "status":"verified","created_utc":"2020-01-01T00:00:00Z"
+            }]"#,
+        )
+        .unwrap();
+        let store = HistoryStore::open(&path);
+        let rows = store.list_recent(10);
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].sources_deleted);
+        assert!(rows[0].sources_recycled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_refuses_when_sources_deleted_is_true() {
+        let dir =
+            std::env::temp_dir().join(format!("unveil_histundo_{}", crate::models::new_id("h")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let created = dir.join("created.txt");
+        std::fs::write(&created, b"keep").unwrap();
+        let path = dir.join("history.json");
+        let mut store = HistoryStore::open(&path);
+        let rec = store.append(
+            "job",
+            "gone.zip",
+            "",
+            "zip",
+            &dir.to_string_lossy(),
+            vec!["gone.zip".to_string()],
+            vec![created.to_string_lossy().into_owned()],
+            "",
+            Vec::new(),
+            0,
+            false,
+            false,
+            true,
+            "verified",
+        );
+        let (ok, removed, got) = store.undo(&rec.record_id);
+        assert!(!ok);
+        assert_eq!(removed, 0);
+        let got = got.expect("record returned");
+        assert_eq!(got.status, "verified");
+        assert!(got.sources_deleted);
+        assert_eq!(std::fs::read(&created).unwrap(), b"keep");
+        let reloaded = HistoryStore::open(&path);
+        let row = &reloaded.list_recent(1)[0];
+        assert_eq!(row.status, "verified");
+        assert!(row.sources_deleted);
+        assert_eq!(std::fs::read(&created).unwrap(), b"keep");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -115,6 +115,7 @@ function settings(locale) {
     max_nested_depth: 5,
     cleanup_intermediate_nested: true,
     recycle_sources: false,
+    delete_sources_permanently: false,
     max_polyglot_scan_mb: 8,
     block_zip_slip: true,
     warn_executables: true,
@@ -238,6 +239,7 @@ function historyRows() {
     blocked_count: 1,
     motw_preserved: true,
     sources_recycled: false,
+    sources_deleted: false,
     status: "verified",
     created_utc: "2026-12-13T05:00:00Z",
   }];

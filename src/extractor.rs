@@ -1,7 +1,7 @@
 use crate::grouper::group_paths_into_jobs;
 use crate::models::{
     ui_error_from_engine, ui_msg, ArchiveJob, ArchiveMember, EngineSettings, ExtractError,
-    ExtractProgress, NestedLayerReport, PW_OUTER, PW_SAVED,
+    ExtractProgress, NestedLayerReport, SourceDisposal, SourceDisposalOutcome, PW_OUTER, PW_SAVED,
 };
 use crate::sevenz::{
     extract_7z_builtin, extract_with_external_7z, find_seven_zip, inspect_7z_builtin,
@@ -10,7 +10,10 @@ use crate::sevenz::{
 };
 use crate::streams::{open_raw_stream, open_spanned_zip_stream, VirtualSplitStream};
 use crate::vault::PasswordVault;
-use crate::win32::{long_path, remove_tree, write_zone_identifier};
+use crate::win32::{
+    long_path, long_path_no_follow, remove_regular_file_no_follow, remove_tree,
+    send_to_recycle_bin, write_zone_identifier,
+};
 use encoding_rs::{BIG5, EUC_KR, GB18030, SHIFT_JIS};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
@@ -1423,4 +1426,157 @@ fn run_nested_pass(
     }
 
     Ok(total_blocked)
+}
+
+/// Drop or delete top-level source files only after extraction has committed.
+pub fn dispose_job_sources(
+    job: &ArchiveJob,
+    disposal: SourceDisposal,
+    final_dir: &Path,
+    created_paths: &[String],
+    blocked: usize,
+    app_data_dir: Option<&Path>,
+) -> SourceDisposalOutcome {
+    match disposal {
+        SourceDisposal::Keep => SourceDisposalOutcome::default(),
+        SourceDisposal::Recycle => {
+            let src_paths: Vec<PathBuf> = job.parts.iter().map(|p| p.path.clone()).collect();
+            SourceDisposalOutcome {
+                recycled: send_to_recycle_bin(&src_paths),
+                all_deleted: false,
+                any_deleted: false,
+            }
+        }
+        SourceDisposal::DeletePermanently => {
+            delete_sources_permanently(job, final_dir, created_paths, blocked, app_data_dir)
+        }
+    }
+}
+
+fn delete_sources_permanently(
+    job: &ArchiveJob,
+    final_dir: &Path,
+    created_paths: &[String],
+    blocked: usize,
+    app_data_dir: Option<&Path>,
+) -> SourceDisposalOutcome {
+    if job.status != "done" || job.output_dir.is_none() || !long_path_no_follow(final_dir).exists()
+    {
+        return SourceDisposalOutcome::default();
+    }
+    // All-blocked archives stay on disk so the user can still inspect them.
+    if blocked > 0
+        && !created_paths.iter().any(|raw| {
+            fs::metadata(long_path_no_follow(Path::new(raw)))
+                .map(|meta| meta.is_file())
+                .unwrap_or(false)
+        })
+    {
+        return SourceDisposalOutcome::default();
+    }
+    if job.depth != 0 || job.parts.is_empty() {
+        return SourceDisposalOutcome::default();
+    }
+
+    let sources = unique_part_paths(job);
+    let Some((protected_exact, protected_dirs)) = output_protection(created_paths) else {
+        return SourceDisposalOutcome::default();
+    };
+    let Some(exe) = std::env::current_exe()
+        .ok()
+        .and_then(|p| fs::canonicalize(long_path_no_follow(&p)).ok())
+    else {
+        return SourceDisposalOutcome::default();
+    };
+    let app_root = match app_data_dir {
+        Some(dir) => match fs::canonicalize(long_path_no_follow(dir)) {
+            Ok(path) => Some(path),
+            // A missing config directory cannot contain the source.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => return SourceDisposalOutcome::default(),
+        },
+        None => None,
+    };
+
+    let mut validated = Vec::with_capacity(sources.len());
+    for src in &sources {
+        let prefixed = long_path_no_follow(src);
+        let meta = match fs::symlink_metadata(&prefixed) {
+            Ok(meta) => meta,
+            Err(_) => return SourceDisposalOutcome::default(),
+        };
+        let kind = meta.file_type();
+        if kind.is_dir() || kind.is_symlink() || !kind.is_file() {
+            return SourceDisposalOutcome::default();
+        }
+        let Ok(src_canon) = fs::canonicalize(&prefixed) else {
+            return SourceDisposalOutcome::default();
+        };
+        if src_canon == exe {
+            return SourceDisposalOutcome::default();
+        }
+        if app_root
+            .as_ref()
+            .is_some_and(|root| src_canon.starts_with(root))
+        {
+            return SourceDisposalOutcome::default();
+        }
+        // Created files and newly created directories only. A pre-existing
+        // final_dir (Extract Here) is not a deletion boundary.
+        if protected_exact.contains(&src_canon)
+            || protected_dirs.iter().any(|dir| src_canon.starts_with(dir))
+        {
+            return SourceDisposalOutcome::default();
+        }
+        validated.push(src.clone());
+    }
+
+    let mut removed = 0usize;
+    for src in &validated {
+        if remove_regular_file_no_follow(src).is_ok() {
+            removed += 1;
+        }
+    }
+    SourceDisposalOutcome {
+        recycled: false,
+        all_deleted: !validated.is_empty() && removed == validated.len(),
+        any_deleted: removed > 0,
+    }
+}
+
+fn unique_part_paths(job: &ArchiveJob) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for part in &job.parts {
+        if !out.iter().any(|existing| existing == &part.path) {
+            out.push(part.path.clone());
+        }
+    }
+    out
+}
+
+/// `None` means a created path exists but cannot be compared safely, so deletion must not run.
+fn output_protection(created_paths: &[String]) -> Option<(HashSet<PathBuf>, Vec<PathBuf>)> {
+    let mut exact = HashSet::new();
+    let mut dirs = Vec::new();
+    for raw in created_paths {
+        if raw.is_empty() {
+            continue;
+        }
+        let path = Path::new(raw);
+        let prefixed = long_path_no_follow(path);
+        let meta = match fs::symlink_metadata(&prefixed) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        let canon = fs::canonicalize(&prefixed).ok()?;
+        if meta.is_dir() {
+            dirs.push(canon.clone());
+        }
+        exact.insert(canon);
+    }
+    Some((exact, dirs))
 }

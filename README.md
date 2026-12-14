@@ -34,7 +34,7 @@ Shared files on forums and file hosts are often renamed with unrelated filenames
 - **Encrypted local password vault:** Stores saved extraction passwords locally using Windows **DPAPI** (`CryptProtectData`), with optional **PBKDF2-HMAC-SHA256 (600,000 iterations) + AES-256-GCM** encryption wrapped inside DPAPI. Candidates are tried in priority order: source URL/tag match → pinned → hit count.
 - **Forum post password grabber:** Paste raw share text in English, Simplified Chinese, or Traditional Chinese (`pass:`, `pwd=`, `提取码:`, `解压密码：`, `解壓密碼：`, `口令：`, and similar labels) to extract unique candidate tokens locally and test locked items in one click.
 - **Legacy CJK filename recovery:** Automatically scores non-UTF-8 ZIP filenames across Big5, GB18030, Shift_JIS, EUC-KR, and CP437, with per-job manual override in the inspector before extraction.
-- **Defense-in-depth extraction guards:** Extracts into an isolated sibling staging folder first, blocks path traversal (Zip Slip) and symlinks, prefixes Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`), flags executables and scripts before extraction, aborts runaway compression ratios (zip bombs), propagates NTFS Mark-of-the-Web (`Zone.Identifier`), and supports optional Move-to-Recycle-Bin for source files.
+- **Defense-in-depth extraction guards:** Extracts into an isolated sibling staging folder first, blocks path traversal (Zip Slip) and symlinks, prefixes Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`), flags executables and scripts before extraction, aborts runaway compression ratios (zip bombs), propagates NTFS Mark-of-the-Web (`Zone.Identifier`), and supports optional Move-to-Recycle-Bin or opt-in permanent deletion of the original archive after a successful extraction. Permanent deletion is off by default and mutually exclusive with Move-to-Recycle-Bin.
 - **Reversible Undo history:** Records every exact path written during extraction so rolling back removes only files created by UnveilZip without touching pre-existing neighbors.
 - **Native, lightweight footprint:** Single ~3.25 MiB static-CRT Windows x64 executable powered by Rust (`tao` + `wry`) rendering an offline Fluent-style UI (Light & Dark themes with synced Windows title bar) inside Edge WebView2. No Python runtime, no VC++ Redistributable, and zero network telemetry.
 
@@ -102,7 +102,7 @@ To build a traditional per-user Windows installer (`UnveilZipSetup-<version>-x64
 
 ## Localization
 
-UnveilZip reads the Windows UI language (`GetUserDefaultUILanguage`) on launch and can be overridden anytime from the top bar or **Settings**. All 268 UI keys are parity-checked in CI.
+UnveilZip reads the Windows UI language (`GetUserDefaultUILanguage`) on launch and can be overridden anytime from the top bar or **Settings**. All 273 UI keys are parity-checked in CI.
 
 | Locale | Display Language | Auto-Detected From |
 | --- | --- | --- |
@@ -118,6 +118,7 @@ The same binary supports scripting and inspection (including on Linux/macOS):
 UnveilZip.exe [options] [files...]
   --inspect-only       Inspect paths and print JSON queue state
   --extract            Extract ready archives headlessly
+  --delete-source      Permanently delete source file(s) after --extract succeeds (off by default; --extract only)
   --action <name>      extract-here, extract-to-folder, or extract-files
   -o, --output <dir>   Override destination root folder
   -p, --password <pw>  Try an extra password (repeatable)
