@@ -2,18 +2,33 @@ use crate::models::{
     ArchiveJob, ArchiveMember, EngineSettings, ExtractError, ExtractProgress, RISKY_EXTENSIONS,
     WINDOWS_RESERVED_STEMS,
 };
-use crate::streams::open_raw_stream;
+use crate::streams::{open_positional_stream, PositionalSplitStream};
 use crate::win32::{long_path, remove_tree, write_zone_identifier};
-use sevenz_rust::{Archive, BlockDecoder, Password, SevenZReader};
+use sevenz_turbo::{
+    Archive, ArchiveEntry, ArchiveLimits, ArchiveReader, EncoderMethod, Error, Password,
+};
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Seek};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod sevenz_extract;
+
+type SevenReader = ArchiveReader<sevenz_turbo::ReadAtCursor<PositionalSplitStream>>;
+
+const PROBE_FULL: u64 = 16 * 1024 * 1024;
+const PROBE_SAMPLE: u64 = 256 * 1024;
+const PROGRESS_BYTES: u64 = 512 * 1024;
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
+const UNIX_FILE_TYPE_MASK: u32 = 0o170000;
+const UNIX_SYMLINK: u32 = 0o120000;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+#[derive(Debug)]
 pub enum Builtin7zExtractFail {
     Cancelled,
     Unsupported(String),
@@ -25,8 +40,6 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-const AES_7Z_METHOD_ID: &[u8] = &[0x06, 0xF1, 0x07, 0x01];
 
 pub fn find_seven_zip(configured: &str) -> Option<String> {
     let trimmed = configured.trim();
@@ -164,123 +177,298 @@ fn is_unsupported_codec_msg(msg: &str) -> bool {
         || low.contains("unsupportedcompressionmethod")
 }
 
-fn reader_has_aes_folder<R: Read + Seek>(reader: &SevenZReader<R>) -> bool {
-    reader.archive().folders.iter().any(|folder| {
-        folder
-            .coders
-            .iter()
-            .any(|coder| coder.decompression_method_id() == AES_7Z_METHOD_ID)
-    })
+fn half_installed_ram() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("MemTotal:") else {
+            continue;
+        };
+        let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+        return Some(kb.saturating_mul(1024) / 2);
+    }
+    None
 }
 
-fn build_members_from_reader<R: Read + Seek>(
-    reader: &SevenZReader<R>,
-    encrypted_hint: bool,
-    settings: &EngineSettings,
-) -> Vec<ArchiveMember> {
-    let mut out = Vec::new();
-    for (index, entry) in reader.archive().files.iter().enumerate() {
+fn reader_limits() -> ArchiveLimits {
+    let memory = match half_installed_ram() {
+        Some(half) => half.min(2 << 30),
+        None => 1 << 30,
+    };
+    let memory = memory.max(32 << 20);
+    ArchiveLimits {
+        memory_limit_bytes: memory,
+        // The end header is buffered whole before it is unpacked. Cap it at
+        // the same 64 MiB as the unpacked header so a declared next-header
+        // size cannot allocate the full decoder budget.
+        max_end_header_bytes: 64 * 1024 * 1024,
+        max_header_unpacked_bytes: 64 * 1024 * 1024,
+        max_entries: 1_000_000,
+        max_aes_cycles_power: 24,
+        ..ArchiveLimits::default()
+    }
+}
+
+fn open_archive(job: &ArchiveJob, password: Password) -> Result<SevenReader, Error> {
+    let source = open_positional_stream(&job.parts, job.archive_offset, false);
+    let mut reader = ArchiveReader::from_read_at(source, password, reader_limits())?;
+    reader.set_input_complete(true);
+    Ok(reader)
+}
+
+fn codec_supported(id: &[u8]) -> bool {
+    matches!(
+        EncoderMethod::by_id(id).as_ref().map(EncoderMethod::name),
+        Some(
+            "COPY"
+                | "LZMA"
+                | "LZMA2"
+                | "PPMD"
+                | "BZIP2"
+                | "LZ4"
+                | "DEFLATE"
+                | "AES256_SHA256"
+                | "BCJ_X86"
+                | "BCJ_PPC"
+                | "BCJ_IA64"
+                | "BCJ_ARM"
+                | "BCJ_ARM64"
+                | "BCJ_ARM_THUMB"
+                | "BCJ_SPARC"
+                | "BCJ_RISCV"
+                | "DELTA"
+                | "BCJ2"
+        )
+    )
+}
+
+fn unsupported_method(archive: &Archive) -> Option<String> {
+    for block in &archive.blocks {
+        for coder in &block.coders {
+            let id = coder.encoder_method_id();
+            if codec_supported(id) {
+                continue;
+            }
+            let name = EncoderMethod::by_id(id)
+                .as_ref()
+                .map(EncoderMethod::name)
+                .unwrap_or("unknown");
+            return Some(format!("unsupported compression method: {name}"));
+        }
+    }
+    None
+}
+
+fn classify_error(err: &Error) -> (bool, bool) {
+    let text = err.to_string();
+    let unsupported = matches!(
+        err,
+        Error::Unsupported(_) | Error::UnsupportedCompressionMethod(_) | Error::ExternalUnsupported
+    ) || is_unsupported_codec_msg(&text);
+    let password = err.is_password_required()
+        || matches!(err, Error::MaybeBadPassword(_))
+        || is_password_error_msg(&text);
+    (password, unsupported)
+}
+
+fn block_has_aes(block: &sevenz_turbo::Block) -> bool {
+    block
+        .coders
+        .iter()
+        .any(|coder| coder.encoder_method_id() == EncoderMethod::ID_AES256_SHA256)
+}
+
+fn entry_is_symlink(entry: &ArchiveEntry) -> bool {
+    if !entry.has_windows_attributes {
+        return false;
+    }
+    let unix_type = (entry.windows_attributes >> 16) & UNIX_FILE_TYPE_MASK;
+    unix_type == UNIX_SYMLINK || (entry.windows_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+fn file_is_encrypted(archive: &Archive, index: usize) -> bool {
+    archive
+        .stream_map
+        .file_block_index
+        .get(index)
+        .copied()
+        .flatten()
+        .is_some_and(|block| block_has_aes(&archive.blocks[block]))
+}
+
+fn build_members(archive: &Archive, settings: &EngineSettings) -> Vec<ArchiveMember> {
+    let mut out = Vec::with_capacity(archive.files.len());
+    for (index, entry) in archive.files.iter().enumerate() {
         if entry.is_anti_item {
             continue;
         }
         let name = entry.name().to_string();
         let (_, is_zip_slip, is_risky) = sanitize_member_relpath(&name, settings.block_zip_slip);
+        let encrypted =
+            file_is_encrypted(archive, index) && !entry.is_directory() && entry.has_stream();
         out.push(ArchiveMember {
             entry_index: index,
             raw_name_bytes: name.as_bytes().to_vec(),
-            display_name: name.clone(),
+            display_name: name,
             utf8_flag: true,
-            compressed_size: 0,
+            compressed_size: entry.compressed_size,
             uncompressed_size: entry.size(),
             is_dir: entry.is_directory(),
-            is_encrypted: encrypted_hint && !entry.is_directory() && entry.has_stream(),
-            is_aes: encrypted_hint && !entry.is_directory() && entry.has_stream(),
+            is_encrypted: encrypted,
+            is_aes: encrypted,
             is_zip_slip,
             is_risky_ext: is_risky,
-            is_symlink: false,
+            is_symlink: entry_is_symlink(entry),
         });
     }
     out
 }
 
-fn verify_7z_stream_password(job: &ArchiveJob, pw: &str) -> Result<(), (bool, bool, String)> {
-    let mut stream = open_raw_stream(&job.parts, job.archive_offset, false);
-    let len = stream.total_size;
-    let password = Password::from(pw);
-    let archive = Archive::read(&mut stream, len, password.as_slice()).map_err(|e| {
-        let s = e.to_string();
-        (is_password_error_msg(&s), is_unsupported_codec_msg(&s), s)
-    })?;
+fn probe_target(archive: &Archive) -> Option<(usize, u64)> {
+    let aes: Vec<bool> = archive.blocks.iter().map(block_has_aes).collect();
+    let restrict_to_aes = aes.iter().any(|flag| *flag);
+    let mut best: Option<(usize, u64)> = None;
+    for (block_index, is_aes) in aes.into_iter().enumerate() {
+        if restrict_to_aes && !is_aes {
+            continue;
+        }
+        let Some(file_index) = archive
+            .stream_map
+            .file_block_index
+            .iter()
+            .enumerate()
+            .find(|(index, block)| {
+                **block == Some(block_index)
+                    && archive.files[*index].has_stream()
+                    && !archive.files[*index].is_directory()
+                    && archive.files[*index].size() > 0
+            })
+            .map(|(index, _)| index)
+        else {
+            continue;
+        };
+        let size = archive.files[file_index].size();
+        if best.is_none_or(|(_, best_size)| size < best_size) {
+            best = Some((file_index, size));
+        }
+    }
+    best
+}
 
-    let aes_folder: Vec<bool> = archive
-        .folders
-        .iter()
-        .map(|folder| {
-            folder
-                .coders
-                .iter()
-                .any(|coder| coder.decompression_method_id() == AES_7Z_METHOD_ID)
-        })
-        .collect();
-    let restrict_to_aes = aes_folder.iter().any(|is_aes| *is_aes);
-    let target = archive
-        .folders
-        .iter()
-        .enumerate()
-        .filter_map(|(index, folder)| {
-            if restrict_to_aes && !aes_folder[index] {
-                return None;
-            }
-            let start = *archive.stream_map.folder_first_file_index.get(index)?;
-            let end = start
-                .saturating_add(folder.num_unpack_sub_streams)
-                .min(archive.files.len());
-            let first = archive.files[start..end]
-                .iter()
-                .find(|file| file.has_stream() && file.size() > 0)?;
-            Some((index, first.size()))
-        })
-        .min_by_key(|(_, size)| *size);
-
-    let Some((folder_index, size)) = target else {
-        return Ok(());
+/// One open, then one streamed check. The password's key cache absorbs a second
+/// derivation, so a header-encrypted archive does not repeat the 2^19 SHA-256 KDF.
+fn verify_open_password(reader: &mut SevenReader) -> Result<(), (bool, bool, String)> {
+    let (size, block_index, target_pos) = {
+        let archive = reader.archive();
+        let Some((target, size)) = probe_target(archive) else {
+            return Ok(());
+        };
+        let Some(block_index) = archive
+            .stream_map
+            .file_block_index
+            .get(target)
+            .copied()
+            .flatten()
+        else {
+            return Ok(());
+        };
+        let block_start = archive
+            .stream_map
+            .block_first_file_index
+            .get(block_index)
+            .copied()
+            .unwrap_or(0);
+        (size, block_index, target.saturating_sub(block_start))
     };
-
-    // Only stream-verify entries up to 16 MiB inline; larger single entries read up to 256 KiB header check.
-    let cap = if size <= 16 * 1024 * 1024 {
+    let cap = if size <= PROBE_FULL {
         size
     } else {
-        256 * 1024
+        PROBE_SAMPLE
     };
-    let mut buf = [0u8; 16384];
-    let decoder = BlockDecoder::new(folder_index, &archive, password.as_slice(), &mut stream);
-    let res = decoder.for_each_entries(&mut |entry, reader| {
+    let mut pos = 0usize;
+    let mut short = false;
+    // One block only: earlier blocks stay packed, and later ones never build a
+    // decode stack. Files before the target in this solid block still have to
+    // be read; the walk stops once the target has been checked.
+    let mut visit = |entry: &ArchiveEntry, src: &mut dyn std::io::Read| -> Result<bool, Error> {
+        let here = pos;
+        pos += 1;
+        if here > target_pos {
+            return Ok(false);
+        }
         if !(entry.has_stream() && entry.size() > 0) {
             return Ok(true);
         }
-        let mut read_total = 0u64;
-        loop {
-            let n = reader.read(&mut buf)?;
+        let want = if here == target_pos {
+            cap
+        } else {
+            entry.size()
+        };
+        let mut got = 0u64;
+        let mut buf = [0u8; 16384];
+        while got < want {
+            let n = std::io::Read::read(src, &mut buf)?;
             if n == 0 {
-                if read_total < cap {
-                    return Err(sevenz_rust::Error::ChecksumVerificationFailed);
-                }
                 break;
             }
-            read_total += n as u64;
-            if read_total >= cap && size > 16 * 1024 * 1024 {
-                break;
-            }
+            got += n as u64;
         }
-        Ok(false)
-    });
+        if got < want {
+            short = true;
+            return Ok(false);
+        }
+        Ok(here != target_pos)
+    };
+    let decoded = reader
+        .block_decoder(block_index)
+        .and_then(|decoder| decoder.for_each_entries(&mut visit));
+    match decoded {
+        Ok(_) if !short => Ok(()),
+        Ok(_) => Err((
+            true,
+            false,
+            "password rejected: truncated decode".to_string(),
+        )),
+        Err(err) => {
+            let (password, unsupported) = classify_error(&err);
+            Err((
+                short || password || err.has_checksum_mismatch(),
+                unsupported,
+                err.to_string(),
+            ))
+        }
+    }
+}
 
-    match res {
-        Ok(_) => Ok(()),
-        Err(e) => {
-            let s = e.to_string();
-            Err((is_password_error_msg(&s), is_unsupported_codec_msg(&s), s))
+fn try_password(
+    job: &ArchiveJob,
+    password: &str,
+    label: &str,
+    settings: &EngineSettings,
+    header_encrypted: bool,
+) -> Result<Builtin7zInspect, Option<Builtin7zInspect>> {
+    let mut reader = match open_archive(job, Password::from(password)) {
+        Ok(reader) => reader,
+        Err(err) => {
+            let (_, unsupported) = classify_error(&err);
+            if unsupported {
+                return Err(Some(Builtin7zInspect::Unsupported(err.to_string())));
+            }
+            return Err(None);
         }
+    };
+    if let Some(msg) = unsupported_method(reader.archive()) {
+        return Err(Some(Builtin7zInspect::Unsupported(msg)));
+    }
+    let members = build_members(reader.archive(), settings);
+    match verify_open_password(&mut reader) {
+        Ok(()) => Ok(Builtin7zInspect::Ready {
+            members,
+            header_encrypted,
+            matched_password: Some(password.to_string()),
+            matched_label: Some(label.to_string()),
+        }),
+        Err((_, true, msg)) => Err(Some(Builtin7zInspect::Unsupported(msg))),
+        Err(_) => Err(None),
     }
 }
 
@@ -289,21 +477,14 @@ pub fn inspect_7z_builtin(
     candidates: &[(String, String)],
     settings: &EngineSettings,
 ) -> Builtin7zInspect {
-    let stream = open_raw_stream(&job.parts, job.archive_offset, false);
-    let len = stream.total_size;
-    match SevenZReader::new(stream, len, Password::empty()) {
-        Ok(reader) => {
-            let has_aes = reader_has_aes_folder(&reader);
-            let members = build_members_from_reader(&reader, has_aes, settings);
-            drop(reader);
-
+    match open_archive(job, Password::empty()) {
+        Ok(mut reader) => {
+            if let Some(msg) = unsupported_method(reader.archive()) {
+                return Builtin7zInspect::Unsupported(msg);
+            }
+            let has_aes = reader.archive().blocks.iter().any(block_has_aes);
+            let members = build_members(reader.archive(), settings);
             if !has_aes {
-                // Quick sanity check on codec support for first small file if present.
-                if let Err((_pw_err, unsup, msg)) = verify_7z_stream_password(job, "") {
-                    if unsup {
-                        return Builtin7zInspect::Unsupported(msg);
-                    }
-                }
                 return Builtin7zInspect::Ready {
                     members,
                     header_encrypted: false,
@@ -311,10 +492,8 @@ pub fn inspect_7z_builtin(
                     matched_label: None,
                 };
             }
-
-            // Data encrypted (headers readable): try candidate passwords.
-            for (pw, label) in candidates {
-                match verify_7z_stream_password(job, pw) {
+            if let Some((pw, label)) = candidates.iter().find(|(pw, _)| pw.is_empty()) {
+                match verify_open_password(&mut reader) {
                     Ok(()) => {
                         return Builtin7zInspect::Ready {
                             members,
@@ -323,8 +502,19 @@ pub fn inspect_7z_builtin(
                             matched_label: Some(label.clone()),
                         };
                     }
-                    Err((_pw_err, true, msg)) => return Builtin7zInspect::Unsupported(msg),
-                    Err(_) => continue,
+                    Err((_, true, msg)) => return Builtin7zInspect::Unsupported(msg),
+                    Err(_) => {}
+                }
+            }
+            drop(reader);
+            for (pw, label) in candidates {
+                if pw.is_empty() {
+                    continue;
+                }
+                match try_password(job, pw, label, settings, false) {
+                    Ok(ready) => return ready,
+                    Err(Some(stop)) => return stop,
+                    Err(None) => continue,
                 }
             }
             Builtin7zInspect::Locked {
@@ -332,36 +522,23 @@ pub fn inspect_7z_builtin(
                 header_encrypted: false,
             }
         }
-        Err(e) => {
-            let err_str = e.to_string();
-            if is_unsupported_codec_msg(&err_str) {
+        Err(err) => {
+            let err_str = err.to_string();
+            let (password_like, unsupported) = classify_error(&err);
+            if unsupported {
                 return Builtin7zInspect::Unsupported(err_str);
             }
-            // Likely encrypted header (-mhe=on); test candidates against reader open + sample stream.
             for (pw, label) in candidates {
                 if pw.is_empty() {
                     continue;
                 }
-                let s2 = open_raw_stream(&job.parts, job.archive_offset, false);
-                let l2 = s2.total_size;
-                if let Ok(reader) = SevenZReader::new(s2, l2, Password::from(pw.as_str())) {
-                    let members = build_members_from_reader(&reader, true, settings);
-                    drop(reader);
-                    match verify_7z_stream_password(job, pw) {
-                        Ok(()) => {
-                            return Builtin7zInspect::Ready {
-                                members,
-                                header_encrypted: true,
-                                matched_password: Some(pw.clone()),
-                                matched_label: Some(label.clone()),
-                            };
-                        }
-                        Err((_pw_err, true, msg)) => return Builtin7zInspect::Unsupported(msg),
-                        Err(_) => continue,
-                    }
+                match try_password(job, pw, label, settings, true) {
+                    Ok(ready) => return ready,
+                    Err(Some(stop)) => return stop,
+                    Err(None) => continue,
                 }
             }
-            if is_password_error_msg(&err_str) {
+            if password_like {
                 Builtin7zInspect::Locked {
                     members: Vec::new(),
                     header_encrypted: true,
@@ -404,164 +581,16 @@ pub fn extract_7z_builtin(
     motw_raw: Option<&str>,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(&ExtractProgress),
-) -> Result<(Vec<PathBuf>, usize), Builtin7zExtractFail> {
-    let stream = open_raw_stream(&job.parts, job.archive_offset, false);
-    let total_compressed = stream.total_size.max(1);
-    let pw = password.map(Password::from).unwrap_or_else(Password::empty);
-    let mut reader = SevenZReader::new(stream, total_compressed, pw).map_err(|e| {
-        let msg = e.to_string();
-        if is_unsupported_codec_msg(&msg) {
-            Builtin7zExtractFail::Unsupported(msg)
-        } else {
-            Builtin7zExtractFail::Engine(msg)
-        }
-    })?;
-
-    let total_entries = reader
-        .archive()
-        .files
-        .iter()
-        .filter(|f| !f.is_anti_item && !f.is_directory())
-        .count()
-        .max(1);
-    let total_bytes: u64 = job
-        .members
-        .iter()
-        .filter(|m| !m.is_dir)
-        .map(|m| m.uncompressed_size)
-        .sum();
-
-    let mut created: Vec<PathBuf> = Vec::new();
-    let mut blocked = 0usize;
-    let mut written_bytes = 0u64;
-    let mut completed = 0usize;
-    let mut bomb_error: Option<String> = None;
-    let mut cancelled = false;
-
-    let report = |on_progress: &mut dyn FnMut(&ExtractProgress),
-                  name: &str,
-                  completed: usize,
-                  written: u64| {
-        let percent = written
-            .saturating_mul(100)
-            .checked_div(total_bytes)
-            .or_else(|| {
-                (completed as u64)
-                    .saturating_mul(100)
-                    .checked_div(total_entries as u64)
-            })
-            .map(|value| value.min(100) as u8)
-            .unwrap_or(0);
-        on_progress(&ExtractProgress {
-            percent,
-            current_entry: name.to_string(),
-            completed_entries: completed,
-            total_entries,
-            written_bytes: written,
-            total_bytes,
-            indeterminate: false,
-        });
-    };
-
-    let res = reader.for_each_entries(|entry, r| {
-        if cancel.load(Ordering::Relaxed) {
-            cancelled = true;
-            return Ok(false);
-        }
-        if entry.is_anti_item {
-            return Ok(true);
-        }
-        let (rel_opt, escaped, _risky) =
-            sanitize_member_relpath(entry.name(), settings.block_zip_slip);
-        let Some(rel) = rel_opt else {
-            if escaped && settings.block_zip_slip {
-                blocked += 1;
-            }
-            if entry.has_stream() && entry.size() > 0 {
-                let mut drained = 0u64;
-                let mut buf = [0u8; 65536];
-                loop {
-                    if cancel.load(Ordering::Relaxed) {
-                        cancelled = true;
-                        return Ok(false);
-                    }
-                    let n = r.read(&mut buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    drained += n as u64;
-                    written_bytes += n as u64;
-                    if let Some(err) = output_limit_error(written_bytes, total_compressed, settings)
-                    {
-                        bomb_error = Some(err);
-                        return Ok(false);
-                    }
-                }
-                if drained < entry.size() {
-                    return Err(sevenz_rust::Error::ChecksumVerificationFailed);
-                }
-            }
-            return Ok(true);
-        };
-        let target = stage_dir.join(&rel);
-        let lp = long_path(&target);
-        if entry.is_directory() {
-            fs::create_dir_all(&lp)?;
-            created.push(target);
-            return Ok(true);
-        }
-        report(on_progress, entry.name(), completed, written_bytes);
-        if let Some(parent) = lp.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut out = File::create(&lp)?;
-        let mut buf = [0u8; 65536];
-        let mut entry_read = 0u64;
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                cancelled = true;
-                return Ok(false);
-            }
-            let n = r.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            out.write_all(&buf[..n])?;
-            entry_read += n as u64;
-            written_bytes += n as u64;
-            report(on_progress, entry.name(), completed, written_bytes);
-            if let Some(err) = output_limit_error(written_bytes, total_compressed, settings) {
-                bomb_error = Some(err);
-                return Ok(false);
-            }
-        }
-        if entry_read < entry.size() {
-            return Err(sevenz_rust::Error::ChecksumVerificationFailed);
-        }
-        drop(out);
-        if settings.preserve_motw {
-            write_zone_identifier(&target, motw_raw);
-        }
-        created.push(target);
-        completed += 1;
-        report(on_progress, entry.name(), completed, written_bytes);
-        Ok(true)
-    });
-
-    if cancelled || cancel.load(Ordering::Relaxed) {
-        return Err(Builtin7zExtractFail::Cancelled);
-    }
-    if let Some(err) = bomb_error {
-        return Err(Builtin7zExtractFail::Engine(err));
-    }
-    if let Err(e) = res {
-        let msg = e.to_string();
-        if is_unsupported_codec_msg(&msg) {
-            return Err(Builtin7zExtractFail::Unsupported(msg));
-        }
-        return Err(Builtin7zExtractFail::Engine(msg));
-    }
-    Ok((created, blocked))
+) -> Result<(Vec<PathBuf>, usize, HashSet<PathBuf>), Builtin7zExtractFail> {
+    sevenz_extract::extract_7z_builtin(
+        job,
+        stage_dir,
+        password,
+        settings,
+        motw_raw,
+        cancel,
+        on_progress,
+    )
 }
 
 fn new_7z_command(exe: &str) -> Command {

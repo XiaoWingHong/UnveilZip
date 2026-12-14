@@ -6,6 +6,10 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
+const SNIFF_HEADER: usize = 512;
+const SNIFF_TAIL: usize = 65557;
+const SNIFF_OVERLAP: usize = 8;
+
 pub const LFH_SIG: &[u8] = b"PK\x03\x04";
 pub const ZIP_EMPTY_SIG: &[u8] = b"PK\x05\x06";
 pub const ZIP_SPANNED_SIG: &[u8] = b"PK\x07\x08";
@@ -45,20 +49,216 @@ pub struct EocdInfo {
 }
 
 fn find_subslice(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if needle.is_empty() || from + needle.len() > hay.len() {
+    if needle.is_empty() || from >= hay.len() || needle.len() > hay.len() - from {
         return None;
     }
-    hay[from..]
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|i| from + i)
+    memchr::memmem::find(&hay[from..], needle).map(|i| from + i)
 }
 
 fn rfind_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > hay.len() {
         return None;
     }
-    hay.windows(needle.len()).rposition(|w| w == needle)
+    memchr::memmem::rfind(hay, needle)
+}
+
+fn header_matches_direct(head: &[u8]) -> bool {
+    DIRECT_SIGS
+        .iter()
+        .any(|&(_, off, sig)| head.len() >= off + sig.len() && &head[off..off + sig.len()] == sig)
+}
+
+fn looks_like_cover(head: &[u8]) -> bool {
+    head.starts_with(&[0xFF, 0xD8, 0xFF])
+        || head.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        || (head.len() >= 8 && &head[4..8] == b"ftyp")
+        || head.starts_with(b"%PDF-")
+        || head.starts_with(b"GIF8")
+}
+
+fn sig_in(hay: &[u8], needles: &[&[u8]]) -> bool {
+    needles
+        .iter()
+        .any(|needle| memchr::memmem::find(hay, needle).is_some())
+}
+
+/// Bytes already being written, sniffed for a nested archive without a second pass.
+///
+/// A file is a candidate when its header, its EOCD tail, or a signature inside
+/// the polyglot window could start a job. Cover-less bodies do not search
+/// signatures that cannot match (`zip` without an EOCD, spanned zip, RAR).
+pub struct ExtractSniff {
+    header: [u8; SNIFF_HEADER],
+    header_len: usize,
+    tail: Vec<u8>,
+    seen: u64,
+    expected: u64,
+    max_scan: u64,
+    /// Bytes from the start of the file that `scan_window` actually examined.
+    scanned: u64,
+    cover: bool,
+    cover_known: bool,
+    hit: bool,
+    overlap: [u8; SNIFF_OVERLAP],
+    overlap_len: usize,
+}
+
+impl ExtractSniff {
+    pub fn new(max_scan: u64, expected_size: u64) -> Self {
+        Self {
+            header: [0; SNIFF_HEADER],
+            header_len: 0,
+            tail: Vec::new(),
+            seen: 0,
+            expected: expected_size,
+            max_scan,
+            scanned: 0,
+            cover: false,
+            cover_known: false,
+            hit: false,
+            overlap: [0; SNIFF_OVERLAP],
+            overlap_len: 0,
+        }
+    }
+
+    pub fn push(&mut self, buf: &[u8]) {
+        if buf.is_empty() {
+            return;
+        }
+        if self.header_len < SNIFF_HEADER {
+            let n = (SNIFF_HEADER - self.header_len).min(buf.len());
+            self.header[self.header_len..self.header_len + n].copy_from_slice(&buf[..n]);
+            self.header_len += n;
+        }
+        if !self.cover_known && self.header_len >= 8 {
+            self.cover = looks_like_cover(&self.header[..self.header_len]);
+            self.cover_known = true;
+        }
+        self.note_tail(buf);
+        self.scan_window(buf);
+        self.seen = self.seen.saturating_add(buf.len() as u64);
+    }
+
+    pub fn is_candidate(&self) -> bool {
+        self.hit
+            || header_matches_direct(&self.header[..self.header_len])
+            || parse_eocd_tail(&self.tail, 0).is_some()
+    }
+
+    /// True only when this file cannot still hide an archive `probe_file` would open.
+    ///
+    /// A file larger than the prefix actually searched stays a candidate, unless it
+    /// is not a cover and that prefix already includes the same window `probe_file`
+    /// scans (from offset 1, `max_scan` bytes). Cover bytes past the window can
+    /// still hold a signature after the trailer, so they are not proven plain.
+    pub fn proven_plain(&self) -> bool {
+        if self.is_candidate() {
+            return false;
+        }
+        if self.expected == 0 {
+            return true;
+        }
+        let limit = self.scan_limit();
+        if self.expected <= limit && self.scanned >= self.expected {
+            return true;
+        }
+        if self.cover_known && !self.cover {
+            let probe_end = self.max_scan.saturating_add(1).min(self.expected);
+            return self.scanned >= probe_end;
+        }
+        false
+    }
+
+    /// `probe_file` starts a cover-less search at offset 1 and reads `max_scan`
+    /// bytes, so the byte at `max_scan` is inside its window.
+    fn scan_limit(&self) -> u64 {
+        self.max_scan.saturating_add(1)
+    }
+
+    fn note_tail(&mut self, buf: &[u8]) {
+        let tail_start = self.expected.saturating_sub(SNIFF_TAIL as u64);
+        let end = self.seen.saturating_add(buf.len() as u64);
+        if end <= tail_start {
+            return;
+        }
+        let skip = tail_start.saturating_sub(self.seen) as usize;
+        if skip >= buf.len() {
+            return;
+        }
+        self.tail.extend_from_slice(&buf[skip..]);
+        if self.tail.len() > SNIFF_TAIL {
+            let drop_n = self.tail.len() - SNIFF_TAIL;
+            self.tail.drain(..drop_n);
+        }
+    }
+
+    fn scan_window(&mut self, buf: &[u8]) {
+        let limit_end = self.scan_limit();
+        if self.hit || self.seen >= limit_end {
+            return;
+        }
+        let limit = (limit_end - self.seen) as usize;
+        let scan = &buf[..buf.len().min(limit)];
+        if scan.is_empty() {
+            return;
+        }
+        let needles = self.body_needles();
+        if self.overlap_len > 0 {
+            let mut bridge = [0u8; SNIFF_OVERLAP * 2];
+            let n = self.overlap_len.min(SNIFF_OVERLAP - 1);
+            bridge[..n].copy_from_slice(&self.overlap[..n]);
+            let take = scan.len().min(SNIFF_OVERLAP);
+            bridge[n..n + take].copy_from_slice(&scan[..take]);
+            if sig_in(&bridge[..n + take], needles) {
+                self.hit = true;
+            }
+        }
+        if !self.hit && sig_in(scan, needles) {
+            self.hit = true;
+        }
+        self.remember_tail(scan);
+        self.scanned = self.seen + scan.len() as u64;
+    }
+
+    /// Keep the last `SNIFF_OVERLAP - 1` bytes of the previous tail plus this chunk.
+    fn remember_tail(&mut self, scan: &[u8]) {
+        let keep = SNIFF_OVERLAP - 1;
+        if scan.len() >= keep {
+            self.overlap[..keep].copy_from_slice(&scan[scan.len() - keep..]);
+            self.overlap_len = keep;
+            return;
+        }
+        let need_old = keep - scan.len();
+        if self.overlap_len >= need_old {
+            let start = self.overlap_len - need_old;
+            let mut tmp = [0u8; SNIFF_OVERLAP];
+            tmp[..need_old].copy_from_slice(&self.overlap[start..self.overlap_len]);
+            tmp[need_old..keep].copy_from_slice(scan);
+            self.overlap[..keep].copy_from_slice(&tmp[..keep]);
+            self.overlap_len = keep;
+        } else {
+            let n = self.overlap_len;
+            self.overlap[n..n + scan.len()].copy_from_slice(scan);
+            self.overlap_len = n + scan.len();
+        }
+    }
+
+    fn body_needles(&self) -> &'static [&'static [u8]] {
+        const PLAIN: &[&[u8]] = &[SEVEN_Z_SIG];
+        const COVER: &[&[u8]] = &[
+            SEVEN_Z_SIG,
+            LFH_SIG,
+            ZIP_EMPTY_SIG,
+            ZIP_SPANNED_SIG,
+            RAR5_SIG,
+            RAR4_SIG,
+        ];
+        if self.cover {
+            COVER
+        } else {
+            PLAIN
+        }
+    }
 }
 
 pub fn parse_eocd_tail(tail: &[u8], tail_start: u64) -> Option<EocdInfo> {
@@ -341,6 +541,14 @@ pub fn probe_file(path: &Path, settings: &EngineSettings) -> std::io::Result<Fil
                 ((size - scan_start) as usize).min(scan_cap),
             );
             for &(fmt, sig) in POLYGLOT_TARGETS {
+                if cover_format.is_none()
+                    && (fmt == "zip_spanned"
+                        || fmt == "rar5"
+                        || fmt == "rar4"
+                        || (fmt == "zip" && eocd.is_none()))
+                {
+                    continue;
+                }
                 let mut search_from = 0usize;
                 while let Some(rel) = find_subslice(&region, sig, search_from) {
                     let abs_off = scan_start + rel as u64;
