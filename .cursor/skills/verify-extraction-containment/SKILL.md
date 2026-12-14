@@ -26,10 +26,10 @@ Run this check after edits to member sanitization, filename decoding, destinatio
 The check is stale when those sources moved after the sync commit:
 
 ```sh
-git log --oneline ffb6ddd9faa89e78baba7d6af9ec6b03aab8ddec..HEAD -- src/sevenz.rs src/sevenz/sevenz_extract.rs src/extractor.rs src/models.rs src/grouper.rs src/shell_job.rs src/progress_win.rs
+git log --oneline bbe61772b9eb681a429799414e6805cb02ef48d9..HEAD -- src/sevenz.rs src/sevenz/sevenz_extract.rs src/extractor.rs src/models.rs src/grouper.rs src/shell_job.rs src/progress_win.rs
 ```
 
-Sync commit: `ffb6ddd9faa89e78baba7d6af9ec6b03aab8ddec` is the parent of the containment fix. Move this SHA to that fix commit once it is HEAD and these tests still describe `sanitize_member_relpath`, `clean_output_stem`, the `decode_bytes` callers, `promote_stage`, nested cancel, and `extract_with_external_7z`. Do not move it forward for a later edit until you have re-read those functions.
+Sync commit: `bbe61772b9eb681a429799414e6805cb02ef48d9`. That commit contains the containment fixes, and the tests in it describe `sanitize_member_relpath`, `clean_output_stem`, the `decode_bytes` callers, `promote_stage`, nested cancel, and `extract_with_external_7z`. Move this SHA forward only after a later edit, once you have re-read those functions and the tests still describe them.
 
 ## How to run
 
