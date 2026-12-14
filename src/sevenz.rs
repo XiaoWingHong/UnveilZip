@@ -1,6 +1,6 @@
 use crate::models::{
-    ArchiveJob, ArchiveMember, EngineSettings, ExtractError, ExtractProgress, RISKY_EXTENSIONS,
-    WINDOWS_RESERVED_STEMS,
+    is_windows_device_name, ArchiveJob, ArchiveMember, EngineSettings, ExtractError,
+    ExtractProgress, RISKY_EXTENSIONS,
 };
 use crate::streams::{open_positional_stream, PositionalSplitStream};
 use crate::win32::{long_path, remove_tree, write_zone_identifier};
@@ -92,6 +92,40 @@ pub fn is_risky_filename(name: &str) -> bool {
     RISKY_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
 }
 
+fn is_drive_prefix(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Drop a trailing space/dot run, and NBSP or ideographic space on either edge,
+/// so a later Windows trim cannot turn the stored segment back into `..` or a
+/// device stem. Leading ASCII spaces stay; they are not part of that trim.
+fn trim_member_segment(seg: &str) -> &str {
+    let mut start = 0usize;
+    let mut end = seg.len();
+    while start < end {
+        let Some(ch) = seg[start..end].chars().next() else {
+            break;
+        };
+        if ch == '\u{00A0}' || ch == '\u{3000}' {
+            start += ch.len_utf8();
+            continue;
+        }
+        break;
+    }
+    while start < end {
+        let Some(ch) = seg[start..end].chars().next_back() else {
+            break;
+        };
+        if ch == ' ' || ch == '.' || ch == '\u{00A0}' || ch == '\u{3000}' {
+            end -= ch.len_utf8();
+            continue;
+        }
+        break;
+    }
+    &seg[start..end]
+}
+
 pub fn sanitize_member_relpath(
     raw_name: &str,
     block_zip_slip: bool,
@@ -106,6 +140,7 @@ pub fn sanitize_member_relpath(
     let is_rooted = normalized.starts_with('/');
     let mut parts: Vec<String> = Vec::new();
     let mut escaped = has_drive || is_rooted;
+    let mut saw_segment = false;
 
     for seg in normalized.split('/') {
         if seg.is_empty() || seg == "." {
@@ -115,13 +150,15 @@ pub fn sanitize_member_relpath(
             escaped = true;
             continue;
         }
-        let mut clean = seg.replace(':', "_");
-        clean = clean.trim_end_matches(&[' ', '.'][..]).to_string();
-        if clean.is_empty() {
-            clean = "_".to_string();
+        // `./C:/Windows` is a drive path once the dot segment is skipped.
+        if !saw_segment && is_drive_prefix(seg) {
+            escaped = true;
         }
-        let stem_upper = clean.split('.').next().unwrap_or("").to_ascii_uppercase();
-        if WINDOWS_RESERVED_STEMS.contains(&stem_upper.as_str()) {
+        saw_segment = true;
+        let mut clean = trim_member_segment(&seg.replace(':', "_")).to_string();
+        if clean.is_empty() || clean == "." || clean == ".." {
+            clean = "_".to_string();
+        } else if is_windows_device_name(&clean) {
             clean = format!("_{clean}");
         }
         parts.push(clean);
@@ -883,12 +920,15 @@ pub fn extract_with_external_7z(
     on_progress: &mut dyn FnMut(&ExtractProgress),
 ) -> Result<(Vec<PathBuf>, usize), ExtractError> {
     let staged = stage_canonical_volumes(job).map_err(|e| ExtractError::engine(e.to_string()))?;
-    let raw_out = stage_dir
-        .parent()
-        .unwrap_or(stage_dir)
-        .join(format!(".unveilzip_7zraw_{}", crate::models::new_id("r")));
+    // `-o` is nested inside a directory this call creates. A child that ignores
+    // `-o` and writes one level up still lands in that directory. The guard
+    // deletes only that tree. It does not remove files the user already had,
+    // or files that show up in a directory this process does not own.
+    let owned_root = stage_dir.join(format!(".unveilzip_7zraw_{}", crate::models::new_id("r")));
+    fs::create_dir_all(&owned_root).map_err(|e| ExtractError::engine(e.to_string()))?;
+    let _owned_guard = RemoveOnDrop(owned_root.clone());
+    let raw_out = owned_root.join("out");
     fs::create_dir_all(&raw_out).map_err(|e| ExtractError::engine(e.to_string()))?;
-    let _raw_guard = RemoveOnDrop(raw_out.clone());
 
     let pw_arg = format!("-p{}", password.unwrap_or(""));
     let out_arg = format!("-o{}", raw_out.display());
@@ -1246,13 +1286,27 @@ mod external_cleanup_tests {
     }
 
     fn leftovers(dir: &Path) -> Vec<String> {
-        fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.contains("unveilzip_7zraw") || n.contains("unveilzip_vol"))
-            .collect()
+        let mut found = Vec::new();
+        fn walk(dir: &Path, found: &mut Vec<String>) {
+            let Ok(rd) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let path = entry.path();
+                if name.contains("unveilzip_7zraw") || name.contains("unveilzip_vol") {
+                    found.push(path.to_string_lossy().into_owned());
+                }
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.is_dir() && !meta.file_type().is_symlink() {
+                    walk(&path, found);
+                }
+            }
+        }
+        walk(dir, &mut found);
+        found
     }
 
     #[test]
@@ -1335,6 +1389,87 @@ mod external_cleanup_tests {
         assert!(matches!(err, Err(ExtractError::Cancelled)));
         assert!(saw_marquee);
         assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_7z_keeps_user_file_outside_owned_dir() {
+        let dir =
+            std::env::temp_dir().join(format!("unveil_7zuser_{}", crate::models::new_id("z")));
+        fs::create_dir_all(&dir).unwrap();
+        let already = dir.join("already_there.txt");
+        fs::write(&already, b"keep-me").unwrap();
+        let landed = dir.join("landed_while_extracting.txt");
+        let downloaded = dir.join("browser_download.txt");
+        let src = dir.join("arc.bin");
+        fs::write(&src, b"data").unwrap();
+        let script = dir.join("stand-in.sh");
+        let download_path = downloaded.display().to_string();
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+out=\n\
+for a in \"$@\"; do\n\
+  case \"$a\" in\n\
+    -o*) out=${{a#-o}} ;;\n\
+  esac\n\
+done\n\
+if [ -z \"$out\" ]; then\n\
+  echo missing -o >&2\n\
+  exit 1\n\
+fi\n\
+mkdir -p \"$out\"\n\
+printf 'ok' > \"$out/ok.txt\"\n\
+printf 'escaped' > \"$out/../pre_sanitize_escape.txt\"\n\
+printf 'download' > '{download_path}'\n\
+exit 0\n"
+            ),
+        )
+        .unwrap();
+        let mut perm = fs::metadata(&script).unwrap().permissions();
+        perm.set_mode(0o755);
+        fs::set_permissions(&script, perm).unwrap();
+        let stage = dir.join("stage");
+        fs::create_dir_all(&stage).unwrap();
+        let settings = crate::models::EngineSettings::default();
+        let cancel = AtomicBool::new(false);
+        let walked = extract_with_external_7z(
+            script.to_str().unwrap(),
+            &job(src),
+            &stage,
+            None,
+            &settings,
+            None,
+            &cancel,
+            &mut |_| {
+                fs::write(&landed, b"keep").unwrap();
+            },
+        );
+        let created = walked.expect("stand-in exited 0").0;
+        assert!(
+            created.iter().any(|path| path.ends_with("ok.txt")),
+            "walk did not keep ok.txt: {created:?}"
+        );
+        assert_eq!(fs::read(stage.join("ok.txt")).unwrap(), b"ok");
+        assert_eq!(fs::read(&already).unwrap(), b"keep-me");
+        assert_eq!(
+            fs::read(&landed).unwrap(),
+            b"keep",
+            "user file created during extraction was deleted: {}",
+            landed.display()
+        );
+        assert_eq!(fs::read(&downloaded).unwrap(), b"download");
+        assert!(
+            !dir.join("pre_sanitize_escape.txt").exists(),
+            "escape file was written outside the owned directory"
+        );
+        assert!(
+            leftovers(&dir).is_empty(),
+            "owned directory leaked: {:?}",
+            leftovers(&dir)
+        );
+        println!("kept user file {}", landed.display());
         let _ = fs::remove_dir_all(&dir);
     }
 }

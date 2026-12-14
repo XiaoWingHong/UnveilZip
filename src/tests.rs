@@ -1,8 +1,8 @@
 use crate::bridge::{AppBridge, UiHost};
 use crate::detector::parse_7z_start_header;
 use crate::extractor::{
-    apply_encoding_to_job, clean_output_stem, detect_legacy_encoding, dispose_job_sources,
-    extract_job_single, inspect_job, DestinationPolicy,
+    apply_encoding_to_job, clean_output_stem, decode_bytes, detect_legacy_encoding,
+    dispose_job_sources, extract_job_single, inspect_job, DestinationPolicy,
 };
 use crate::grouper::group_paths_into_jobs;
 use crate::i18n::{locale_from_lcid, normalize_locale, t, translations};
@@ -20,7 +20,7 @@ use serde_json::Value;
 use sevenz_turbo::{ArchiveEntry, ArchiveWriter};
 use std::fs;
 use std::io::{Cursor, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -3026,4 +3026,1702 @@ fn test_7z_nested_past_scan_window_and_duplicate_path_are_unpacked() {
             found.display()
         );
     }
+}
+
+/// Every string of `len` 0..=`max_len` over `alphabet`, in char length, not a sample.
+fn for_each_string(alphabet: &[char], max_len: usize, mut body: impl FnMut(&str)) {
+    let mut buf = String::new();
+    body(&buf);
+    if max_len == 0 || alphabet.is_empty() {
+        return;
+    }
+    let n = alphabet.len();
+    let mut idx = vec![0usize; max_len];
+    for len in 1..=max_len {
+        idx[..len].fill(0);
+        loop {
+            buf.clear();
+            for &i in &idx[..len] {
+                buf.push(alphabet[i]);
+            }
+            body(&buf);
+            let mut pos = len;
+            let mut advanced = false;
+            while pos > 0 {
+                pos -= 1;
+                if idx[pos] + 1 < n {
+                    idx[pos] += 1;
+                    advanced = true;
+                    break;
+                }
+                idx[pos] = 0;
+            }
+            if !advanced {
+                break;
+            }
+        }
+    }
+}
+
+fn for_each_bytes(alphabet: &[u8], max_len: usize, mut body: impl FnMut(&[u8])) {
+    let mut buf = Vec::new();
+    body(&buf);
+    if max_len == 0 || alphabet.is_empty() {
+        return;
+    }
+    let n = alphabet.len();
+    let mut idx = vec![0usize; max_len];
+    for len in 1..=max_len {
+        idx[..len].fill(0);
+        loop {
+            buf.clear();
+            for &i in &idx[..len] {
+                buf.push(alphabet[i]);
+            }
+            body(&buf);
+            let mut pos = len;
+            let mut advanced = false;
+            while pos > 0 {
+                pos -= 1;
+                if idx[pos] + 1 < n {
+                    idx[pos] += 1;
+                    advanced = true;
+                    break;
+                }
+                idx[pos] = 0;
+            }
+            if !advanced {
+                break;
+            }
+        }
+    }
+}
+
+fn strings_in_alphabet(base: u64, max_len: u64) -> u64 {
+    let mut sum = 0u64;
+    let mut power = 1u64;
+    for _ in 0..=max_len {
+        sum += power;
+        power = power.saturating_mul(base);
+    }
+    sum
+}
+
+fn display_rel(rel: &Option<PathBuf>) -> String {
+    match rel {
+        Some(path) => path.display().to_string(),
+        None => "None".to_string(),
+    }
+}
+
+/// Root (`/` or `\`), a leading `[A-Za-z]:`, or a segment that is exactly `..`.
+fn member_must_reject(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.first().is_some_and(|b| *b == b'/' || *b == b'\\') {
+        return true;
+    }
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    let mut start = 0usize;
+    for i in 0..=bytes.len() {
+        if i == bytes.len() || bytes[i] == b'/' || bytes[i] == b'\\' {
+            if i.saturating_sub(start) == 2 && bytes[start] == b'.' && bytes[start + 1] == b'.' {
+                return true;
+            }
+            start = i + 1;
+        }
+    }
+    false
+}
+
+/// A later segment begins with `[A-Za-z]:`, and the name itself is neither rooted nor a leading drive.
+fn has_nonleading_drive(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.first().is_some_and(|b| *b == b'/' || *b == b'\\') {
+        return false;
+    }
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    let mut start = 0usize;
+    let mut first = true;
+    for i in 0..=bytes.len() {
+        if i == bytes.len() || bytes[i] == b'/' || bytes[i] == b'\\' {
+            if !first {
+                let seg = &bytes[start..i];
+                if seg.len() >= 2 && seg[0].is_ascii_alphabetic() && seg[1] == b':' {
+                    return true;
+                }
+            }
+            first = false;
+            start = i + 1;
+        }
+    }
+    false
+}
+
+fn is_ordinary_reserved_stem(stem: &str) -> bool {
+    const ASCII: &[&[u8]] = &[
+        b"CON", b"PRN", b"AUX", b"NUL", b"COM1", b"COM2", b"COM3", b"COM4", b"COM5", b"COM6",
+        b"COM7", b"COM8", b"COM9", b"LPT1", b"LPT2", b"LPT3", b"LPT4", b"LPT5", b"LPT6", b"LPT7",
+        b"LPT8", b"LPT9",
+    ];
+    let bytes = stem.as_bytes();
+    ASCII.iter().any(|name| bytes.eq_ignore_ascii_case(name))
+}
+
+/// `COM` / `LPT` plus ¹ U+00B9, ² U+00B2, or ³ U+00B3. Those three are two UTF-8 bytes each.
+fn is_superscript_device_stem(stem: &str) -> bool {
+    let bytes = stem.as_bytes();
+    if bytes.len() != 5 {
+        return false;
+    }
+    if !(bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT")) {
+        return false;
+    }
+    matches!(&bytes[3..], [0xC2, 0xB9] | [0xC2, 0xB2] | [0xC2, 0xB3])
+}
+
+enum UnprefixedDevice {
+    /// Rust stem matches `WINDOWS_RESERVED_STEMS`. The sanitizer should have prefixed `_`.
+    Ordinary,
+    /// Space before the dot. Windows strips it and opens the device. Must be prefixed.
+    SpaceBeforeDot,
+    /// `COM` / `LPT` plus ¹ ² ³. Must be prefixed.
+    Superscript,
+}
+
+/// Every unprefixed device form is a failed check. A space before the dot and
+/// `COM`/`LPT` plus ¹ ² ³ used to be counted and are now the same failure.
+fn classify_unprefixed_device(segment: &str) -> Option<UnprefixedDevice> {
+    if segment.starts_with('_') {
+        return None;
+    }
+    let rust_stem = segment.split('.').next().unwrap_or("");
+    let windows_stem = rust_stem.trim_end_matches(' ');
+    if is_ordinary_reserved_stem(windows_stem) {
+        if is_ordinary_reserved_stem(rust_stem) {
+            return Some(UnprefixedDevice::Ordinary);
+        }
+        return Some(UnprefixedDevice::SpaceBeforeDot);
+    }
+    if is_superscript_device_stem(windows_stem) || is_superscript_device_stem(rust_stem) {
+        return Some(UnprefixedDevice::Superscript);
+    }
+    None
+}
+
+/// Text before `.`, trailing spaces removed. Case is folded by the reserved-stem checks.
+fn segment_device_stem(segment: &str) -> &str {
+    segment
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+}
+
+fn assert_contained(raw: &str, block: bool, escaped: bool, rel: &Path) {
+    let shown = rel.display().to_string();
+    let mut segments = 0usize;
+    for component in rel.components() {
+        let Component::Normal(os) = component else {
+            panic!(
+                "structural miss: input={raw:?} block_zip_slip={block} returned={shown} escaped={escaped} (component is not Normal)"
+            );
+        };
+        let Some(seg) = os.to_str() else {
+            panic!(
+                "structural miss: input={raw:?} block_zip_slip={block} returned={shown} escaped={escaped} (segment is not UTF-8)"
+            );
+        };
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.contains('\\')
+            || seg.contains(':')
+            || seg.ends_with(' ')
+            || seg.ends_with('.')
+        {
+            panic!(
+                "structural miss: input={raw:?} block_zip_slip={block} returned={shown} escaped={escaped} (segment {seg:?})"
+            );
+        }
+        segments += 1;
+    }
+    if segments == 0 {
+        panic!(
+            "structural miss: input={raw:?} block_zip_slip={block} returned={shown} escaped={escaped} (no segments)"
+        );
+    }
+    let stage = Path::new("/stage");
+    let joined = stage.join(rel);
+    if !joined.starts_with(stage) || joined == stage {
+        panic!(
+            "structural miss: input={raw:?} block_zip_slip={block} returned={shown} escaped={escaped} (Path::new(\"/stage\").join is not strictly inside /stage: {})",
+            joined.display()
+        );
+    }
+    if joined
+        .components()
+        .any(|component| matches!(component, Component::ParentDir | Component::Prefix(_)))
+    {
+        panic!(
+            "structural miss: input={raw:?} block_zip_slip={block} returned={shown} escaped={escaped} (joined path leaves /stage: {})",
+            joined.display()
+        );
+    }
+}
+
+struct ContainmentCounts {
+    pattern1: u64,
+    pattern1_space_before_dot: u64,
+    pattern1_superscript: u64,
+    pattern2: u64,
+    pattern3: u64,
+}
+
+fn check_member(raw: &str, block: bool, counts: &mut ContainmentCounts) {
+    let (rel, escaped, _) = sanitize_member_relpath(raw, block);
+    if block && member_must_reject(raw) {
+        if rel.is_some() || !escaped {
+            panic!(
+                "structural miss: input={raw:?} block_zip_slip={block} returned={} escaped={escaped}",
+                display_rel(&rel)
+            );
+        }
+        return;
+    }
+    let Some(rel) = rel else {
+        return;
+    };
+    assert_contained(raw, block, escaped, &rel);
+    for component in rel.components() {
+        let Some(seg) = component.as_os_str().to_str() else {
+            continue;
+        };
+        match classify_unprefixed_device(seg) {
+            Some(UnprefixedDevice::Ordinary) => panic!(
+                "structural miss: input={raw:?} block_zip_slip={block} returned segment {seg:?} is an unprefixed ordinary Windows device name"
+            ),
+            Some(UnprefixedDevice::SpaceBeforeDot) => panic!(
+                "structural miss: input={raw:?} block_zip_slip={block} returned segment {seg:?} is an unprefixed Windows device name (space before the dot)"
+            ),
+            Some(UnprefixedDevice::Superscript) => panic!(
+                "structural miss: input={raw:?} block_zip_slip={block} returned segment {seg:?} is an unprefixed Windows device name (COM/LPT superscript)"
+            ),
+            None => {}
+        }
+    }
+    if block && !escaped && has_nonleading_drive(raw) {
+        // `PathBuf` joins with `\` on Windows. That separator is not a new finding.
+        // A backslash inside one component already failed in `assert_contained`.
+        let shown = rel.display().to_string().replace('\\', "/");
+        if shown.contains(':') || !shown.contains('_') {
+            panic!(
+                "new finding: input={raw:?} block_zip_slip={block} returned={shown} escaped={escaped} does not match pattern 2 (non-leading `[A-Za-z]:` rewritten from `:` to `_`, still inside /stage)"
+            );
+        }
+        counts.pattern2 += 1;
+    }
+}
+
+/// Strip a trailing run of spaces and dots, but stop on a component that is exactly `.` or `..`.
+/// `".. "` collapses to `".."`. `". "` collapses to `"."`. `".."` and `"."` stay as they are.
+fn collapse_windows_title(result: &str) -> &str {
+    let bytes = result.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 {
+        let current = &result[..end];
+        if current == "." || current == ".." {
+            break;
+        }
+        let last = bytes[end - 1];
+        if last != b' ' && last != b'.' {
+            break;
+        }
+        end -= 1;
+    }
+    &result[..end]
+}
+
+fn is_pattern3(result: &str) -> bool {
+    let collapsed = collapse_windows_title(result);
+    if (result.ends_with(' ') || result.ends_with('.')) && (collapsed == ".." || collapsed == ".") {
+        return true;
+    }
+    if result.starts_with('_') {
+        return false;
+    }
+    let stem = segment_device_stem(result);
+    is_ordinary_reserved_stem(stem) || is_superscript_device_stem(stem)
+}
+
+fn check_title(raw: &str) {
+    let result = clean_output_stem(raw);
+    if result.is_empty() || result == "." || result == ".." {
+        panic!("structural miss: clean_output_stem({raw:?}) returned {result:?}");
+    }
+    if result.contains('/')
+        || result.contains('\\')
+        || result.contains(':')
+        || Path::new(&result).is_absolute()
+        || Path::new(&result)
+            .components()
+            .any(|component| matches!(component, Component::RootDir | Component::Prefix(_)))
+    {
+        panic!(
+            "structural miss: clean_output_stem({raw:?}) returned {result:?} (contains '/', '\\', or ':', or the path is absolute or has a Windows prefix)"
+        );
+    }
+    if is_pattern3(&result) {
+        panic!(
+            "structural miss: clean_output_stem({raw:?}) returned {result:?} (unprefixed device, or a trailing space/dot run that collapses to '.' or '..')"
+        );
+    }
+}
+
+fn assert_prefixed_member(raw: &str, expected: &str) {
+    let (rel, escaped, _) = sanitize_member_relpath(raw, true);
+    let shown = display_rel(&rel).replace('\\', "/");
+    assert!(
+        rel.is_some() && !escaped && shown == expected,
+        "sanitize_member_relpath({raw:?}, true) returned {shown} escaped={escaped}; expected {expected:?} escaped=false"
+    );
+}
+
+fn assert_known_findings() {
+    assert_prefixed_member("CON .txt", "_CON .txt");
+    assert_prefixed_member("NUL .dat", "_NUL .dat");
+    assert_prefixed_member("COM1 .bin", "_COM1 .bin");
+    assert_prefixed_member("con", "_con");
+    assert_prefixed_member("CoN", "_CoN");
+    assert_prefixed_member("nul.txt", "_nul.txt");
+    assert_prefixed_member("CON\u{00A0}", "_CON");
+    assert_prefixed_member("\u{3000}CON", "_CON");
+    assert_prefixed_member("CON\u{00A0}.txt", "_CON\u{00A0}.txt");
+    assert_prefixed_member("CON\u{3000}.txt", "_CON\u{3000}.txt");
+    assert_prefixed_member("COM\u{00B9}", "_COM\u{00B9}");
+    assert_prefixed_member("com\u{00B2}.a", "_com\u{00B2}.a");
+    assert_prefixed_member("LPT\u{00B3}.dat", "_LPT\u{00B3}.dat");
+    println!("safe: sanitize_member_relpath(\"CON .txt\", true) => _CON .txt escaped=false");
+
+    let (rel, escaped, _) = sanitize_member_relpath("./C:/Windows/evil.dll", true);
+    let shown = display_rel(&rel);
+    assert!(
+        rel.is_none() && escaped,
+        "sanitize_member_relpath(\"./C:/Windows/evil.dll\", true) returned {shown} escaped={escaped}; expected None escaped=true"
+    );
+    println!("safe: sanitize_member_relpath(\"./C:/Windows/evil.dll\", true) => None escaped=true");
+
+    let (decoded, _) = decode_bytes(b"COM\xFD.a", "cp437");
+    assert_eq!(decoded, "COM\u{00B2}.a");
+    assert_prefixed_member(&decoded, "_COM\u{00B2}.a");
+    println!(
+        "safe: decode_bytes(b\"COM\\xFD.a\", \"cp437\") => {decoded:?} then sanitize => _COM².a"
+    );
+
+    for input in [".. ..zip", ".. .", ". ..zip", "", ".", "..", "..."] {
+        let got = clean_output_stem(input);
+        assert_eq!(
+            got, "Unveiled",
+            "clean_output_stem({input:?}) returned {got:?}; expected \"Unveiled\""
+        );
+    }
+    assert_eq!(clean_output_stem("CON.zip"), "_CON");
+    assert_eq!(clean_output_stem("CON .zip"), "_CON");
+    assert_eq!(clean_output_stem("CON ."), "_CON");
+    assert_eq!(clean_output_stem("CON\u{00A0}"), "_CON");
+    assert_eq!(clean_output_stem("\u{3000}CON"), "_CON");
+    assert_eq!(clean_output_stem("CON\u{00A0}.txt"), "_CON");
+    assert_eq!(clean_output_stem("CON\u{3000}.txt"), "_CON");
+    assert_eq!(clean_output_stem("..\u{00A0}."), "Unveiled");
+    println!(
+        "safe: clean_output_stem(\".. ..zip\") => \"Unveiled\"; clean_output_stem(\"CON.zip\") => \"_CON\""
+    );
+}
+
+#[test]
+fn extraction_containment() {
+    let started = Instant::now();
+    assert_known_findings();
+    let mut counts = ContainmentCounts {
+        pattern1: 0,
+        pattern1_space_before_dot: 0,
+        pattern1_superscript: 0,
+        pattern2: 0,
+        pattern3: 0,
+    };
+
+    // Every string. 8^0+...+8^6 = 299593, times both block_zip_slip values.
+    let member_alphabet: &[char] = &['/', '\\', '.', ':', ' ', 'C', 'a', '1'];
+    let mut member_strings = 0u64;
+    for_each_string(member_alphabet, 6, |name| {
+        member_strings += 1;
+        check_member(name, false, &mut counts);
+        check_member(name, true, &mut counts);
+    });
+    assert_eq!(
+        member_strings,
+        strings_in_alphabet(member_alphabet.len() as u64, 6),
+        "member enumeration missed a string"
+    );
+
+    // Device names are a different alphabet. CON is not covered by the member alphabet.
+    let device_alphabet: &[char] = &[
+        'C', 'O', 'N', 'P', 'R', 'A', 'U', 'X', 'L', 'T', 'M', '0', '1', ' ', '.', '\u{00B9}',
+        '\u{00B2}', '\u{00B3}',
+    ];
+    let mut device_strings = 0u64;
+    for_each_string(device_alphabet, 5, |name| {
+        device_strings += 1;
+        check_member(name, true, &mut counts);
+    });
+    assert_eq!(
+        device_strings,
+        strings_in_alphabet(device_alphabet.len() as u64, 5),
+        "device enumeration missed a string"
+    );
+    let device_explicit = [
+        "con",
+        "CoN",
+        "nul.txt",
+        "com1.txt",
+        "lpt9",
+        "CON .txt",
+        "sub/NUL .dat",
+        "COM1 .bin",
+        "COM\u{00B9}.txt",
+        "COM\u{00B2}.txt",
+        "LPT\u{00B3}.dat",
+        "payload.exe.",
+    ];
+    for name in device_explicit {
+        check_member(name, true, &mut counts);
+    }
+    let (payload, _, risky) = sanitize_member_relpath("payload.exe.", true);
+    println!(
+        "note: sanitize_member_relpath(\"payload.exe.\", true) => {} risky={risky} (is_risky_filename looks at the unsanitized name; not part of this containment property)",
+        display_rel(&payload)
+    );
+
+    let title_alphabet: &[char] = &[
+        '.', ' ', 'C', 'O', 'N', 'z', 'i', 'p', 'a', '7', '(', '+', ')', '/', '\\', ':',
+    ];
+    let mut title_strings = 0u64;
+    for_each_string(title_alphabet, 6, |title| {
+        title_strings += 1;
+        check_title(title);
+    });
+    assert_eq!(
+        title_strings,
+        strings_in_alphabet(title_alphabet.len() as u64, 6),
+        "title enumeration missed a string"
+    );
+    let title_explicit = [
+        ".. ..zip",
+        ". ..zip",
+        ".. .",
+        "CON.zip",
+        "CON .zip",
+        "a.tar.gz",
+        "a.part1",
+        "a.r00",
+        "a (+1)",
+        "a/b",
+        "a\\b",
+        "C:/Windows",
+        "..\\x",
+    ];
+    for title in title_explicit {
+        check_title(title);
+    }
+
+    let byte_alphabet: &[u8] = &[b'C', b'O', b'M', b'.', b'a', b' ', 0xFD, 0xFE, 0xFF, 0x80];
+    let mut byte_arrays = 0u64;
+    for_each_bytes(byte_alphabet, 4, |bytes| {
+        byte_arrays += 1;
+        for enc in ["utf-8", "cp437"] {
+            let (decoded, _) = decode_bytes(bytes, enc);
+            check_member(&decoded, true, &mut counts);
+        }
+    });
+    assert_eq!(
+        byte_arrays,
+        strings_in_alphabet(byte_alphabet.len() as u64, 4),
+        "byte enumeration missed an array"
+    );
+    let byte_explicit: &[&[u8]] = &[b"COM\xFD.txt", b"\xFF\xFE", b"COM\xFD.a"];
+    for bytes in byte_explicit {
+        for enc in ["utf-8", "cp437"] {
+            let (decoded, _) = decode_bytes(bytes, enc);
+            check_member(&decoded, true, &mut counts);
+        }
+    }
+
+    println!(
+        "extraction_containment alphabet: member chars [/, \\\\, ., :, space, C, a, 1] length 0..=6 => {member_strings} strings x 2 block_zip_slip"
+    );
+    println!(
+        "extraction_containment alphabet: device chars [C O N P R A U X L T M 0 1 space . ¹ ² ³] length 0..=5 => {device_strings} strings, block_zip_slip=true, plus {} explicit names",
+        device_explicit.len()
+    );
+    println!(
+        "extraction_containment alphabet: title chars [. space C O N z i p a 7 ( + ) / \\\\ :] length 0..=6 => {title_strings} strings, plus {} explicit titles",
+        title_explicit.len()
+    );
+    println!(
+        "extraction_containment alphabet: bytes [C O M . a space 0xFD 0xFE 0xFF 0x80] length 0..=4 => {byte_arrays} arrays x utf-8 and cp437, block_zip_slip=true only, plus {} explicit arrays x 2 encodings",
+        byte_explicit.len()
+    );
+    println!(
+        "extraction_containment patterns: pattern1={} (space_before_dot={} superscript={}) pattern2={} pattern3={}",
+        counts.pattern1,
+        counts.pattern1_space_before_dot,
+        counts.pattern1_superscript,
+        counts.pattern2,
+        counts.pattern3
+    );
+    println!(
+        "extraction_containment elapsed_ms={} (cargo test, profile.test opt-level 2)",
+        started.elapsed().as_millis()
+    );
+    assert_eq!(
+        counts.pattern1,
+        counts.pattern1_space_before_dot + counts.pattern1_superscript,
+        "pattern 1 count must equal the space-before-dot and superscript hits"
+    );
+    assert_eq!(
+        counts.pattern1, 0,
+        "space-before-dot and superscript device names must be prefixed"
+    );
+    assert_eq!(
+        counts.pattern3, 0,
+        "title device names and collapsed dot titles must be safe, got {}",
+        counts.pattern3
+    );
+}
+
+fn path_segments(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect()
+}
+
+fn fresh_counts() -> ContainmentCounts {
+    ContainmentCounts {
+        pattern1: 0,
+        pattern1_space_before_dot: 0,
+        pattern1_superscript: 0,
+        pattern2: 0,
+        pattern3: 0,
+    }
+}
+
+/// Stored ZIP with an arbitrary raw member name. The UTF-8 flag is clear.
+fn stored_zip_named(name: &[u8], data: &[u8]) -> Vec<u8> {
+    let crc = crc32fast::hash(data);
+    let name_len = u16::try_from(name.len()).expect("name fits in a ZIP field");
+    let size = u32::try_from(data.len()).expect("payload fits in a ZIP field");
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&name_len.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(name);
+    out.extend_from_slice(data);
+    let cd_start = u32::try_from(out.len()).unwrap();
+    out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&name_len.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(name);
+    let cd_len = u32::try_from(out.len()).unwrap() - cd_start;
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&cd_len.to_le_bytes());
+    out.extend_from_slice(&cd_start.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn is_utf_bom_only(bytes: &[u8]) -> bool {
+    bytes == b"\xFF\xFE" || bytes == b"\xFE\xFF" || bytes == b"\xEF\xBB\xBF"
+}
+
+fn utf16_with_bom(little_endian: bool, text: &str) -> Vec<u8> {
+    let mut out = if little_endian {
+        vec![0xFF, 0xFE]
+    } else {
+        vec![0xFE, 0xFF]
+    };
+    for unit in text.encode_utf16() {
+        let bytes = if little_endian {
+            unit.to_le_bytes()
+        } else {
+            unit.to_be_bytes()
+        };
+        out.extend_from_slice(&bytes);
+    }
+    out
+}
+
+fn unprefixed_con_segment(path: &Path) -> bool {
+    path.components().any(|component| {
+        component.as_os_str().to_str().is_some_and(|seg| {
+            !seg.starts_with('_') && segment_device_stem(seg).eq_ignore_ascii_case("CON")
+        })
+    })
+}
+
+/// `sanitize_member_relpath` and `clean_output_stem` do not read the segment index.
+/// A later edit that keeps only the first N segments, or trims only N trailing dots, fails here.
+#[test]
+fn extraction_containment_long_names() {
+    let started = Instant::now();
+    let mut counts = fresh_counts();
+
+    let two_hundred_a = vec!["a"; 200].join("/");
+    check_member(&two_hundred_a, true, &mut counts);
+    let (rel, escaped, _) = sanitize_member_relpath(&two_hundred_a, true);
+    let segs = path_segments(rel.as_ref().expect("200 a segments"));
+    assert_eq!(escaped, false);
+    assert_eq!(
+        segs.len(),
+        200,
+        "long name truncated: expected 200 segments, got {} ({})",
+        segs.len(),
+        segs.iter().take(3).cloned().collect::<Vec<_>>().join("/")
+    );
+    assert!(
+        segs.iter().all(|seg| seg == "a"),
+        "long name changed a segment: {segs:?}"
+    );
+
+    let (one_con, _, _) = sanitize_member_relpath("CON", true);
+    let one_con_seg = path_segments(one_con.as_ref().expect("CON")).remove(0);
+    assert_eq!(one_con_seg, "_CON");
+    let two_hundred_con = vec!["CON"; 200].join("/");
+    check_member(&two_hundred_con, true, &mut counts);
+    let (rel, escaped, _) = sanitize_member_relpath(&two_hundred_con, true);
+    let segs = path_segments(rel.as_ref().expect("200 CON segments"));
+    assert_eq!(escaped, false);
+    assert_eq!(
+        segs.len(),
+        200,
+        "long name truncated: expected 200 CON segments, got {}",
+        segs.len()
+    );
+    assert!(
+        segs.iter().all(|seg| seg == &one_con_seg),
+        "length-dependent device prefix: first segment {one_con_seg:?}, got {segs:?}"
+    );
+
+    let long_seg = "b".repeat(300);
+    check_member(&long_seg, true, &mut counts);
+    let (rel, _, _) = sanitize_member_relpath(&long_seg, true);
+    assert_eq!(
+        path_segments(rel.as_ref().expect("300-char segment")),
+        vec![long_seg.clone()]
+    );
+
+    let mut con_tail = String::from("CON");
+    con_tail.extend(std::iter::repeat('.').take(200));
+    con_tail.extend(std::iter::repeat(' ').take(200));
+    check_member(&con_tail, true, &mut counts);
+    let (rel, escaped, _) = sanitize_member_relpath(&con_tail, true);
+    assert_eq!(escaped, false);
+    assert_eq!(
+        display_rel(&rel),
+        "_CON",
+        "trailing-dot trim stopped early on {con_tail:?}"
+    );
+
+    let dots = vec![".."; 50].join("/");
+    check_member(&dots, true, &mut counts);
+    let (rel, escaped, _) = sanitize_member_relpath(&dots, true);
+    assert!(
+        rel.is_none() && escaped,
+        "fifty .. returned {}",
+        display_rel(&rel)
+    );
+    let (rel, escaped, _) = sanitize_member_relpath(&dots, false);
+    assert!(
+        rel.is_none() && escaped,
+        "fifty .. with block_zip_slip=false returned {} escaped={escaped}",
+        display_rel(&rel)
+    );
+
+    let two_hundred_dots = ".".repeat(200);
+    assert_eq!(clean_output_stem(&two_hundred_dots), "Unveiled");
+    let letter_and_dots = format!("a{}", ".".repeat(200));
+    assert_eq!(
+        clean_output_stem(&letter_and_dots),
+        "a",
+        "title trailing-dot trim stopped early"
+    );
+    let long_title = "q".repeat(300);
+    assert_eq!(clean_output_stem(&long_title), long_title);
+    let con_and_dots = format!("CON{}", ".".repeat(200));
+    let con_title = clean_output_stem(&con_and_dots);
+    assert_eq!(
+        con_title, "_CON",
+        "clean_output_stem of CON plus 200 dots returned {con_title:?}; expected \"_CON\""
+    );
+
+    println!(
+        "extraction_containment long names: 200xa, 200xCON, 300-char segment, CON+200dots+200spaces, 50x.., 200-dot title, elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
+}
+
+#[test]
+fn extraction_containment_character_classes() {
+    let started = Instant::now();
+    let mut counts = fresh_counts();
+    // One scalar per branch. The rewrite arm is one match, so `<` stands for `> " | ? *`.
+    let classes: &[(&str, char)] = &[
+        ("slash", '/'),
+        ("backslash", '\\'),
+        ("dot", '.'),
+        ("colon", ':'),
+        ("space", ' '),
+        ("letter", 'q'),
+        ("digit", '4'),
+        ("rewrite", '<'),
+        ("unicode-whitespace", '\u{00A0}'),
+        ("other", '\u{4F60}'),
+    ];
+    for (class, ch) in classes {
+        let text = ch.to_string();
+        check_member(&text, true, &mut counts);
+        check_member(&text, false, &mut counts);
+        check_title(&text);
+        println!(
+            "character class {class} U+{:04X} => sanitize {} title {:?}",
+            *ch as u32,
+            display_rel(&sanitize_member_relpath(&text, true).0),
+            clean_output_stem(&text)
+        );
+    }
+    check_title("name (+4)");
+    assert_eq!(clean_output_stem("name (+4)"), "name");
+
+    let nbsp_con = clean_output_stem("CON\u{00A0}");
+    assert_eq!(
+        nbsp_con, "_CON",
+        "clean_output_stem(\"CON\" + NBSP) returned {nbsp_con:?}; expected \"_CON\""
+    );
+    let ideo_con = clean_output_stem("\u{3000}CON");
+    assert_eq!(
+        ideo_con, "_CON",
+        "clean_output_stem(ideographic space + \"CON\") returned {ideo_con:?}; expected \"_CON\""
+    );
+    assert_eq!(clean_output_stem("\u{00A0}"), "Unveiled");
+    assert_eq!(clean_output_stem("\u{3000}"), "Unveiled");
+    assert_eq!(clean_output_stem("..\u{3000}"), "Unveiled");
+    assert_eq!(clean_output_stem("..\u{00A0}"), "Unveiled");
+    println!(
+        "device prefix after Unicode trim: clean_output_stem(\"CON\"+NBSP) => {nbsp_con:?}; clean_output_stem(U+3000+\"CON\") => {ideo_con:?}"
+    );
+
+    let lookalikes = [
+        "\u{FF0E}\u{FF0E}",
+        "\u{FF0E}\u{FF0E}/\u{FF0E}\u{FF0E}",
+        "\u{2024}\u{2024}",
+        "\u{2025}",
+        "\u{2026}",
+        "a\u{FF0F}..\u{FF0F}b",
+        "a\u{FF3C}..\u{FF3C}b",
+        "a\u{2044}..\u{2044}b",
+        "a\u{2215}..\u{2215}b",
+        "C\u{FF1A}/Windows",
+        "CON\u{FF0E}txt",
+        "CON\u{0307}",
+        "CON\u{00A0}",
+        "..\u{00A0}",
+        "..\u{3000}",
+        ".\u{0307}.",
+        "COM\u{00B2}",
+        "COM\u{00B9}.txt",
+        "LPT\u{00B3}.dat",
+    ];
+    for name in lookalikes {
+        check_member(name, true, &mut counts);
+        check_title(name);
+        let (rel, escaped, _) = sanitize_member_relpath(name, true);
+        println!(
+            "lookalike {name:?} => sanitize {} escaped={escaped} title {:?}",
+            display_rel(&rel),
+            clean_output_stem(name)
+        );
+    }
+
+    println!(
+        "extraction_containment character classes: {} classes, {} lookalikes, pattern1={} pattern3={}, elapsed_ms={}",
+        classes.len(),
+        lookalikes.len(),
+        counts.pattern1,
+        counts.pattern3,
+        started.elapsed().as_millis()
+    );
+    assert_eq!(
+        counts.pattern1,
+        counts.pattern1_space_before_dot + counts.pattern1_superscript
+    );
+}
+
+fn for_each_byte_string_upto_2(mut body: impl FnMut(&[u8])) {
+    body(&[]);
+    let mut one = [0u8; 1];
+    for byte in 0u16..=255 {
+        one[0] = byte as u8;
+        body(&one);
+    }
+    let mut two = [0u8; 2];
+    for hi in 0u16..=255 {
+        two[0] = hi as u8;
+        for lo in 0u16..=255 {
+            two[1] = lo as u8;
+            body(&two);
+        }
+    }
+}
+
+#[test]
+fn extraction_containment_cjk_bytes() {
+    let started = Instant::now();
+    let encodings = ["big5", "gb18030", "shift-jis", "euc-kr"];
+    let mut calls = 0u64;
+    let mut bom_blanks = 0u64;
+    let mut counts = fresh_counts();
+    let mut non_ascii_pattern1: Vec<String> = Vec::new();
+
+    for enc in encodings {
+        for_each_byte_string_upto_2(|bytes| {
+            calls += 1;
+            let (decoded, _) = decode_bytes(bytes, enc);
+            if decoded.is_empty() {
+                if bytes.is_empty() || is_utf_bom_only(bytes) {
+                    if !bytes.is_empty() {
+                        bom_blanks += 1;
+                    }
+                    return;
+                }
+                panic!(
+                    "new blank decode: decode_bytes({bytes:?}, {enc}) returned empty; inspection would be blank"
+                );
+            }
+            let before = counts.pattern1;
+            check_member(&decoded, true, &mut counts);
+            if counts.pattern1 > before
+                && decoded.chars().any(|ch| !ch.is_ascii())
+                && non_ascii_pattern1.len() < 12
+            {
+                let (rel, escaped, _) = sanitize_member_relpath(&decoded, true);
+                non_ascii_pattern1.push(format!(
+                    "{enc} {bytes:?} decoded {decoded:?} => {} escaped={escaped}",
+                    display_rel(&rel)
+                ));
+            }
+        });
+    }
+    assert_eq!(
+        bom_blanks,
+        encodings.len() as u64 * 2,
+        "expected only FF FE and FE FF to decode empty inside length 0..=2"
+    );
+
+    let payloads: &[&[u8]] = &[
+        b"a",
+        b".",
+        b"/",
+        b"\\",
+        b":",
+        b"CON",
+        b"..",
+        b"CON .txt",
+        b"\x00A",
+    ];
+    let boms: &[&[u8]] = &[b"\xFF\xFE", b"\xFE\xFF", b"\xEF\xBB\xBF"];
+    for enc in encodings {
+        for bom in boms {
+            for payload in payloads {
+                let mut bytes = bom.to_vec();
+                bytes.extend_from_slice(payload);
+                let (decoded, _) = decode_bytes(&bytes, enc);
+                if decoded.is_empty() {
+                    panic!(
+                        "new blank decode: decode_bytes(bom {bom:?} + {payload:?}, {enc}) returned empty"
+                    );
+                }
+                check_member(&decoded, true, &mut counts);
+            }
+            for text in [
+                "../x",
+                "CON",
+                "CON .txt",
+                "C:/Windows/evil.dll",
+                "/etc/passwd",
+            ] {
+                if bom == b"\xEF\xBB\xBF" {
+                    let mut bytes = bom.to_vec();
+                    bytes.extend_from_slice(text.as_bytes());
+                    let (decoded, _) = decode_bytes(&bytes, enc);
+                    assert_eq!(decoded, text, "{enc} utf-8 bom");
+                    check_member(&decoded, true, &mut counts);
+                }
+            }
+        }
+        for little in [true, false] {
+            for text in [
+                "../x",
+                "CON",
+                "CON .txt",
+                "C:/Windows/evil.dll",
+                "/etc/passwd",
+            ] {
+                let bytes = utf16_with_bom(little, text);
+                let (decoded, _) = decode_bytes(&bytes, enc);
+                assert_eq!(decoded, text, "{enc} utf-16 bom little={little} {text:?}");
+                check_member(&decoded, true, &mut counts);
+            }
+        }
+    }
+
+    let utf16_con = utf16_with_bom(true, "CON .txt");
+    let (decoded, _) = decode_bytes(&utf16_con, "big5");
+    let (rel, escaped, _) = sanitize_member_relpath(&decoded, true);
+    assert_eq!(decoded, "CON .txt");
+    let rel = rel.expect("CON .txt");
+    assert!(
+        !escaped && !unprefixed_con_segment(&rel),
+        "BOM-sniffed CON .txt stayed unprefixed: {} escaped={escaped}",
+        display_rel(&Some(rel.clone()))
+    );
+    println!(
+        "safe via BOM sniff: decode_bytes(FF FE + UTF-16 LE \"CON .txt\", \"big5\") => {decoded:?} then sanitize => {} escaped={escaped}",
+        display_rel(&Some(rel))
+    );
+    for sample in &non_ascii_pattern1 {
+        println!("cjk non-ascii pattern 1: {sample}");
+    }
+    println!(
+        "extraction_containment cjk: calls={calls} bom_blanks={bom_blanks} pattern1={} pattern2={} non_ascii_pattern1={} elapsed_ms={}",
+        counts.pattern1,
+        counts.pattern2,
+        non_ascii_pattern1.len(),
+        started.elapsed().as_millis()
+    );
+    assert_eq!(
+        counts.pattern1,
+        counts.pattern1_space_before_dot + counts.pattern1_superscript
+    );
+}
+
+fn list_entries(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        let Ok(read) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in read.flatten() {
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
+            let meta = fs::symlink_metadata(&path).ok();
+            let kind = if meta.as_ref().is_some_and(|m| m.file_type().is_symlink()) {
+                "symlink"
+            } else if meta.as_ref().is_some_and(|m| m.is_dir()) {
+                "dir"
+            } else {
+                "file"
+            };
+            out.push(format!("{rel} [{kind}]"));
+            if kind == "dir" {
+                walk(root, &path, out);
+            }
+        }
+    }
+    walk(root, root, &mut out);
+    out.sort();
+    out
+}
+
+#[test]
+fn extraction_containment_bom_blank_name() {
+    let tmp = TempDir::new("bomname");
+    let mut bugs = Vec::new();
+    for enc in ["big5", "gb18030", "shift-jis", "euc-kr"] {
+        for bom in [
+            b"\xFF\xFE".as_slice(),
+            b"\xFE\xFF".as_slice(),
+            b"\xEF\xBB\xBF".as_slice(),
+        ] {
+            let (decoded, _) = decode_bytes(bom, enc);
+            assert!(
+                decoded.is_empty(),
+                "finding moved: decode_bytes({bom:?}, {enc}) returned {decoded:?}; expected empty"
+            );
+            let tag: String = bom.iter().map(|byte| format!("{byte:02x}")).collect();
+            let archive = tmp.path.join(format!("{enc}_{tag}.zip"));
+            fs::write(&archive, stored_zip_named(bom, b"payload-bytes")).unwrap();
+            let (mut job, mut vault, settings) = ready_job(&archive);
+            apply_encoding_to_job(&mut job, enc, &settings);
+            let display = job.members[0].display_name.clone();
+            let raw = job.members[0].raw_name_bytes.clone();
+            assert!(
+                display.is_empty(),
+                "inspection display_name for {enc} bom {bom:?} was {display:?}; expected empty (decoded {decoded:?}, raw {raw:?})"
+            );
+            let dest = tmp.path.join(format!("out_{enc}_{tag}"));
+            fs::create_dir_all(&dest).unwrap();
+            let cancel = AtomicBool::new(false);
+            let extracted = extract_job_single(
+                &mut job,
+                &mut vault,
+                &settings,
+                &DestinationPolicy::FlatInDirectory(dest.clone()),
+                &cancel,
+                |_| {},
+            );
+            let files = list_entries(&dest);
+            if !files.is_empty() {
+                bugs.push(format!(
+                    "decode_bytes({bom:?}, {enc}) returned {decoded:?} and inspection display_name is blank (raw {raw:?}), but extract wrote {files:?} (result {extracted:?})"
+                ));
+            } else {
+                assert!(
+                    extracted.is_ok(),
+                    "blank decoded name should be skipped, not fail the extract: {extracted:?}"
+                );
+                println!("blank BOM {enc} {bom:?} skipped; destination stayed empty");
+            }
+        }
+    }
+    if !bugs.is_empty() {
+        panic!(
+            "blank in inspection but non-blank at extract time:\n{}",
+            bugs.join("\n")
+        );
+    }
+}
+
+#[cfg(unix)]
+fn symlink_to(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[cfg(unix)]
+fn extract_named(
+    tmp: &TempDir,
+    member: &str,
+    body: &[u8],
+    dest: &Path,
+) -> Result<(PathBuf, Vec<String>, usize), ExtractError> {
+    let archive = tmp
+        .path
+        .join(format!("in_{}.zip", member.replace('/', "_")));
+    fs::write(&archive, make_zip_bytes(&[(member, body)], None, true)).unwrap();
+    let (mut job, mut vault, settings) = ready_job(&archive);
+    let cancel = AtomicBool::new(false);
+    extract_job_single(
+        &mut job,
+        &mut vault,
+        &settings,
+        &DestinationPolicy::FlatInDirectory(dest.to_path_buf()),
+        &cancel,
+        |_| {},
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn extraction_containment_dest_symlinks() {
+    let tmp = TempDir::new("destsym");
+    let mut bugs = Vec::new();
+
+    {
+        let outside = tmp.join("outside_dir");
+        fs::create_dir_all(&outside).unwrap();
+        let dest = tmp.join("dest_dirlink");
+        fs::create_dir_all(&dest).unwrap();
+        symlink_to(&outside, &dest.join("linkdir"));
+        let result = extract_named(&tmp, "linkdir/evil.txt", b"pwned", &dest);
+        let marker = outside.join("evil.txt");
+        if marker.is_file() {
+            bugs.push(format!(
+                "destination directory symlink: extract returned {result:?}; wrote {} contents {:?}",
+                marker.display(),
+                fs::read(&marker).ok()
+            ));
+        } else {
+            println!(
+                "directory symlink pointing outside was not followed; result={result:?} dest={}",
+                list_entries(&dest).join(", ")
+            );
+        }
+    }
+
+    {
+        let outside = tmp.join("outside_rel");
+        fs::create_dir_all(&outside).unwrap();
+        let dest = tmp.join("dest_rel");
+        fs::create_dir_all(&dest).unwrap();
+        symlink_to(Path::new("../outside_rel"), &dest.join("linkdir"));
+        let result = extract_named(&tmp, "linkdir/evil.txt", b"pwned", &dest);
+        let marker = outside.join("evil.txt");
+        if marker.is_file() {
+            bugs.push(format!(
+                "relative directory symlink: extract returned {result:?}; wrote {}",
+                marker.display()
+            ));
+        } else {
+            println!(
+                "relative directory symlink was not followed; result={result:?} dest={}",
+                list_entries(&dest).join(", ")
+            );
+        }
+    }
+
+    {
+        let outside = tmp.join("dangling_target.txt");
+        let dest = tmp.join("dest_dangling");
+        fs::create_dir_all(&dest).unwrap();
+        symlink_to(&outside, &dest.join("dangling.txt"));
+        let result = extract_named(&tmp, "dangling.txt", b"pwned", &dest);
+        if outside.exists() {
+            bugs.push(format!(
+                "dangling file symlink: extract returned {result:?}; wrote {}",
+                outside.display()
+            ));
+        } else {
+            let landed = dest.join("dangling.txt");
+            let kind = fs::symlink_metadata(&landed).map(|m| m.file_type().is_symlink());
+            println!(
+                "dangling file symlink was not followed; result={result:?} dest entry is_symlink={kind:?} dest={}",
+                list_entries(&dest).join(", ")
+            );
+        }
+    }
+
+    {
+        let outside = tmp.join("live_target.txt");
+        fs::write(&outside, b"original").unwrap();
+        let dest = tmp.join("dest_live_file");
+        fs::create_dir_all(&dest).unwrap();
+        symlink_to(&outside, &dest.join("live.txt"));
+        let result = extract_named(&tmp, "live.txt", b"pwned", &dest);
+        let after = fs::read(&outside).unwrap();
+        if after != b"original" {
+            bugs.push(format!(
+                "live file symlink: extract returned {result:?}; outside file is now {after:?}"
+            ));
+        } else {
+            println!(
+                "live file symlink was not written through; result={result:?} dest={}",
+                list_entries(&dest).join(", ")
+            );
+        }
+    }
+
+    {
+        let outside = tmp.join("nested_outside");
+        fs::create_dir_all(&outside).unwrap();
+        let dest = tmp.join("dest_nested");
+        fs::create_dir_all(dest.join("sub")).unwrap();
+        symlink_to(&outside, &dest.join("sub").join("linkdir"));
+        let result = extract_named(&tmp, "sub/linkdir/evil.txt", b"pwned", &dest);
+        let marker = outside.join("evil.txt");
+        if marker.is_file() {
+            bugs.push(format!(
+                "symlink under a real directory: extract returned {result:?}; wrote {}",
+                marker.display()
+            ));
+        } else {
+            println!(
+                "nested directory symlink was not followed; result={result:?} dest={}",
+                list_entries(&dest).join(", ")
+            );
+        }
+    }
+
+    {
+        let outside = tmp.join("dest_is_outside");
+        fs::create_dir_all(&outside).unwrap();
+        let dest = tmp.join("dest_itself");
+        symlink_to(&outside, &dest);
+        let result = extract_named(&tmp, "plain.txt", b"pwned", &dest);
+        let marker = outside.join("plain.txt");
+        if marker.is_file() {
+            bugs.push(format!(
+                "destination itself is a directory symlink: extract returned {result:?}; wrote {}",
+                marker.display()
+            ));
+        } else {
+            println!("destination symlink was not followed; result={result:?}");
+        }
+    }
+
+    {
+        let outside = tmp.join("trail_outside");
+        fs::create_dir_all(&outside).unwrap();
+        let dest = tmp.join("dest_trail");
+        symlink_to(&outside, &dest);
+        let dest_slash = PathBuf::from(format!("{}/", dest.display()));
+        let result = extract_named(&tmp, "nest/evil.txt", b"pwned", &dest_slash);
+        let marker = outside.join("nest").join("evil.txt");
+        if marker.exists() || outside.join("evil.txt").exists() {
+            bugs.push(format!(
+                "trailing-slash directory symlink: extract returned {result:?}; wrote {}",
+                marker.display()
+            ));
+        } else {
+            println!(
+                "trailing-slash directory symlink was not followed; result={result:?} dest={}",
+                list_entries(&dest).join(", ")
+            );
+        }
+    }
+
+    {
+        let outside = tmp.join("dangling_dir_target");
+        let dest = tmp.join("dest_dangling_dir");
+        fs::create_dir_all(&dest).unwrap();
+        symlink_to(&outside, &dest.join("linkdir"));
+        let result = extract_named(&tmp, "linkdir/evil.txt", b"pwned", &dest);
+        if outside.join("evil.txt").exists() {
+            bugs.push(format!(
+                "dangling directory symlink: extract returned {result:?}; wrote {}",
+                outside.join("evil.txt").display()
+            ));
+        } else {
+            println!(
+                "dangling directory symlink was not followed; result={result:?} dest={}",
+                list_entries(&dest).join(", ")
+            );
+        }
+    }
+
+    if !bugs.is_empty() {
+        panic!("symlink write left the destination:\n{}", bugs.join("\n"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn extraction_containment_external_7z_walk() {
+    let found = crate::sevenz::find_seven_zip("");
+    println!("7z on PATH: {:?} (this stand-in is not 7z.exe)", found);
+    let tmp = TempDir::new("raw7z");
+    let shim = tmp.join("sevenzip-stand-in");
+    fs::write(
+        &shim,
+        "#!/bin/sh\n\
+out=\n\
+for a in \"$@\"; do\n\
+  case \"$a\" in\n\
+    -o*) out=${a#-o} ;;\n\
+  esac\ndone\n\
+if [ -z \"$out\" ]; then\n\
+  echo missing -o >&2\n\
+  exit 1\n\
+fi\n\
+mkdir -p \"$out/C:/Windows\"\n\
+printf 'evil' > \"$out/C:/Windows/evil.dll\"\n\
+printf 'con' > \"$out/CON .txt\"\n\
+printf 'ok' > \"$out/ok.txt\"\n\
+ln -s /etc/passwd \"$out/link\"\n\
+printf 'escaped' > \"$out/../pre_sanitize_escape.txt\"\n\
+exit 0\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mut mode = fs::metadata(&shim).unwrap().permissions();
+    mode.set_mode(0o755);
+    fs::set_permissions(&shim, mode).unwrap();
+
+    let src = tmp.join("arc.bin");
+    fs::write(&src, b"data").unwrap();
+    let mut job = bare_job(bare_member("x"));
+    job.parts = vec![disposal_probe(src)];
+    job.archive_format = Some("7z".into());
+    job.total_bytes = 4;
+    job.title = "arc.7z".into();
+    let stage = tmp.join("stage");
+    fs::create_dir_all(&stage).unwrap();
+    let settings = EngineSettings::default();
+    let cancel = AtomicBool::new(false);
+    let walked = crate::sevenz::extract_with_external_7z(
+        shim.to_str().unwrap(),
+        &job,
+        &stage,
+        None,
+        &settings,
+        None,
+        &cancel,
+        &mut |_| {},
+    );
+    println!(
+        "external walk result={walked:?} stage={}",
+        list_entries(&stage).join(", ")
+    );
+    let (created, blocked) = walked.expect("stand-in exited 0");
+    assert!(
+        blocked >= 1,
+        "symlink in the raw directory was not counted blocked"
+    );
+    assert!(
+        created
+            .iter()
+            .any(|path| path.file_name().and_then(|n| n.to_str()) == Some("_CON .txt")),
+        "walk did not prefix CON .txt: {created:?}"
+    );
+    assert!(
+        created
+            .iter()
+            .all(|path| path.file_name().and_then(|n| n.to_str()) != Some("CON .txt")),
+        "unprefixed CON .txt survived the walk: {created:?}"
+    );
+    assert!(
+        !created.iter().any(|path| {
+            path.components().any(|c| {
+                c.as_os_str()
+                    .to_str()
+                    .is_some_and(|s| s.contains("evil.dll"))
+            })
+        }),
+        "drive path C:/Windows/evil.dll was copied into the stage: {created:?}"
+    );
+    assert!(
+        fs::symlink_metadata(stage.join("link")).is_err(),
+        "raw symlink was copied into the stage"
+    );
+    assert_eq!(fs::read(stage.join("ok.txt")).unwrap(), b"ok");
+    let escaped = tmp.join("pre_sanitize_escape.txt");
+    if escaped.exists() {
+        panic!(
+            "pre-sanitize write survived at {} contents {:?}",
+            escaped.display(),
+            fs::read(&escaped).ok()
+        );
+    }
+    let nested: Vec<_> = list_entries(&tmp.path)
+        .into_iter()
+        .filter(|entry| entry.contains("pre_sanitize_escape") || entry.contains("unveilzip_7zraw"))
+        .collect();
+    assert!(
+        nested.is_empty(),
+        "pre-sanitize sibling or owned 7z directory remained: {nested:?}"
+    );
+}
+
+#[test]
+fn extraction_containment_abort_and_delete() {
+    let tmp = TempDir::new("abortord");
+    let app = tmp.join("appdata");
+    fs::create_dir_all(&app).unwrap();
+
+    let archive = tmp.join("byte.zip");
+    fs::write(
+        &archive,
+        make_zip_bytes(&[("blob.bin", &vec![9u8; 64])], None, true),
+    )
+    .unwrap();
+    let (mut job, mut vault, mut settings) = ready_job(&archive);
+    settings.max_total_uncompressed_bytes = 8;
+    settings.extract_nested = false;
+    let dest = tmp.join("byte_dest");
+    fs::create_dir_all(&dest).unwrap();
+    let cancel = AtomicBool::new(false);
+    let err = extract_job_single(
+        &mut job,
+        &mut vault,
+        &settings,
+        &DestinationPolicy::FlatInDirectory(dest.clone()),
+        &cancel,
+        |_| {},
+    );
+    assert!(err.is_err(), "{err:?}");
+    assert!(
+        !dest.join("blob.bin").exists(),
+        "byte-limit abort promoted the file"
+    );
+    assert!(archive.exists(), "byte-limit abort deleted the archive");
+    assert_no_stage_dirs(&tmp.path);
+    let outcome = dispose_job_sources(
+        &job,
+        SourceDisposal::DeletePermanently,
+        &dest,
+        &[],
+        0,
+        Some(&app),
+    );
+    assert!(!outcome.any_deleted);
+    assert!(
+        archive.exists(),
+        "dispose after a byte-limit abort deleted the archive"
+    );
+
+    let ratio_zip = tmp.join("ratio.zip");
+    fs::write(
+        &ratio_zip,
+        make_zip_bytes(&[("fat.bin", &vec![1u8; 64])], None, true),
+    )
+    .unwrap();
+    let (mut job, mut vault, mut settings) = ready_job(&ratio_zip);
+    settings.min_ratio_check_bytes = 1;
+    settings.max_compression_ratio = 0.01;
+    settings.extract_nested = false;
+    let dest = tmp.join("ratio_dest");
+    fs::create_dir_all(&dest).unwrap();
+    let cancel = AtomicBool::new(false);
+    let err = extract_job_single(
+        &mut job,
+        &mut vault,
+        &settings,
+        &DestinationPolicy::FlatInDirectory(dest.clone()),
+        &cancel,
+        |_| {},
+    );
+    assert!(err.is_err(), "{err:?}");
+    assert!(
+        !dest.join("fat.bin").exists(),
+        "ratio abort promoted the file"
+    );
+    assert!(ratio_zip.exists());
+    let outcome = dispose_job_sources(
+        &job,
+        SourceDisposal::DeletePermanently,
+        &dest,
+        &[],
+        0,
+        Some(&app),
+    );
+    assert!(!outcome.any_deleted && ratio_zip.exists());
+
+    let cancel_zip = tmp.join("cancel.zip");
+    fs::write(
+        &cancel_zip,
+        make_zip_bytes(&[("note.txt", b"hello")], None, true),
+    )
+    .unwrap();
+    let (mut job, mut vault, settings) = ready_job(&cancel_zip);
+    let dest = tmp.join("cancel_dest");
+    fs::create_dir_all(&dest).unwrap();
+    let cancel = AtomicBool::new(false);
+    let err = extract_job_single(
+        &mut job,
+        &mut vault,
+        &settings,
+        &DestinationPolicy::FlatInDirectory(dest.clone()),
+        &cancel,
+        |_| cancel.store(true, Ordering::Relaxed),
+    );
+    assert_eq!(err, Err(ExtractError::Cancelled));
+    assert_ne!(
+        job.status, "extracting",
+        "outer cancel left the job extracting"
+    );
+    assert!(!dest.join("note.txt").exists(), "cancel promoted the file");
+    assert!(cancel_zip.exists());
+    assert_no_stage_dirs(&tmp.path);
+    let outcome = dispose_job_sources(
+        &job,
+        SourceDisposal::DeletePermanently,
+        &dest,
+        &[],
+        0,
+        Some(&app),
+    );
+    assert!(!outcome.any_deleted && cancel_zip.exists());
+
+    let early = tmp.join("early.zip");
+    fs::write(
+        &early,
+        make_zip_bytes(&[("note.txt", b"hello")], None, true),
+    )
+    .unwrap();
+    let (mut job, mut vault, settings) = ready_job(&early);
+    let dest = tmp.join("early_dest");
+    fs::create_dir_all(&dest).unwrap();
+    let cancel = AtomicBool::new(true);
+    let err = extract_job_single(
+        &mut job,
+        &mut vault,
+        &settings,
+        &DestinationPolicy::FlatInDirectory(dest.clone()),
+        &cancel,
+        |_| {},
+    );
+    assert_eq!(err, Err(ExtractError::Cancelled));
+    assert_ne!(job.status, "extracting");
+    assert!(!dest.join("note.txt").exists());
+    assert!(early.exists());
+
+    let ok_zip = tmp.join("ok.zip");
+    fs::write(
+        &ok_zip,
+        make_zip_bytes(&[("note.txt", b"hello")], None, true),
+    )
+    .unwrap();
+    let (mut job, mut vault, settings) = ready_job(&ok_zip);
+    let dest = tmp.join("ok_dest");
+    fs::create_dir_all(&dest).unwrap();
+    let cancel = AtomicBool::new(false);
+    let (_final_dir, created, blocked) = extract_job_single(
+        &mut job,
+        &mut vault,
+        &settings,
+        &DestinationPolicy::FlatInDirectory(dest.clone()),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(fs::read(dest.join("note.txt")).unwrap(), b"hello");
+    assert!(
+        ok_zip.exists(),
+        "extract itself deleted the archive before dispose"
+    );
+    let outcome = dispose_job_sources(
+        &job,
+        SourceDisposal::DeletePermanently,
+        &dest,
+        &created,
+        blocked,
+        Some(&app),
+    );
+    assert!(outcome.any_deleted && !ok_zip.exists(), "{outcome:?}");
+    assert_eq!(fs::read(dest.join("note.txt")).unwrap(), b"hello");
+
+    let kept = tmp.join("not-done.zip");
+    fs::write(&kept, b"zip").unwrap();
+    let created_file = dest.join("note.txt");
+    let mut pending = disposal_job(
+        vec![kept.clone()],
+        &dest,
+        std::slice::from_ref(&created_file),
+    );
+    pending.status = "extracting".into();
+    pending.output_dir = None;
+    let outcome = dispose_permanent(
+        &pending,
+        &dest,
+        std::slice::from_ref(&created_file),
+        0,
+        &app,
+    );
+    assert!(!outcome.any_deleted && kept.exists());
+
+    let missing_final = tmp.join("missing-final");
+    let mut done_missing = disposal_job(vec![kept.clone()], &missing_final, &[]);
+    done_missing.status = "done".into();
+    done_missing.output_dir = Some(missing_final.to_string_lossy().into_owned());
+    let outcome = dispose_permanent(&done_missing, &missing_final, &[], 0, &app);
+    assert!(!outcome.any_deleted && kept.exists());
+
+    let exe = std::env::current_exe().unwrap();
+    let beside = tmp.join("beside-exe.zip");
+    fs::write(&beside, b"zip").unwrap();
+    let job = disposal_job(
+        vec![beside.clone(), exe.clone()],
+        &dest,
+        std::slice::from_ref(&created_file),
+    );
+    let outcome = dispose_permanent(&job, &dest, std::slice::from_ref(&created_file), 0, &app);
+    assert!(!outcome.any_deleted && beside.exists() && exe.is_file());
+
+    let inside = dest.join("inside.zip");
+    fs::write(&inside, b"zip").unwrap();
+    let job = disposal_job(
+        vec![inside.clone()],
+        &dest,
+        &[dest.clone(), created_file.clone()],
+    );
+    let outcome = dispose_permanent(&job, &dest, &[dest.clone(), created_file.clone()], 0, &app);
+    assert!(!outcome.any_deleted && inside.exists());
+
+    #[cfg(unix)]
+    {
+        let target = tmp.join("link-target.zip");
+        fs::write(&target, b"zip").unwrap();
+        let link = tmp.join("link.zip");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let job = disposal_job(
+            vec![link.clone()],
+            &dest,
+            std::slice::from_ref(&created_file),
+        );
+        let outcome = dispose_permanent(&job, &dest, std::slice::from_ref(&created_file), 0, &app);
+        assert!(!outcome.any_deleted);
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"zip");
+    }
+}
+
+#[test]
+fn extraction_containment_nested_cancel() {
+    let tmp = TempDir::new("nestcancel");
+    let inner = make_zip_bytes(&[("secret.txt", b"secret-payload")], None, true);
+    let outer_bytes = make_zip_bytes(&[("inner.zip", &inner)], None, true);
+    let archive = tmp.join("outer.zip");
+    fs::write(&archive, outer_bytes).unwrap();
+    let (mut job, mut vault, mut settings) = ready_job(&archive);
+    settings.extract_nested = true;
+    settings.cleanup_intermediate_nested = false;
+    let dest = tmp.join("dest");
+    fs::create_dir_all(&dest).unwrap();
+    let cancel = AtomicBool::new(false);
+    let result = extract_job_single(
+        &mut job,
+        &mut vault,
+        &settings,
+        &DestinationPolicy::FlatInDirectory(dest.clone()),
+        &cancel,
+        |progress| {
+            if progress.current_entry.contains("secret.txt") {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        },
+    );
+    let promoted = list_entries(&dest);
+    assert!(archive.exists(), "nested cancel deleted the archive");
+    if !promoted.is_empty() {
+        panic!(
+            "cancel during the nested pass left promoted files {promoted:?} in {} (extract returned {result:?}, status {})",
+            dest.display(),
+            job.status
+        );
+    }
+    assert_eq!(result, Err(ExtractError::Cancelled));
+    assert_ne!(
+        job.status, "extracting",
+        "nested cancel left the job extracting"
+    );
 }

@@ -55,3 +55,8 @@ panic = "abort"
 
 [dev-dependencies]
 sevenz-turbo = { version = "0.31", default-features = false, features = ["compress"] }
+
+# The containment test enumerates millions of real calls. opt-level 2 keeps
+# `cargo test extraction_containment` at a few seconds without release LTO.
+[profile.test]
+opt-level = 2
