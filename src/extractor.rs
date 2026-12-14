@@ -1,7 +1,8 @@
 use crate::grouper::group_paths_into_jobs;
 use crate::models::{
-    ui_error_from_engine, ui_msg, ArchiveJob, ArchiveMember, EngineSettings, ExtractError,
-    ExtractProgress, NestedLayerReport, SourceDisposal, SourceDisposalOutcome, PW_OUTER, PW_SAVED,
+    is_windows_device_name, ui_error_from_engine, ui_msg, ArchiveJob, ArchiveMember,
+    EngineSettings, ExtractError, ExtractProgress, NestedLayerReport, SourceDisposal,
+    SourceDisposalOutcome, PW_OUTER, PW_SAVED,
 };
 use crate::sevenz::{
     extract_7z_builtin, extract_with_external_7z, find_seven_zip, inspect_7z_builtin,
@@ -692,11 +693,56 @@ pub fn clean_output_stem(raw_title: &str) -> String {
             }
         })
         .collect();
-    let trimmed = cleaned.trim().trim_end_matches('.');
-    if trimmed.is_empty() {
-        "Unveiled".to_string()
+    let edge = cleaned.trim();
+    // `".. "` and `".. ."` still name the parent after a trailing space/dot
+    // run is stripped. Those titles use the same fallback as an empty stem.
+    if collapses_to_dot_dir(edge) {
+        return "Unveiled".to_string();
+    }
+    // `"CON ."` still has a trailing dot after the first trim, so a dot-only
+    // strip leaves `"CON "` and the device prefix would keep that space.
+    // Strip trailing spaces and dots until the stem stops changing, then prefix.
+    let trimmed = trim_trailing_spaces_and_dots(edge);
+    if trimmed.is_empty() || collapses_to_dot_dir(trimmed) {
+        return "Unveiled".to_string();
+    }
+    if is_windows_device_name(trimmed) {
+        format!("_{trimmed}")
     } else {
         trimmed.to_string()
+    }
+}
+
+/// Trailing ASCII spaces, NBSP, ideographic spaces, and dots, repeated until
+/// another pass removes nothing.
+fn trim_trailing_spaces_and_dots(value: &str) -> &str {
+    let mut rest = value;
+    loop {
+        let next = rest.trim_end_matches([' ', '.', '\u{00A0}', '\u{3000}']);
+        if next.len() == rest.len() {
+            return rest;
+        }
+        rest = next;
+    }
+}
+
+/// True when stripping a trailing run of spaces, NBSP, ideographic spaces, and
+/// dots leaves `..`, `.`, or nothing. The walk stops on a value that is
+/// already exactly `.` or `..`, so `".. "` is `..` rather than empty.
+fn collapses_to_dot_dir(value: &str) -> bool {
+    let mut rest = value;
+    loop {
+        if rest.is_empty() || rest == "." || rest == ".." {
+            return true;
+        }
+        let Some(ch) = rest.chars().next_back() else {
+            return true;
+        };
+        if matches!(ch, ' ' | '.' | '\u{00A0}' | '\u{3000}') {
+            rest = &rest[..rest.len() - ch.len_utf8()];
+            continue;
+        }
+        return false;
     }
 }
 
@@ -862,11 +908,102 @@ fn finish_renamed(dir: &Path) -> io::Result<Vec<String>> {
     Ok(created)
 }
 
+/// Drop a trailing `/` or `\` so `lstat` sees the final component. On Unix,
+/// `lstat("link/")` follows a directory symlink and the refusal would miss it.
+/// A root path (`/` or `C:\`) is left unchanged.
+fn strip_trailing_separators(path: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let bytes = path.as_os_str().as_bytes();
+        let mut end = bytes.len();
+        while end > 1 && (bytes[end - 1] == b'/' || bytes[end - 1] == b'\\') {
+            end -= 1;
+        }
+        if end == bytes.len() {
+            path.to_path_buf()
+        } else {
+            std::ffi::OsString::from_vec(bytes[..end].to_vec()).into()
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let text = path.as_os_str().to_string_lossy();
+        let trimmed = text.trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() || trimmed.len() == text.len() || trimmed.ends_with(':') {
+            path.to_path_buf()
+        } else {
+            PathBuf::from(trimmed)
+        }
+    }
+}
+
+/// A symlink whose ultimate target is a directory. `symlink_metadata` and
+/// `read_link` are used so the link is not followed into that directory.
+fn live_directory_symlink(path: &Path) -> io::Result<bool> {
+    let path = strip_trailing_separators(path);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if !meta.file_type().is_symlink() {
+        return Ok(false);
+    }
+    let mut current = path.to_path_buf();
+    for _ in 0..40 {
+        let target = fs::read_link(&current)?;
+        let joined = if target.is_absolute() {
+            target
+        } else {
+            current
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(target)
+        };
+        current = strip_trailing_separators(&joined);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => continue,
+            Ok(meta) => return Ok(meta.is_dir()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::other("refusing to follow a directory symlink"))
+}
+
+fn refuse_live_directory_symlink(path: &Path) -> io::Result<()> {
+    if live_directory_symlink(path)? {
+        Err(io::Error::other(format!(
+            "refusing to follow directory symlink {}",
+            path.display()
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+/// Cross-filesystem fallback for `promote_stage`. `fs::copy` follows a symlink
+/// at `dst` and would create a dangling target outside the destination. If
+/// `dst` is a symlink, unlink that link and copy onto the name it occupied.
+fn copy_without_following_dest_symlink(src: &Path, dst: &Path) -> io::Result<()> {
+    let dst = strip_trailing_separators(dst);
+    if let Ok(meta) = fs::symlink_metadata(long_path_no_follow(&dst)) {
+        if meta.file_type().is_symlink() {
+            fs::remove_file(long_path_no_follow(&dst))?;
+        }
+    }
+    fs::copy(long_path(src), long_path(&dst))?;
+    let _ = fs::remove_file(long_path(src));
+    Ok(())
+}
+
 fn promote_stage(
     stage_dir: &Path,
     dest_dir: &Path,
     create_unique_folder: bool,
 ) -> io::Result<(PathBuf, Vec<String>)> {
+    refuse_live_directory_symlink(dest_dir)?;
     if let Some(parent) = dest_dir.parent() {
         fs::create_dir_all(long_path(parent))?;
     }
@@ -917,6 +1054,7 @@ fn promote_stage(
             let raw_dst = dst_root.join(&name);
             let meta = fs::symlink_metadata(&src)?;
             if meta.is_dir() {
+                refuse_live_directory_symlink(&raw_dst)?;
                 let existed = raw_dst.exists();
                 fs::create_dir_all(long_path(&raw_dst))?;
                 if !existed {
@@ -924,12 +1062,12 @@ fn promote_stage(
                 }
                 move_recursive(&src, &raw_dst, created)?;
             } else {
+                if let Some(parent) = raw_dst.parent() {
+                    refuse_live_directory_symlink(parent)?;
+                }
                 let dst = unique_file_path(raw_dst);
-                fs::rename(long_path(&src), long_path(&dst)).or_else(|_| {
-                    fs::copy(long_path(&src), long_path(&dst))?;
-                    let _ = fs::remove_file(long_path(&src));
-                    Ok::<(), io::Error>(())
-                })?;
+                fs::rename(long_path(&src), long_path(&dst))
+                    .or_else(|_| copy_without_following_dest_symlink(&src, &dst))?;
                 created.push(dst.to_string_lossy().into_owned());
             }
         }
@@ -1007,10 +1145,9 @@ fn extract_zip_to_stage(
     for i in 0..archive.len() {
         check_cancel(cancel)?;
         let member_opt = job.members.iter().find(|m| m.entry_index == i);
-        if member_opt
-            .map(|m| m.raw_name_bytes.is_empty() && m.display_name.is_empty())
-            .unwrap_or(false)
-        {
+        // A decoded blank name must not fall back to the zip crate's raw-byte
+        // name. That fallback is what wrote NBSP+U+25A0 for a bare BOM.
+        if member_opt.is_some_and(|m| m.display_name.is_empty()) {
             continue;
         }
         let display_name = member_opt
@@ -1174,6 +1311,7 @@ fn extract_job_recursive(
             job.status
         )));
     }
+    let status_before = job.status.clone();
     job.status = "extracting".to_string();
     job.progress = 0;
     let (total_entries, total_bytes) = file_totals(job);
@@ -1208,9 +1346,21 @@ fn extract_job_recursive(
 
     let fail_stage = |job: &mut ArchiveJob, err: ExtractError| -> ExtractError {
         let _ = remove_tree(&stage_dir);
-        if let ExtractError::Engine(ref msg) = err {
-            job.status = "error".to_string();
-            job.status_message = ui_error_from_engine(msg);
+        match &err {
+            ExtractError::Engine(msg) => {
+                job.status = "error".to_string();
+                job.status_message = ui_error_from_engine(msg);
+            }
+            ExtractError::Cancelled => {
+                // Same restoration as a cancel during the nested pass. An
+                // outer cancel must not leave the job in `extracting`.
+                job.status = if matches!(status_before.as_str(), "ready" | "warning") {
+                    status_before.clone()
+                } else {
+                    "ready".to_string()
+                };
+                job.progress = 0;
+            }
         }
         err
     };
@@ -1315,7 +1465,7 @@ fn extract_job_recursive(
                     .unwrap_or_else(|| PW_OUTER.to_string()),
             ));
         }
-        let extra_blocked = run_nested_pass(
+        let extra_blocked = match run_nested_pass(
             job,
             &mut created_paths,
             vault,
@@ -1325,7 +1475,23 @@ fn extract_job_recursive(
             cancel,
             &nested_clean,
             on_progress,
-        )?;
+        ) {
+            Ok(blocked) => blocked,
+            Err(ExtractError::Cancelled) => {
+                // The outer archive is already in the destination. A cancel
+                // while a nested member is unpacked has to remove that
+                // promoted archive and must not stay in `extracting`.
+                discard_promoted_outputs(&created_paths);
+                job.status = if matches!(status_before.as_str(), "ready" | "warning") {
+                    status_before
+                } else {
+                    "ready".to_string()
+                };
+                job.progress = 0;
+                return Err(ExtractError::Cancelled);
+            }
+            Err(err) => return Err(err),
+        };
         total_blocked += extra_blocked;
     }
 
@@ -1356,6 +1522,25 @@ fn extract_job_recursive(
 
 fn unpacked_nested_count(reports: &[NestedLayerReport]) -> usize {
     reports.iter().filter(|r| r.status == "done").count()
+}
+
+fn discard_promoted_outputs(paths: &[String]) {
+    let mut ordered: Vec<&String> = paths.iter().collect();
+    ordered.sort_by_key(|path| std::cmp::Reverse(Path::new(path.as_str()).components().count()));
+    for raw in ordered {
+        let path = Path::new(raw);
+        let Ok(meta) = fs::symlink_metadata(long_path_no_follow(path)) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            let _ = remove_tree(path);
+        } else if meta.is_file() {
+            let _ = fs::remove_file(long_path_no_follow(path));
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1667,4 +1852,59 @@ fn output_protection(created_paths: &[String]) -> Option<(HashSet<PathBuf>, Vec<
         exact.insert(canon);
     }
     Some((exact, dirs))
+}
+
+#[cfg(all(test, unix))]
+mod dest_symlink_copy_tests {
+    use super::copy_without_following_dest_symlink;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    fn scratch() -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("unveil_copylink_{}", crate::models::new_id("c")));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn copy_fallback_replaces_dangling_symlink_without_creating_target() {
+        let dir = scratch();
+        let src = dir.join("src.txt");
+        fs::write(&src, b"pwned").unwrap();
+        let outside = dir.join("outside.txt");
+        let link = dir.join("dangling.txt");
+        symlink(&outside, &link).unwrap();
+        copy_without_following_dest_symlink(&src, &link).unwrap();
+        assert!(
+            !outside.exists(),
+            "copy followed the dangling symlink and created {}",
+            outside.display()
+        );
+        assert!(!fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&link).unwrap(), b"pwned");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_fallback_replaces_live_symlink_without_changing_target() {
+        let dir = scratch();
+        let src = dir.join("src.txt");
+        fs::write(&src, b"pwned").unwrap();
+        let outside = dir.join("outside.txt");
+        fs::write(&outside, b"original").unwrap();
+        let link = dir.join("live.txt");
+        symlink(&outside, &link).unwrap();
+        copy_without_following_dest_symlink(&src, &link).unwrap();
+        assert_eq!(fs::read(&outside).unwrap(), b"original");
+        assert!(!fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&link).unwrap(), b"pwned");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -449,9 +449,70 @@ pub const RISKY_EXTENSIONS: &[&str] = &[
 ];
 
 pub const WINDOWS_RESERVED_STEMS: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    "COM1",
+    "COM2",
+    "COM3",
+    "COM4",
+    "COM5",
+    "COM6",
+    "COM7",
+    "COM8",
+    "COM9",
+    "LPT1",
+    "LPT2",
+    "LPT3",
+    "LPT4",
+    "LPT5",
+    "LPT6",
+    "LPT7",
+    "LPT8",
+    "LPT9",
+    // Windows also opens COM¹/²/³ and LPT¹/²/³ (U+00B9, U+00B2, U+00B3).
+    "COM\u{00B9}",
+    "COM\u{00B2}",
+    "COM\u{00B3}",
+    "LPT\u{00B9}",
+    "LPT\u{00B2}",
+    "LPT\u{00B3}",
 ];
+
+/// Spaces Windows ignores when it decides a file stem is a DOS device.
+const WINDOWS_DEVICE_SPACES: [char; 3] = [' ', '\u{00A0}', '\u{3000}'];
+
+fn trim_end_device_spaces(name: &str) -> &str {
+    let mut end = name.len();
+    while end > 0 {
+        let Some(ch) = name[..end].chars().next_back() else {
+            break;
+        };
+        if WINDOWS_DEVICE_SPACES.contains(&ch) {
+            end -= ch.len_utf8();
+            continue;
+        }
+        break;
+    }
+    &name[..end]
+}
+
+/// `CON`, `CON .txt`, `CON` plus NBSP or ideographic space, `com²`, and the other
+/// reserved stems. The stem is the text before the first dot, with those spaces
+/// removed and ASCII case folded. Callers prefix a match so the stored name is
+/// not the device.
+pub fn is_windows_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("");
+    let stem = trim_end_device_spaces(stem);
+    if stem.is_empty() {
+        return false;
+    }
+    let folded = stem.to_ascii_uppercase();
+    WINDOWS_RESERVED_STEMS
+        .iter()
+        .any(|reserved| *reserved == folded)
+}
 
 #[cfg(test)]
 mod tests {
