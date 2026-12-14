@@ -1,6 +1,6 @@
 use crate::extractor::{
-    apply_encoding_to_job, compute_destination_dir, extract_job_single, inspect_job,
-    DestinationPolicy,
+    apply_encoding_to_job, compute_destination_dir, dispose_job_sources, extract_job_single,
+    inspect_job, DestinationPolicy,
 };
 use crate::grouper::{auto_solve_job_order, group_paths_into_jobs, verify_job_part_order};
 use crate::history::HistoryStore;
@@ -11,7 +11,7 @@ use crate::models::{
 };
 use crate::sevenz::find_seven_zip;
 use crate::vault::{extract_passwords_from_text, PasswordVault};
-use crate::win32::{reveal_in_explorer, send_to_recycle_bin};
+use crate::win32::reveal_in_explorer;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
@@ -65,10 +65,11 @@ impl AppBridge {
     pub fn new(data_dir: &Path) -> Arc<Self> {
         let _ = fs::create_dir_all(data_dir);
         let settings_path = data_dir.join("settings.json");
-        let settings = fs::read_to_string(&settings_path)
+        let mut settings = fs::read_to_string(&settings_path)
             .ok()
             .and_then(|s| serde_json::from_str::<EngineSettings>(&s).ok())
             .unwrap_or_default();
+        settings.normalize();
         let vault = PasswordVault::open(&data_dir.join("vault.json"));
         let history = HistoryStore::open(&data_dir.join("history.json"));
 
@@ -85,6 +86,23 @@ impl AppBridge {
             host: Mutex::new(Arc::new(HeadlessHost)),
             watcher_hook: Mutex::new(None),
         })
+    }
+
+    /// Headless entry. Forces auto-extract off and never writes `settings.json`.
+    /// Permanent deletion is on only when `delete_source` is passed explicitly.
+    pub fn new_headless(data_dir: &Path, delete_source: bool) -> Arc<Self> {
+        let bridge = Self::new(data_dir);
+        {
+            let mut st = bridge.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.settings.auto_extract_safe = false;
+            if delete_source {
+                st.settings.delete_sources_permanently = true;
+                st.settings.recycle_sources = false;
+            } else {
+                st.settings.delete_sources_permanently = false;
+            }
+        }
+        bridge
     }
 
     pub fn set_host(&self, host: Arc<dyn UiHost>) {
@@ -454,8 +472,9 @@ impl AppBridge {
         }
 
         for jid in job_ids {
-            let (mut job, settings_snap) = {
+            let (mut job, settings_snap, data_dir) = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let data_dir = st.settings_path.parent().map(Path::to_path_buf);
                 let Some(j) = st.jobs.iter_mut().find(|j| j.job_id == *jid) else {
                     continue;
                 };
@@ -464,7 +483,7 @@ impl AppBridge {
                 }
                 j.status = "extracting".to_string();
                 j.progress = 2;
-                (j.clone(), st.settings.clone())
+                (j.clone(), st.settings.clone(), data_dir)
             };
 
             let host = self.host();
@@ -499,19 +518,29 @@ impl AppBridge {
                 },
             );
 
+            let prepared = match res {
+                Ok((final_dir, created_paths, blocked)) => {
+                    let outcome = dispose_job_sources(
+                        &job,
+                        settings_snap.source_disposal(),
+                        &final_dir,
+                        &created_paths,
+                        blocked,
+                        data_dir.as_deref(),
+                    );
+                    Ok((final_dir, created_paths, blocked, outcome))
+                }
+                Err(err) => Err(err),
+            };
+
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             for secret in vault_snap.take_recorded_hits() {
                 st.vault.record_hit(&secret);
             }
-            match res {
-                Ok((final_dir, created_paths, blocked)) => {
+            match prepared {
+                Ok((final_dir, created_paths, blocked, outcome)) => {
                     let src_paths: Vec<PathBuf> =
                         job.parts.iter().map(|p| p.path.clone()).collect();
-                    let recycled = if settings_snap.recycle_sources {
-                        send_to_recycle_bin(&src_paths)
-                    } else {
-                        false
-                    };
                     let motw_kept = settings_snap.preserve_motw
                         && job.parts.iter().any(|p| p.motw_raw.is_some());
                     let pw_label = job.matched_password_label.clone().unwrap_or_default();
@@ -532,7 +561,8 @@ impl AppBridge {
                         job.nested_reports.clone(),
                         blocked,
                         motw_kept,
-                        recycled,
+                        outcome.recycled,
+                        outcome.any_deleted,
                         "verified",
                     );
                     if let Some(slot) = st.jobs.iter_mut().find(|j| j.job_id == *jid) {
@@ -671,8 +701,32 @@ impl AppBridge {
             {
                 s.cleanup_intermediate_nested = v;
             }
-            if let Some(v) = patch.get("recycle_sources").and_then(Value::as_bool) {
-                s.recycle_sources = v;
+            let recycle_patch = patch.get("recycle_sources").and_then(Value::as_bool);
+            let delete_patch = patch
+                .get("delete_sources_permanently")
+                .and_then(Value::as_bool);
+            match (recycle_patch, delete_patch) {
+                (Some(true), Some(true)) => {
+                    s.recycle_sources = true;
+                    s.delete_sources_permanently = false;
+                }
+                (Some(r), Some(d)) => {
+                    s.recycle_sources = r;
+                    s.delete_sources_permanently = d;
+                }
+                (Some(r), None) => {
+                    s.recycle_sources = r;
+                    if r {
+                        s.delete_sources_permanently = false;
+                    }
+                }
+                (None, Some(d)) => {
+                    s.delete_sources_permanently = d;
+                    if d {
+                        s.recycle_sources = false;
+                    }
+                }
+                (None, None) => {}
             }
             if let Some(v) = patch.get("max_polyglot_scan_mb").and_then(Value::as_u64) {
                 s.max_polyglot_scan_mb = v.clamp(1, 64);
@@ -701,6 +755,7 @@ impl AppBridge {
             if let Some(v) = patch.get("seven_zip_path").and_then(Value::as_str) {
                 s.seven_zip_path = v.to_string();
             }
+            s.normalize();
             let new_watch = (s.watch_enabled, s.watch_dir.clone(), s.watch_debounce_sec);
             let theme_changed = (s.theme != old_theme).then(|| s.theme == "dark");
             let reinspect = [
@@ -1025,6 +1080,7 @@ impl AppBridge {
                 let id = arg_str(0);
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let (ok, removed, rec) = st.history.undo(&id);
+                let sources_deleted = rec.as_ref().is_some_and(|r| r.sources_deleted);
                 if ok {
                     if let Some(record) = rec.as_ref() {
                         if let Some(job) = st.jobs.iter_mut().find(|j| j.job_id == record.job_id) {
@@ -1032,7 +1088,7 @@ impl AppBridge {
                             job.created_paths.clear();
                             job.nested_reports.clear();
                             job.followup_jobs.clear();
-                            if job.status == "done" {
+                            if job.status == "done" && job.parts.iter().all(|p| p.path.exists()) {
                                 job.progress = 0;
                                 job.status = if job.warning_messages.is_empty() {
                                     "ready".to_string()
@@ -1046,10 +1102,16 @@ impl AppBridge {
                     }
                 }
                 let title = rec.map(|r| r.title).unwrap_or_default();
+                let reason = if !ok && sources_deleted {
+                    Some("sources_deleted")
+                } else {
+                    None
+                };
                 Ok(json!({
                     "ok": ok,
                     "removed": removed,
                     "title": title,
+                    "reason": reason,
                     "state": Self::build_bootstrap_state(&st, false),
                 }))
             }

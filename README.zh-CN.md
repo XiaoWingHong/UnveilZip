@@ -34,7 +34,7 @@
 - **本地加密密码保险库：** 在 Windows 上通过 **DPAPI**（`CryptProtectData`）加密保存密码，并支持 **PBKDF2-HMAC-SHA256（600,000 次迭代）+ AES-256-GCM** 双层保护。自动按“来源网址／标签匹配 → 置顶 → 历史命中次数”顺序尝试。
 - **帖子密码一键提取：** 粘贴英文、简体中文或繁体中文分享帖文本（支持 `pass:`、`pwd=`、`提取码:`、`解压密码：`、`解壓密碼：`、`口令：` 等标记），在本地抓取候选密码并立即重试锁定任务。
 - **旧版 CJK 文件名恢复：** 对未设置 UTF-8 标记位的 ZIP 条目自动评分识别 Big5、GB18030、Shift_JIS、EUC-KR 或 CP437，也支持在解压前按任务手动切换。
-- **安全防护机制：** 先解压至同级暂存目录再移入目标位置；拦截路径穿越（Zip Slip）与符号链接；转义 Windows 保留设备名（`CON`、`PRN`、`NUL`、`COM1`–`COM9` 等）；高亮可执行文件与脚本；拦截止异常膨胀率（压缩炸弹）；保留 NTFS 下载来源标记（`Zone.Identifier`）；可选在成功后将源文件移入回收站。
+- **安全防护机制：** 先解压至同级暂存目录再移入目标位置；拦截路径穿越（Zip Slip）与符号链接；转义 Windows 保留设备名（`CON`、`PRN`、`NUL`、`COM1`–`COM9` 等）；高亮可执行文件与脚本；拦截止异常膨胀率（压缩炸弹）；保留 NTFS 下载来源标记（`Zone.Identifier`）；可选在成功后将源文件移入回收站，或在解压成功后永久删除原压缩包（默认关闭，与移至回收站互斥）。
 - **可撤销的解压历史：** 精确记录每次写入的文件路径，撤销时仅删除本次生成的文件，绝不影响原有内容。
 - **轻量原生可执行文件：** 单个约 3.25 MiB 的静态 CRT Windows x64 `.exe`，由 Rust（`tao` + `wry`）构建，使用系统内置 Edge WebView2 渲染离线 Fluent 界面（支持浅色／深色主题并同步原生标题栏）。无需 Python 与 VC++ 运行库，零联网遥测。
 
@@ -91,6 +91,7 @@ powershell -ExecutionPolicy Bypass -File .\installer\unregister_context_menu.ps1
 ```powershell
 .\UnveilZip.exe --inspect-only .\file1.mp4 .\file2.jpg
 .\UnveilZip.exe --extract -o D:\Unpacked -p secret123 --save-password .\disguised.mp4
+.\UnveilZip.exe --extract --delete-source .\disguised.mp4
 .\UnveilZip.exe --action extract-here .\archive.zip
 ```
 

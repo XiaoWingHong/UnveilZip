@@ -34,8 +34,9 @@ fn run_headless(
     passwords: &[String],
     save_password: bool,
     output: Option<&std::path::Path>,
+    delete_source: bool,
 ) -> i32 {
-    let bridge = AppBridge::new(&get_app_data_dir());
+    let bridge = AppBridge::new_headless(&get_app_data_dir(), delete_source);
     let (added, _dupes) = bridge.enqueue_paths(paths, false);
     for pw in passwords {
         for jid in &added {
@@ -74,13 +75,21 @@ fn dispatch(cmd: LaunchCommand) -> i32 {
             paths,
             passwords,
             save_password,
-        } => run_headless(false, &paths, &passwords, save_password, None),
+        } => run_headless(false, &paths, &passwords, save_password, None, false),
         LaunchCommand::HeadlessExtract {
             paths,
             passwords,
             save_password,
             output,
-        } => run_headless(true, &paths, &passwords, save_password, output.as_deref()),
+            delete_source,
+        } => run_headless(
+            true,
+            &paths,
+            &passwords,
+            save_password,
+            output.as_deref(),
+            delete_source,
+        ),
         LaunchCommand::OpenGui { paths } => open_gui(paths),
         LaunchCommand::ShellAction { action, paths } => shell_job::launch(action, paths),
     }

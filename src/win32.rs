@@ -49,6 +49,45 @@ pub fn long_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Absolute extended path that never calls `canonicalize`, so symlinks stay symlinks.
+#[cfg(windows)]
+pub fn long_path_no_follow(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let s = abs.to_string_lossy().replace('/', r"\");
+    if s.len() >= 248 && !s.starts_with(r"\\?\") {
+        if let Some(rest) = s.strip_prefix(r"\\") {
+            return PathBuf::from(format!(r"\\?\UNC\{rest}"));
+        }
+        return PathBuf::from(format!(r"\\?\{s}"));
+    }
+    PathBuf::from(s)
+}
+
+#[cfg(not(windows))]
+pub fn long_path_no_follow(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+/// Unlink a regular file. Directories and symlinks are refused without being followed.
+pub fn remove_regular_file_no_follow(path: &Path) -> std::io::Result<()> {
+    let probed = long_path_no_follow(path);
+    let meta = std::fs::symlink_metadata(&probed)?;
+    let kind = meta.file_type();
+    if kind.is_dir() || kind.is_symlink() || !kind.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to remove a non-regular file",
+        ));
+    }
+    std::fs::remove_file(&probed)
+}
+
 /// Remove a stage directory. Uses the same long-path prefix as extraction.
 pub fn remove_tree(path: &Path) -> std::io::Result<()> {
     std::fs::remove_dir_all(long_path(path))

@@ -799,12 +799,13 @@
                     ${h.motw_preserved ? `<span>${esc(t("history.motwKept"))}</span>` : ""}
                     ${h.blocked_count ? `<span class="text-err">${esc(t("history.blockedSkipped", { count: h.blocked_count }))}</span>` : ""}
                     ${h.sources_recycled ? `<span>${esc(t("history.recycled"))}</span>` : ""}
+                    ${h.sources_deleted ? `<span class="text-err">${esc(t("history.deleted"))}</span>` : ""}
                   </div>
                 </div>
                 <div class="row">
                   <button type="button" data-open-path="${esc(h.output_dir)}" class="btn btn-secondary btn-xs" ${h.status === "undone" ? "disabled" : ""}>${esc(t("btn.openFolder"))}</button>
                   <button type="button" data-copy-path="${esc(h.output_dir)}" class="btn btn-secondary btn-xs">${esc(t("btn.copyPath"))}</button>
-                  <button type="button" data-undo="${h.record_id}" class="btn btn-secondary btn-xs" ${h.status === "undone" ? "disabled" : ""}>${esc(t("btn.undoExtract"))}</button>
+                  <button type="button" data-undo="${h.record_id}" class="btn btn-secondary btn-xs" ${h.sources_deleted ? `title="${esc(t("history.undoUnavailableDeleted"))}"` : ""} ${h.status === "undone" || h.sources_deleted ? "disabled" : ""}>${esc(t("btn.undoExtract"))}</button>
                 </div>
               </div>
             </div>
@@ -819,7 +820,7 @@
       `;
     }
 
-    function sw(key, title, desc) {
+    function sw(key, title, desc, danger = false) {
       const on = Boolean(ui.boot.settings[key]);
       return `
         <div class="settings-row">
@@ -827,7 +828,7 @@
             <div class="settings-title">${esc(title)}</div>
             <div class="settings-desc">${esc(desc)}</div>
           </div>
-          <button type="button" role="switch" aria-checked="${on}" data-sw="${key}" class="switch ${on ? "on" : ""}">
+          <button type="button" role="switch" aria-checked="${on}" data-sw="${key}" class="switch${danger ? " switch-danger" : ""}${on ? " on" : ""}">
             <span class="switch-thumb"></span>
           </button>
         </div>
@@ -886,6 +887,7 @@
             ${sw("cleanup_intermediate_nested", t("settings.cleanupNested"), t("settings.cleanupNestedDesc"))}
             ${sw("auto_extract_safe", t("settings.autoExtract"), t("settings.autoExtractDesc"))}
             ${sw("recycle_sources", t("settings.recycleSources"), t("settings.recycleSourcesDesc"))}
+            ${sw("delete_sources_permanently", t("settings.deleteSources"), t("settings.deleteSourcesDesc"), true)}
             ${sw("watch_enabled", t("settings.watchEnabled"), t("settings.watchEnabledDesc"))}
             ${s.watch_enabled ? `
               <div class="settings-row">
@@ -1133,6 +1135,7 @@
         const res = await api().undo_history(b.dataset.undo);
         await useState(res.state);
         if (res.ok) toast(t("toast.undone", { title: res.title }));
+        else if (res.reason === "sources_deleted") toast(t("toast.undoUnavailableDeleted"), "warn");
       }));
 
       // Settings

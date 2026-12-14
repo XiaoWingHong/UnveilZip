@@ -24,6 +24,7 @@ pub struct EngineSettings {
     pub max_nested_depth: u32,
     pub cleanup_intermediate_nested: bool,
     pub recycle_sources: bool,
+    pub delete_sources_permanently: bool,
     pub max_polyglot_scan_mb: u64,
     pub block_zip_slip: bool,
     pub warn_executables: bool,
@@ -51,6 +52,7 @@ impl Default for EngineSettings {
             max_nested_depth: 5,
             cleanup_intermediate_nested: true,
             recycle_sources: false,
+            delete_sources_permanently: false,
             max_polyglot_scan_mb: 8,
             block_zip_slip: true,
             warn_executables: true,
@@ -67,7 +69,38 @@ impl Default for EngineSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceDisposal {
+    Keep,
+    Recycle,
+    DeletePermanently,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SourceDisposalOutcome {
+    pub recycled: bool,
+    pub all_deleted: bool,
+    pub any_deleted: bool,
+}
+
 impl EngineSettings {
+    /// Recycle Bin wins when both disposal flags are set, because it is reversible.
+    pub fn normalize(&mut self) {
+        if self.recycle_sources && self.delete_sources_permanently {
+            self.delete_sources_permanently = false;
+        }
+    }
+
+    pub fn source_disposal(&self) -> SourceDisposal {
+        if self.recycle_sources {
+            SourceDisposal::Recycle
+        } else if self.delete_sources_permanently {
+            SourceDisposal::DeletePermanently
+        } else {
+            SourceDisposal::Keep
+        }
+    }
+
     pub fn max_polyglot_scan_bytes(&self) -> u64 {
         self.max_polyglot_scan_mb.max(1) * 1024 * 1024
     }
@@ -331,6 +364,8 @@ pub struct HistoryRecord {
     pub blocked_count: usize,
     pub motw_preserved: bool,
     pub sources_recycled: bool,
+    #[serde(default)]
+    pub sources_deleted: bool,
     pub status: String,
     pub created_utc: String,
 }

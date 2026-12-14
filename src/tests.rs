@@ -1,17 +1,19 @@
 use crate::bridge::{AppBridge, UiHost};
 use crate::detector::parse_7z_start_header;
 use crate::extractor::{
-    apply_encoding_to_job, clean_output_stem, detect_legacy_encoding, extract_job_single,
-    inspect_job, DestinationPolicy,
+    apply_encoding_to_job, clean_output_stem, detect_legacy_encoding, dispose_job_sources,
+    extract_job_single, inspect_job, DestinationPolicy,
 };
 use crate::grouper::group_paths_into_jobs;
 use crate::i18n::{locale_from_lcid, normalize_locale, t, translations};
 use crate::models::ExtractError;
 use crate::models::{
-    has_legacy_encoding, new_id, ArchiveJob, ArchiveMember, EngineSettings, UiMessage,
+    has_legacy_encoding, new_id, ArchiveJob, ArchiveMember, EngineSettings, FileProbe,
+    SourceDisposal, UiMessage,
 };
 use crate::sevenz::sanitize_member_relpath;
 use crate::vault::{extract_passwords_from_text, PasswordVault};
+use crate::win32::{long_path_no_follow, remove_regular_file_no_follow};
 use encoding_rs::BIG5;
 use rand::{RngCore, SeedableRng};
 use serde_json::Value;
@@ -1774,4 +1776,695 @@ fn extract_cancel_leaves_no_destination_files_or_stage_dirs() {
     assert!(!work.join("blob.bin").exists());
     assert_no_stage_dirs(&tmp.path);
     assert_no_stage_dirs(&work);
+}
+
+fn disposal_probe(path: PathBuf) -> FileProbe {
+    FileProbe {
+        path,
+        size: 4,
+        claimed_ext: ".zip".into(),
+        mtime: 0.0,
+        quick_hash: "x".into(),
+        cover_format: None,
+        detected_format: Some("zip".into()),
+        archive_offset: 0,
+        is_polyglot: false,
+        missing_pk_prefix: false,
+        has_zip_eocd: true,
+        eocd_file_offset: None,
+        eocd_cd_size: None,
+        eocd_cd_offset: None,
+        eocd_disk_number: 0,
+        eocd_cd_start_disk: 0,
+        seven_zip_expected_total: None,
+        rar_is_volume: false,
+        rar_volume_number: None,
+        host_url: None,
+        motw_raw: None,
+    }
+}
+
+fn disposal_job(paths: Vec<PathBuf>, output: &Path, created: &[PathBuf]) -> ArchiveJob {
+    let mut job = bare_job(bare_member("note.txt"));
+    job.parts = paths.into_iter().map(disposal_probe).collect();
+    job.status = "done".to_string();
+    job.output_dir = Some(output.to_string_lossy().into_owned());
+    job.depth = 0;
+    job.created_paths = created
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    job
+}
+
+fn dispose_permanent(
+    job: &ArchiveJob,
+    final_dir: &Path,
+    created: &[PathBuf],
+    blocked: usize,
+    app_data: &Path,
+) -> crate::models::SourceDisposalOutcome {
+    let created_paths: Vec<String> = created
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    dispose_job_sources(
+        job,
+        SourceDisposal::DeletePermanently,
+        final_dir,
+        &created_paths,
+        blocked,
+        Some(app_data),
+    )
+}
+
+fn write_delete_flag(data: &Path, delete: bool) {
+    fs::create_dir_all(data).unwrap();
+    let settings = EngineSettings {
+        delete_sources_permanently: delete,
+        recycle_sources: false,
+        extract_nested: false,
+        ..EngineSettings::default()
+    };
+    fs::write(
+        data.join("settings.json"),
+        serde_json::to_vec_pretty(&settings).unwrap(),
+    )
+    .unwrap();
+}
+
+fn contains_file(dir: &Path, name: &str) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if path.is_file() && entry.file_name() == name {
+            return true;
+        }
+        if path.is_dir() && contains_file(&path, name) {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn test_35_delete_sources_settings_mutual_exclusion_and_default() {
+    let defaults = EngineSettings::default();
+    assert!(!defaults.delete_sources_permanently);
+    assert!(!defaults.recycle_sources);
+    assert_eq!(defaults.source_disposal(), SourceDisposal::Keep);
+
+    let tmp = TempDir::new("disp_set");
+    let data = tmp.join("data");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(
+        data.join("settings.json"),
+        r#"{"recycle_sources":true,"delete_sources_permanently":true}"#,
+    )
+    .unwrap();
+    let bridge = AppBridge::new(&data);
+    let st = bridge.get_bootstrap_state(false);
+    assert_eq!(st["settings"]["recycle_sources"], true);
+    assert_eq!(st["settings"]["delete_sources_permanently"], false);
+    assert_eq!(
+        st["settings"]["delete_sources_permanently"], false,
+        "load normalizes a hand-edited conflict"
+    );
+
+    let data2 = tmp.join("data2");
+    let bridge = AppBridge::new(&data2);
+    let st = bridge.get_bootstrap_state(false);
+    assert_eq!(st["settings"]["delete_sources_permanently"], false);
+    assert_eq!(st["settings"]["recycle_sources"], false);
+
+    let mut patch = serde_json::Map::new();
+    patch.insert("delete_sources_permanently".into(), Value::Bool(true));
+    let res = bridge.update_settings(&patch);
+    assert_eq!(res["state"]["settings"]["delete_sources_permanently"], true);
+    assert_eq!(res["state"]["settings"]["recycle_sources"], false);
+
+    patch.clear();
+    patch.insert("recycle_sources".into(), Value::Bool(true));
+    let res = bridge.update_settings(&patch);
+    assert_eq!(res["state"]["settings"]["recycle_sources"], true);
+    assert_eq!(
+        res["state"]["settings"]["delete_sources_permanently"],
+        false
+    );
+
+    patch.clear();
+    patch.insert("delete_sources_permanently".into(), Value::Bool(true));
+    patch.insert("recycle_sources".into(), Value::Bool(true));
+    let res = bridge.update_settings(&patch);
+    assert_eq!(res["state"]["settings"]["recycle_sources"], true);
+    assert_eq!(
+        res["state"]["settings"]["delete_sources_permanently"],
+        false
+    );
+    let saved: EngineSettings =
+        serde_json::from_slice(&fs::read(data2.join("settings.json")).unwrap()).unwrap();
+    assert!(saved.recycle_sources);
+    assert!(!saved.delete_sources_permanently);
+
+    patch.clear();
+    patch.insert("recycle_sources".into(), Value::Bool(false));
+    patch.insert("delete_sources_permanently".into(), Value::Bool(true));
+    let res = bridge.update_settings(&patch);
+    assert_eq!(res["state"]["settings"]["recycle_sources"], false);
+    assert_eq!(res["state"]["settings"]["delete_sources_permanently"], true);
+}
+
+#[test]
+fn test_36_delete_sources_permanently_single_split_and_flag_off() {
+    let tmp = TempDir::new("del36");
+    let data = tmp.join("data");
+    write_delete_flag(&data, true);
+    let zip_bytes = make_zip_bytes(&[("note.txt", b"hello split")], None, true);
+    let single = tmp.join("single.zip");
+    fs::write(&single, &zip_bytes).unwrap();
+    let bridge = AppBridge::new(&data);
+    let (ids, _) = bridge.enqueue_paths(std::slice::from_ref(&single), false);
+    let out = tmp.join("out");
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out));
+    assert_eq!(ok, 1, "{errs:?}");
+    assert!(!single.exists());
+    assert_eq!(
+        fs::read(out.join("single").join("note.txt")).unwrap(),
+        b"hello split"
+    );
+    let st = bridge.get_bootstrap_state(false);
+    assert_eq!(st["history"][0]["sources_deleted"], true);
+    assert_eq!(st["history"][0]["sources_recycled"], false);
+    let rec_id = st["history"][0]["record_id"].as_str().unwrap().to_string();
+    let undone = bridge
+        .dispatch("undo_history", vec![Value::String(rec_id)])
+        .unwrap();
+    assert_eq!(undone["ok"], false);
+    assert_eq!(undone["reason"], "sources_deleted");
+    assert_eq!(undone["removed"], 0);
+    assert_eq!(
+        fs::read(out.join("single").join("note.txt")).unwrap(),
+        b"hello split"
+    );
+    assert_eq!(undone["state"]["jobs"][0]["status"], "done");
+
+    let mid = zip_bytes.len() / 2;
+    let head = tmp.join("clip.part1.bin");
+    let tail = tmp.join("clip.part2.bin");
+    fs::write(&head, &zip_bytes[..mid]).unwrap();
+    fs::write(&tail, &zip_bytes[mid..]).unwrap();
+    let (ids, _) = bridge.enqueue_paths(&[head.clone(), tail.clone()], false);
+    let split_out = tmp.join("split_out");
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&split_out));
+    assert_eq!(ok, 1, "{errs:?}");
+    assert!(!head.exists());
+    assert!(!tail.exists());
+    assert!(contains_file(&split_out, "note.txt"));
+
+    let data_off = tmp.join("data_off");
+    write_delete_flag(&data_off, false);
+    let kept = tmp.join("kept.zip");
+    fs::write(&kept, &zip_bytes).unwrap();
+    let bridge = AppBridge::new(&data_off);
+    let (ids, _) = bridge.enqueue_paths(std::slice::from_ref(&kept), false);
+    let off_out = tmp.join("off_out");
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&off_out));
+    assert_eq!(ok, 1, "{errs:?}");
+    assert!(kept.exists());
+    assert!(contains_file(&off_out, "note.txt"));
+    let st = bridge.get_bootstrap_state(false);
+    assert_eq!(st["history"][0]["sources_deleted"], false);
+    let rec_id = st["history"][0]["record_id"].as_str().unwrap().to_string();
+    let undone = bridge
+        .dispatch("undo_history", vec![Value::String(rec_id)])
+        .unwrap();
+    assert_eq!(undone["ok"], true);
+    assert!(undone["reason"].is_null());
+}
+
+#[test]
+fn test_37_delete_sources_permanently_untouched_on_extract_failure() {
+    let tmp = TempDir::new("del37");
+    let data = tmp.join("data");
+    write_delete_flag(&data, true);
+    let mut bytes = make_zip_bytes(&[("ok.txt", b"hello world intact")], None, true);
+    if let Some(i) = bytes.windows(5).position(|w| w == b"hello") {
+        bytes[i] = b'X';
+    }
+    let broken = tmp.join("broken.zip");
+    fs::write(&broken, &bytes).unwrap();
+    let bridge = AppBridge::new(&data);
+    let (ids, _) = bridge.enqueue_paths(std::slice::from_ref(&broken), false);
+    let out = tmp.join("out");
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out));
+    assert_eq!(ok, 0);
+    assert!(!errs.is_empty());
+    assert!(broken.exists());
+    assert!(bridge.get_bootstrap_state(false)["history"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let locked = tmp.join("locked.zip");
+    fs::write(
+        &locked,
+        make_zip_bytes(&[("secret.txt", b"nope")], Some("right"), true),
+    )
+    .unwrap();
+    let (ids, _) = bridge.enqueue_paths(std::slice::from_ref(&locked), false);
+    let (ok, _, _) = bridge.extract_jobs_sync(&ids, Some(&out));
+    assert_eq!(ok, 0);
+    assert!(locked.exists());
+    assert_eq!(
+        bridge.get_bootstrap_state(false)["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["title"] == "locked.zip")
+            .unwrap()["status"],
+        "locked"
+    );
+}
+
+#[test]
+fn test_38_delete_sources_permanently_safety_guards_dir_symlink_and_exe() {
+    let tmp = TempDir::new("del38");
+    let data = tmp.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let final_dir = tmp.join("final");
+    fs::create_dir_all(&final_dir).unwrap();
+    let created = final_dir.join("note.txt");
+    fs::write(&created, b"out").unwrap();
+
+    let missing = tmp.join("does-not-exist.bin");
+    assert_eq!(long_path_no_follow(&missing), missing);
+
+    let sibling = tmp.join("notes.zip");
+    fs::write(&sibling, b"zip").unwrap();
+    let job = disposal_job(
+        vec![sibling.clone()],
+        &tmp.path,
+        std::slice::from_ref(&created),
+    );
+    let outcome = dispose_permanent(&job, &tmp.path, std::slice::from_ref(&created), 0, &data);
+    assert!(outcome.all_deleted, "{outcome:?}");
+    assert!(outcome.any_deleted);
+    assert!(
+        !sibling.exists(),
+        "pre-existing final dir must not block deletion"
+    );
+    assert_eq!(fs::read(&created).unwrap(), b"out");
+
+    let nested_src = final_dir.join("inner.zip");
+    fs::write(&nested_src, b"inner").unwrap();
+    let job = disposal_job(
+        vec![nested_src.clone()],
+        &final_dir,
+        &[final_dir.clone(), created.clone()],
+    );
+    let outcome = dispose_permanent(
+        &job,
+        &final_dir,
+        &[final_dir.clone(), created.clone()],
+        0,
+        &data,
+    );
+    assert!(!outcome.any_deleted);
+    assert!(
+        nested_src.exists(),
+        "source inside a created directory stays"
+    );
+
+    let same = created.clone();
+    let job = disposal_job(
+        vec![same.clone()],
+        &final_dir,
+        std::slice::from_ref(&created),
+    );
+    let outcome = dispose_permanent(&job, &final_dir, std::slice::from_ref(&created), 0, &data);
+    assert!(!outcome.any_deleted);
+    assert!(same.exists(), "a created path is not a source to delete");
+
+    let dir_part = tmp.join("dropped");
+    fs::create_dir_all(&dir_part).unwrap();
+    let job = disposal_job(
+        vec![dir_part.clone()],
+        &final_dir,
+        std::slice::from_ref(&created),
+    );
+    let outcome = dispose_permanent(&job, &final_dir, std::slice::from_ref(&created), 0, &data);
+    assert!(!outcome.any_deleted);
+    assert!(dir_part.is_dir());
+
+    let file_and_dir = tmp.join("with-dir.bin");
+    fs::write(&file_and_dir, b"a").unwrap();
+    let job = disposal_job(
+        vec![file_and_dir.clone(), dir_part.clone()],
+        &final_dir,
+        std::slice::from_ref(&created),
+    );
+    let outcome = dispose_permanent(&job, &final_dir, std::slice::from_ref(&created), 0, &data);
+    assert!(!outcome.any_deleted);
+    assert!(file_and_dir.exists(), "one bad part blocks every unlink");
+
+    let deep = tmp.join("nested-src.bin");
+    fs::write(&deep, b"deep").unwrap();
+    let mut job = disposal_job(
+        vec![deep.clone()],
+        &final_dir,
+        std::slice::from_ref(&created),
+    );
+    job.depth = 2;
+    let outcome = dispose_permanent(&job, &final_dir, std::slice::from_ref(&created), 0, &data);
+    assert!(!outcome.any_deleted);
+    assert!(deep.exists());
+
+    let not_done = tmp.join("extracting.bin");
+    fs::write(&not_done, b"busy").unwrap();
+    let mut job = disposal_job(
+        vec![not_done.clone()],
+        &final_dir,
+        std::slice::from_ref(&created),
+    );
+    job.status = "extracting".to_string();
+    let outcome = dispose_permanent(&job, &final_dir, std::slice::from_ref(&created), 0, &data);
+    assert!(!outcome.any_deleted);
+    assert!(not_done.exists());
+
+    let no_out = tmp.join("no-out.bin");
+    fs::write(&no_out, b"x").unwrap();
+    let mut job = disposal_job(
+        vec![no_out.clone()],
+        &final_dir,
+        std::slice::from_ref(&created),
+    );
+    job.output_dir = None;
+    let outcome = dispose_permanent(&job, &final_dir, std::slice::from_ref(&created), 0, &data);
+    assert!(!outcome.any_deleted);
+    assert!(no_out.exists());
+
+    let blocked_src = tmp.join("blocked.zip");
+    fs::write(&blocked_src, b"zip").unwrap();
+    let only_dir = tmp.join("only_dir");
+    fs::create_dir_all(&only_dir).unwrap();
+    let job = disposal_job(
+        vec![blocked_src.clone()],
+        &final_dir,
+        std::slice::from_ref(&only_dir),
+    );
+    let outcome = dispose_permanent(&job, &final_dir, std::slice::from_ref(&only_dir), 3, &data);
+    assert!(!outcome.any_deleted);
+    assert!(
+        blocked_src.exists(),
+        "all-blocked archives stay for inspection"
+    );
+
+    let exe = std::env::current_exe().unwrap();
+    assert!(exe.is_file());
+    let scratch = tmp.join("before-exe.bin");
+    fs::write(&scratch, b"safe").unwrap();
+    let job = disposal_job(
+        vec![scratch.clone(), exe.clone()],
+        &final_dir,
+        std::slice::from_ref(&created),
+    );
+    let outcome = dispose_permanent(&job, &final_dir, std::slice::from_ref(&created), 0, &data);
+    assert!(!outcome.any_deleted);
+    assert!(scratch.exists());
+    assert!(exe.is_file(), "current_exe must not be unlinked");
+
+    let in_app = data.join("profile.zip");
+    fs::write(&in_app, b"profile").unwrap();
+    let job = disposal_job(
+        vec![in_app.clone()],
+        &final_dir,
+        std::slice::from_ref(&created),
+    );
+    let outcome = dispose_permanent(&job, &final_dir, std::slice::from_ref(&created), 0, &data);
+    assert!(!outcome.any_deleted);
+    assert!(in_app.exists(), "app-data paths are refused");
+
+    let missing_app = tmp.join("missing-app-data");
+    assert!(!missing_app.exists());
+    let orphan = tmp.join("orphan.bin");
+    fs::write(&orphan, b"orphan").unwrap();
+    let job = disposal_job(
+        vec![orphan.clone()],
+        &final_dir,
+        std::slice::from_ref(&created),
+    );
+    let outcome = dispose_permanent(
+        &job,
+        &final_dir,
+        std::slice::from_ref(&created),
+        0,
+        &missing_app,
+    );
+    assert!(outcome.all_deleted, "{outcome:?}");
+    assert!(
+        !orphan.exists(),
+        "a missing app_data_dir is not a protected root"
+    );
+
+    let parented = tmp.join("parented.bin");
+    fs::write(&parented, b"parent").unwrap();
+    let job = disposal_job(
+        vec![parented.clone()],
+        &final_dir,
+        std::slice::from_ref(&created),
+    );
+    let outcome = dispose_permanent(
+        &job,
+        &final_dir,
+        std::slice::from_ref(&created),
+        0,
+        &tmp.path,
+    );
+    assert!(!outcome.any_deleted);
+    assert!(
+        parented.exists(),
+        "an existing parent of the source refuses deletion"
+    );
+
+    let dup = tmp.join("dup.bin");
+    fs::write(&dup, b"dup").unwrap();
+    let job = disposal_job(
+        vec![dup.clone(), dup.clone()],
+        &final_dir,
+        std::slice::from_ref(&created),
+    );
+    let outcome = dispose_permanent(&job, &final_dir, std::slice::from_ref(&created), 0, &data);
+    assert!(outcome.all_deleted);
+    assert!(!dup.exists());
+
+    let gone = tmp.join("gone.bin");
+    let stay = tmp.join("stay.bin");
+    fs::write(&gone, b"g").unwrap();
+    fs::write(&stay, b"s").unwrap();
+    fs::remove_file(&gone).unwrap();
+    let job = disposal_job(
+        vec![stay.clone(), gone.clone()],
+        &final_dir,
+        std::slice::from_ref(&created),
+    );
+    let outcome = dispose_permanent(&job, &final_dir, std::slice::from_ref(&created), 0, &data);
+    assert!(!outcome.any_deleted);
+    assert!(
+        stay.exists(),
+        "a missing part aborts before the first unlink"
+    );
+
+    assert_keep_and_recycle_do_not_unlink(&tmp, &final_dir, &created);
+    let dir_err = remove_regular_file_no_follow(&dir_part).unwrap_err();
+    assert_eq!(dir_err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(dir_part.is_dir());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let target = tmp.join("link-target.bin");
+        fs::write(&target, b"target").unwrap();
+        let link = tmp.join("link.zip");
+        symlink(&target, &link).unwrap();
+        let err = remove_regular_file_no_follow(&link).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"target");
+        let regular = tmp.join("regular.bin");
+        fs::write(&regular, b"file").unwrap();
+        let link_part = tmp.join("also-link.zip");
+        symlink(&target, &link_part).unwrap();
+        let job = disposal_job(
+            vec![regular.clone(), link_part.clone()],
+            &final_dir,
+            std::slice::from_ref(&created),
+        );
+        let outcome = dispose_permanent(&job, &final_dir, std::slice::from_ref(&created), 0, &data);
+        assert!(!outcome.any_deleted);
+        assert!(regular.exists());
+        assert!(link_part
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"target");
+
+        let dir_a = tmp.join("dir_a");
+        let dir_b = tmp.join("dir_b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let first = dir_a.join("one.bin");
+        let second = dir_b.join("two.bin");
+        fs::write(&first, b"1").unwrap();
+        fs::write(&second, b"2").unwrap();
+        fs::set_permissions(&dir_b, fs::Permissions::from_mode(0o555)).unwrap();
+        let job = disposal_job(
+            vec![first.clone(), second.clone()],
+            &final_dir,
+            std::slice::from_ref(&created),
+        );
+        let outcome = dispose_permanent(&job, &final_dir, std::slice::from_ref(&created), 0, &data);
+        fs::set_permissions(&dir_b, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(outcome.any_deleted, "{outcome:?}");
+        assert!(!outcome.all_deleted, "{outcome:?}");
+        assert!(!first.exists(), "already removed files stay removed");
+        assert!(
+            second.exists(),
+            "a later OS error does not require rollback"
+        );
+    }
+}
+
+fn assert_keep_and_recycle_do_not_unlink(tmp: &TempDir, final_dir: &Path, created: &PathBuf) {
+    let keep = tmp.join("keep.zip");
+    fs::write(&keep, b"k").unwrap();
+    let job = disposal_job(vec![keep.clone()], final_dir, std::slice::from_ref(created));
+    let outcome = dispose_job_sources(
+        &job,
+        SourceDisposal::Keep,
+        final_dir,
+        &job.created_paths,
+        0,
+        None,
+    );
+    assert_eq!(outcome, crate::models::SourceDisposalOutcome::default());
+    assert!(keep.exists(), "Keep leaves the source on disk");
+
+    let recycle = tmp.join("recycle.zip");
+    fs::write(&recycle, b"r").unwrap();
+    let job = disposal_job(
+        vec![recycle.clone()],
+        final_dir,
+        std::slice::from_ref(created),
+    );
+    let outcome = dispose_job_sources(
+        &job,
+        SourceDisposal::Recycle,
+        final_dir,
+        &job.created_paths,
+        0,
+        None,
+    );
+    assert!(!outcome.any_deleted);
+    assert!(!outcome.all_deleted);
+    #[cfg(not(windows))]
+    assert!(recycle.exists(), "non-windows recycle does not unlink");
+}
+
+#[test]
+fn test_39_headless_cli_delete_source_is_ephemeral_and_explicit() {
+    let tmp = TempDir::new("del39");
+    let data = tmp.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let settings_path = data.join("settings.json");
+    let zip_bytes = make_zip_bytes(&[("note.txt", b"headless")], None, true);
+
+    let permanent_only =
+        br#"{"auto_extract_safe":true,"delete_sources_permanently":true,"recycle_sources":false}"#;
+    fs::write(&settings_path, permanent_only).unwrap();
+    let permanent_before = fs::read(&settings_path).unwrap();
+    let kept = tmp.join("kept.zip");
+    fs::write(&kept, &zip_bytes).unwrap();
+    let bridge = AppBridge::new_headless(&data, false);
+    let (ids, _) = bridge.enqueue_paths(std::slice::from_ref(&kept), false);
+    wait_until_idle(&bridge);
+    assert_eq!(fs::read(&settings_path).unwrap(), permanent_before);
+    let st = bridge.get_bootstrap_state(false);
+    assert_eq!(st["settings"]["auto_extract_safe"], false);
+    assert_eq!(st["settings"]["delete_sources_permanently"], false);
+    assert_eq!(st["settings"]["recycle_sources"], false);
+    assert_eq!(st["jobs"][0]["status"], "ready");
+    assert!(kept.exists());
+    let kept_out = tmp.join("kept_out");
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&kept_out));
+    assert_eq!(ok, 1, "{errs:?}");
+    assert!(contains_file(&kept_out, "note.txt"));
+    assert!(
+        kept.exists(),
+        "headless without --delete-source does not permanently delete when settings ask for it"
+    );
+    assert_eq!(fs::read(&settings_path).unwrap(), permanent_before);
+    assert_eq!(
+        bridge.get_bootstrap_state(false)["history"][0]["sources_deleted"],
+        false
+    );
+
+    let recycle_conflict =
+        br#"{"auto_extract_safe":true,"delete_sources_permanently":true,"recycle_sources":true}"#;
+    fs::write(&settings_path, recycle_conflict).unwrap();
+    let recycle_before = fs::read(&settings_path).unwrap();
+    let recycled = tmp.join("recycle.zip");
+    fs::write(&recycled, &zip_bytes).unwrap();
+    let bridge = AppBridge::new_headless(&data, false);
+    let (ids, _) = bridge.enqueue_paths(std::slice::from_ref(&recycled), false);
+    wait_until_idle(&bridge);
+    assert_eq!(fs::read(&settings_path).unwrap(), recycle_before);
+    let st = bridge.get_bootstrap_state(false);
+    assert_eq!(st["settings"]["auto_extract_safe"], false);
+    assert_eq!(st["settings"]["delete_sources_permanently"], false);
+    assert_eq!(st["settings"]["recycle_sources"], true);
+    assert_eq!(st["jobs"][0]["status"], "ready");
+    assert!(recycled.exists());
+    let (ok, _, _) = bridge.extract_jobs_sync(&ids, Some(&tmp.join("recycle_out")));
+    assert_eq!(ok, 1);
+    assert_eq!(fs::read(&settings_path).unwrap(), recycle_before);
+    assert_eq!(
+        bridge.get_bootstrap_state(false)["history"][0]["sources_deleted"],
+        false
+    );
+    #[cfg(not(windows))]
+    assert!(
+        recycled.exists(),
+        "non-windows recycle does not unlink the source"
+    );
+
+    let explicit = tmp.join("explicit.zip");
+    fs::write(&explicit, &zip_bytes).unwrap();
+    let bridge = AppBridge::new_headless(&data, true);
+    assert_eq!(fs::read(&settings_path).unwrap(), recycle_before);
+    let st = bridge.get_bootstrap_state(false);
+    assert_eq!(st["settings"]["auto_extract_safe"], false);
+    assert_eq!(st["settings"]["delete_sources_permanently"], true);
+    assert_eq!(st["settings"]["recycle_sources"], false);
+    let (ids, _) = bridge.enqueue_paths(std::slice::from_ref(&explicit), false);
+    wait_until_idle(&bridge);
+    assert_eq!(
+        bridge.get_bootstrap_state(false)["jobs"][0]["status"],
+        "ready",
+        "auto_extract_safe from settings.json must not run"
+    );
+    assert!(explicit.exists());
+    let out = tmp.join("explicit_out");
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out));
+    assert_eq!(ok, 1, "{errs:?}");
+    assert!(!explicit.exists());
+    assert!(contains_file(&out, "note.txt"));
+    assert_eq!(fs::read(&settings_path).unwrap(), recycle_before);
+    assert_eq!(
+        bridge.get_bootstrap_state(false)["history"][0]["sources_deleted"],
+        true
+    );
 }

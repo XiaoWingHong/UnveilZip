@@ -580,6 +580,7 @@ details.advanced > summary:focus-visible { outline: 2px solid var(--accent); out
   transition: background 140ms ease;
 }
 .switch.on { background: var(--accent); }
+.switch.switch-danger.on { background: var(--err-fg); }
 .switch-thumb {
   width: 16px;
   height: 16px;

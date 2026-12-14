@@ -1,7 +1,7 @@
 use crate::cli::ShellExtractAction;
 use crate::extractor::{
-    clean_output_stem, extract_job_single, inspect_job, job_parent_dir, resolve_destination,
-    DestinationPolicy,
+    clean_output_stem, dispose_job_sources, extract_job_single, inspect_job, job_parent_dir,
+    resolve_destination, DestinationPolicy,
 };
 use crate::grouper::group_paths_into_jobs;
 use crate::history::HistoryStore;
@@ -11,7 +11,7 @@ use crate::models::{
     ExtractProgress, ProgressGate, UiMessage, PW_ENTERED,
 };
 use crate::vault::PasswordVault;
-use crate::win32::{get_app_data_dir, send_to_recycle_bin};
+use crate::win32::get_app_data_dir;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -268,6 +268,7 @@ impl ShellJobRunner {
                     &final_dir,
                     created_paths,
                     blocked,
+                    &self.data_dir,
                 );
                 let followups = std::mem::take(&mut item.job.followup_jobs);
                 for job in followups.into_iter().rev() {
@@ -414,6 +415,7 @@ enum Step {
     Stop(i32),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_history(
     history: &mut HistoryStore,
     job: &ArchiveJob,
@@ -421,13 +423,17 @@ fn record_history(
     final_dir: &Path,
     created_paths: Vec<String>,
     blocked: usize,
+    data_dir: &Path,
 ) {
+    let outcome = dispose_job_sources(
+        job,
+        settings.source_disposal(),
+        final_dir,
+        &created_paths,
+        blocked,
+        Some(data_dir),
+    );
     let src_paths: Vec<PathBuf> = job.parts.iter().map(|p| p.path.clone()).collect();
-    let recycled = if settings.recycle_sources {
-        send_to_recycle_bin(&src_paths)
-    } else {
-        false
-    };
     let motw_kept = settings.preserve_motw && job.parts.iter().any(|p| p.motw_raw.is_some());
     history.append(
         &job.job_id,
@@ -444,7 +450,8 @@ fn record_history(
         job.nested_reports.clone(),
         blocked,
         motw_kept,
-        recycled,
+        outcome.recycled,
+        outcome.any_deleted,
         "verified",
     );
 }
@@ -476,10 +483,12 @@ fn safety_summary(job: &ArchiveJob, settings: &EngineSettings) -> UiMessage {
 }
 
 fn load_settings(data_dir: &Path) -> EngineSettings {
-    fs::read_to_string(data_dir.join("settings.json"))
+    let mut settings: EngineSettings = fs::read_to_string(data_dir.join("settings.json"))
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    settings.normalize();
+    settings
 }
 
 fn archive_label(paths: &[PathBuf]) -> String {
@@ -1220,5 +1229,154 @@ mod tests {
             }
             _ => false,
         }));
+    }
+
+    fn enable_permanent_delete(job: &ShellJobRunner) {
+        fs::write(
+            job.data_dir.join("settings.json"),
+            r#"{"delete_sources_permanently":true,"recycle_sources":false}"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn shell_delete_sources_permanently_deletes_on_success_only() {
+        let tmp = Temp::new("delok");
+        let path = tmp.join("notes.zip");
+        fs::write(&path, zip_bytes(&[("hello.txt", b"hi")], None)).unwrap();
+        let bystander = tmp.join("keep.txt");
+        fs::write(&bystander, b"stay").unwrap();
+        let job = runner(&tmp, ShellExtractAction::ExtractHere, vec![path.clone()]);
+        enable_permanent_delete(&job);
+        let mut ui = Script::new(vec![]);
+        assert_eq!(job.run(&mut ui), 0);
+        assert_eq!(fs::read_to_string(tmp.join("hello.txt")).unwrap(), "hi");
+        assert!(!path.exists(), "committed extract here deletes the source");
+        assert_eq!(fs::read(&bystander).unwrap(), b"stay");
+        assert!(tmp.path.is_dir());
+        let hist = crate::history::HistoryStore::open(&tmp.join("data").join("history.json"));
+        let row = hist.list_recent(1).into_iter().next().unwrap();
+        assert!(row.sources_deleted);
+        assert!(!row.sources_recycled);
+    }
+
+    #[test]
+    fn shell_delete_sources_permanently_preserves_source_on_failure_and_cancel() {
+        let tmp = Temp::new("delfail");
+        let mut bytes = zip_bytes(&[("ok.txt", b"hello world intact")], None);
+        if let Some(i) = bytes.windows(5).position(|w| w == b"hello") {
+            bytes[i] = b'X';
+        }
+        let broken = tmp.join("broken.zip");
+        fs::write(&broken, bytes).unwrap();
+        let job = runner(&tmp, ShellExtractAction::ExtractHere, vec![broken.clone()]);
+        enable_permanent_delete(&job);
+        let mut ui = Script::new(vec![UserDecision::Cancel]);
+        assert_eq!(job.run(&mut ui), 1);
+        assert!(broken.exists());
+        assert!(!tmp.join("ok.txt").exists());
+
+        let work = tmp.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let payload = vec![9u8; 1024 * 1024];
+        let big = work.join("big.zip");
+        fs::write(&big, zip_bytes(&[("blob.bin", &payload)], None)).unwrap();
+        let job = runner(&tmp, ShellExtractAction::ExtractHere, vec![big.clone()]);
+        enable_permanent_delete(&job);
+        let mut ui = Script::new(vec![]);
+        ui.cancel_when_running = true;
+        assert_eq!(job.run(&mut ui), 2);
+        assert!(big.exists());
+        assert!(!work.join("blob.bin").exists());
+
+        let warned = tmp.join("review.zip");
+        fs::write(&warned, zip_bytes(&[("run.exe", b"gui")], None)).unwrap();
+        let job = runner(&tmp, ShellExtractAction::ExtractHere, vec![warned.clone()]);
+        enable_permanent_delete(&job);
+        let mut ui = Script::new(vec![UserDecision::OpenInGui]);
+        assert_eq!(job.run(&mut ui), 0);
+        assert!(warned.exists());
+        assert!(!tmp.join("run.exe").exists());
+    }
+
+    #[test]
+    fn shell_delete_sources_permanently_conflicting_settings_prefers_recycle() {
+        let tmp = Temp::new("delconflict");
+        let path = tmp.join("notes.zip");
+        fs::write(&path, zip_bytes(&[("hello.txt", b"hi")], None)).unwrap();
+        let job = runner(&tmp, ShellExtractAction::ExtractHere, vec![path.clone()]);
+        fs::write(
+            job.data_dir.join("settings.json"),
+            r#"{"recycle_sources":true,"delete_sources_permanently":true}"#,
+        )
+        .unwrap();
+        let loaded = load_settings(&job.data_dir);
+        assert!(loaded.recycle_sources);
+        assert!(!loaded.delete_sources_permanently);
+        assert_eq!(
+            loaded.source_disposal(),
+            crate::models::SourceDisposal::Recycle
+        );
+        let mut ui = Script::new(vec![]);
+        assert_eq!(job.run(&mut ui), 0);
+        assert_eq!(fs::read_to_string(tmp.join("hello.txt")).unwrap(), "hi");
+        let hist = crate::history::HistoryStore::open(&tmp.join("data").join("history.json"));
+        let row = hist.list_recent(1).into_iter().next().unwrap();
+        assert!(
+            !row.sources_deleted,
+            "conflicting settings recycle instead of permanently deleting"
+        );
+        #[cfg(not(windows))]
+        assert!(
+            path.exists(),
+            "non-windows recycle leaves the source in place"
+        );
+    }
+
+    #[test]
+    fn shell_delete_sources_permanently_does_not_delete_nested_followup_or_dropped_folder() {
+        let tmp = Temp::new("delnest");
+        let folder = tmp.join("drop");
+        fs::create_dir_all(&folder).unwrap();
+        let inner = zip_bytes(&[("tool.exe", b"bin")], None);
+        let archive = folder.join("bundle.zip");
+        fs::write(&archive, zip_bytes(&[("inner.zip", &inner)], None)).unwrap();
+        let job = runner(&tmp, ShellExtractAction::ExtractHere, vec![folder.clone()]);
+        fs::write(
+            job.data_dir.join("settings.json"),
+            r#"{"delete_sources_permanently":true,"extract_nested":true,"cleanup_intermediate_nested":false,"warn_executables":true}"#,
+        )
+        .unwrap();
+        let mut ui = Script::new(vec![UserDecision::ApproveSafetyWarnings]);
+        assert_eq!(job.run(&mut ui), 0, "phases={:?}", ui.phases);
+        assert!(
+            ui.phases
+                .iter()
+                .any(|p| matches!(p, ProgressPhase::NeedsSafetyConfirm { .. })),
+            "inner executable should stay a depth>0 followup: {:?}",
+            ui.phases
+        );
+        assert!(folder.is_dir(), "dropped folders are never removed");
+        assert!(!archive.exists(), "depth-0 source is removed after commit");
+        assert!(
+            folder.join("inner.zip").is_file(),
+            "depth>0 followup must not delete the inner archive"
+        );
+        assert_eq!(
+            fs::read(folder.join("inner").join("tool.exe")).unwrap(),
+            b"bin"
+        );
+        let hist = crate::history::HistoryStore::open(&tmp.join("data").join("history.json"));
+        let rows = hist.list_recent(10);
+        assert!(
+            rows.iter()
+                .any(|row| row.title.contains("bundle") && row.sources_deleted),
+            "depth-0 disposal should record deletion: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.title.contains("inner") && !row.sources_deleted),
+            "depth>0 disposal must not record a deletion: {rows:?}"
+        );
     }
 }
