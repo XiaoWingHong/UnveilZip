@@ -17,7 +17,7 @@ use crate::win32::{long_path_no_follow, remove_regular_file_no_follow};
 use encoding_rs::BIG5;
 use rand::{RngCore, SeedableRng};
 use serde_json::Value;
-use sevenz_rust::{SevenZArchiveEntry, SevenZWriter};
+use sevenz_turbo::{ArchiveEntry, ArchiveWriter};
 use std::fs;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
@@ -71,14 +71,21 @@ fn make_zip_bytes(entries: &[(&str, &[u8])], password: Option<&str>, store: bool
 }
 
 fn make_7z_file(dst: &Path, entries: &[(&str, &[u8])]) {
-    let mut sz = SevenZWriter::create(dst).unwrap();
+    let mut sz = ArchiveWriter::create(dst).unwrap();
     for (name, data) in entries {
-        let mut entry = SevenZArchiveEntry::new();
-        entry.name = (*name).to_string();
-        entry.has_stream = !data.is_empty();
+        let directory = name.ends_with('/');
+        let mut entry = if directory {
+            ArchiveEntry::new_directory(name)
+        } else {
+            ArchiveEntry::new_file(name)
+        };
         entry.size = data.len() as u64;
-        sz.push_archive_entry(entry, Some(Cursor::new(*data)))
-            .unwrap();
+        let reader = if directory || data.is_empty() {
+            None
+        } else {
+            Some(Cursor::new(*data))
+        };
+        sz.push_archive_entry(entry, reader).unwrap();
     }
     sz.finish().unwrap();
 }
@@ -431,9 +438,14 @@ fn test_06_native_spanned_3disk_zip() {
 fn test_07_7z_start_header_and_raw_3part_split() {
     let tmp = TempDir::new("sz3");
     let sz_path = tmp.join("raw.7z");
-    let payload = b"Pure Rust 7z raw split extraction payload!".repeat(200);
+    let mut payload = b"Pure Rust 7z raw split extraction payload!".repeat(200);
     make_7z_file(&sz_path, &[("folder/hello.txt", &payload)]);
-    let raw = fs::read(&sz_path).unwrap();
+    let mut raw = fs::read(&sz_path).unwrap();
+    while !raw.len().is_multiple_of(3) {
+        payload.push(b'x');
+        make_7z_file(&sz_path, &[("folder/hello.txt", &payload)]);
+        raw = fs::read(&sz_path).unwrap();
+    }
     assert_eq!(parse_7z_start_header(&raw[..32]), Some(raw.len() as u64));
 
     let c1 = raw.len() / 3;
@@ -752,18 +764,17 @@ fn test_15_zip_bomb_ratio_guard() {
 
 #[test]
 fn test_16_encrypted_7z_builtin_aes256() {
-    use sevenz_rust::{Password, SevenZMethod, SevenZMethodConfiguration};
+    use sevenz_turbo::encoder_options::{AesEncoderOptions, Lzma2Options};
+    use sevenz_turbo::Password;
     let tmp = TempDir::new("enc7z");
     let sz_path = tmp.join("secret_clip.mp4");
-    let mut sz = SevenZWriter::create(&sz_path).unwrap();
+    let mut sz = ArchiveWriter::create(&sz_path).unwrap();
     sz.set_content_methods(vec![
-        sevenz_rust::AesEncoderOptions::new(Password::from("hk2026!")).into(),
-        SevenZMethodConfiguration::new(SevenZMethod::LZMA2),
+        AesEncoderOptions::new(Password::from("hk2026!")).into(),
+        Lzma2Options::from_level(3).into(),
     ]);
     let payload = b"Pure Rust AES-256 7z decryption verified!";
-    let mut entry = SevenZArchiveEntry::new();
-    entry.name = "memo.txt".to_string();
-    entry.has_stream = true;
+    let mut entry = ArchiveEntry::new_file("memo.txt");
     entry.size = payload.len() as u64;
     sz.push_archive_entry(entry, Some(Cursor::new(payload.as_slice())))
         .unwrap();
@@ -787,33 +798,28 @@ fn test_16_encrypted_7z_builtin_aes256() {
 
 #[test]
 fn test_16_solid_aes256_smallest_file_not_first() {
-    use sevenz_rust::{
-        AesEncoderOptions, Password, SeqReader, SevenZMethod, SevenZMethodConfiguration,
-        SourceReader,
-    };
+    use sevenz_turbo::encoder_options::{AesEncoderOptions, Lzma2Options};
+    use sevenz_turbo::{Password, SourceReader};
     let tmp = TempDir::new("solid7z");
     let sz_path = tmp.join("solid_order.7z");
-    let mut sz = SevenZWriter::create(&sz_path).unwrap();
+    let mut sz = ArchiveWriter::create(&sz_path).unwrap();
+    sz.set_encrypt_header(false);
     sz.set_content_methods(vec![
         AesEncoderOptions::new(Password::from("123")).into(),
-        SevenZMethodConfiguration::new(SevenZMethod::LZMA2),
+        Lzma2Options::from_level(3).into(),
     ]);
     let a: &[u8] = b"0123456789";
     let b: &[u8] = b"123456789";
-    let mut entry_a = SevenZArchiveEntry::new();
-    entry_a.name = "a.txt".to_string();
-    entry_a.has_stream = true;
+    let mut entry_a = ArchiveEntry::new_file("a.txt");
     entry_a.size = a.len() as u64;
-    let mut entry_b = SevenZArchiveEntry::new();
-    entry_b.name = "b.txt".to_string();
-    entry_b.has_stream = true;
+    let mut entry_b = ArchiveEntry::new_file("b.txt");
     entry_b.size = b.len() as u64;
     sz.push_archive_entries(
         vec![entry_a, entry_b],
-        SeqReader::new(vec![
+        vec![
             SourceReader::new(Cursor::new(a)),
             SourceReader::new(Cursor::new(b)),
-        ]),
+        ],
     )
     .unwrap();
     sz.finish().unwrap();
@@ -839,37 +845,28 @@ fn test_16_solid_aes256_smallest_file_not_first() {
 
 #[test]
 fn test_16_solid_aes256_zero_salt_rejects_wrong_password() {
-    use sevenz_rust::{
-        AesEncoderOptions, Password, SeqReader, SevenZMethod, SevenZMethodConfiguration,
-        SourceReader,
-    };
+    use sevenz_turbo::encoder_options::{AesEncoderOptions, Lzma2Options};
+    use sevenz_turbo::{Password, SourceReader};
     let tmp = TempDir::new("solid0");
     let sz_path = tmp.join("solid_zero.7z");
-    let mut sz = SevenZWriter::create(&sz_path).unwrap();
+    let mut sz = ArchiveWriter::create(&sz_path).unwrap();
     sz.set_encrypt_header(false);
     let mut aes = AesEncoderOptions::new(Password::from("123"));
     aes.salt = [0; 16];
     aes.iv = [0; 16];
-    sz.set_content_methods(vec![
-        aes.into(),
-        SevenZMethodConfiguration::new(SevenZMethod::LZMA2),
-    ]);
+    sz.set_content_methods(vec![aes.into(), Lzma2Options::from_level(3).into()]);
     let a: &[u8] = b"0123456789";
     let b: &[u8] = b"123456789";
-    let mut entry_a = SevenZArchiveEntry::new();
-    entry_a.name = "a.txt".to_string();
-    entry_a.has_stream = true;
+    let mut entry_a = ArchiveEntry::new_file("a.txt");
     entry_a.size = a.len() as u64;
-    let mut entry_b = SevenZArchiveEntry::new();
-    entry_b.name = "b.txt".to_string();
-    entry_b.has_stream = true;
+    let mut entry_b = ArchiveEntry::new_file("b.txt");
     entry_b.size = b.len() as u64;
     sz.push_archive_entries(
         vec![entry_a, entry_b],
-        SeqReader::new(vec![
+        vec![
             SourceReader::new(Cursor::new(a)),
             SourceReader::new(Cursor::new(b)),
-        ]),
+        ],
     )
     .unwrap();
     sz.finish().unwrap();
@@ -2467,4 +2464,566 @@ fn test_39_headless_cli_delete_source_is_ephemeral_and_explicit() {
         bridge.get_bootstrap_state(false)["history"][0]["sources_deleted"],
         true
     );
+}
+
+fn inspected_job(path: &Path, settings: &EngineSettings) -> ArchiveJob {
+    let (mut jobs, _) = group_paths_into_jobs(&[path.to_path_buf()], settings, 0, None);
+    let mut job = jobs.pop().expect("grouped job");
+    let mut vault = PasswordVault::open(&path.with_file_name("vault-unused.json"));
+    inspect_job(&mut job, &mut vault, settings, &[]);
+    job
+}
+
+#[test]
+fn test_7z_crypto_and_bzip2_backends_are_rust_native() {
+    assert_eq!(sevenz_turbo::crypto_backend(), "rustcrypto");
+    assert_eq!(sevenz_turbo::bzip2_backend(), "libbz2-rs-sys");
+}
+
+#[test]
+fn test_7z_multiblock_extract_is_byte_exact() {
+    use sevenz_turbo::EncoderMethod;
+    let tmp = TempDir::new("mb7z");
+    let path = tmp.join("blocks.7z");
+    let files: Vec<(&str, Vec<u8>)> = (0..4)
+        .map(|i| {
+            let mut data = vec![i; 256 * 1024];
+            data[0] = 0xA0 + i;
+            data[1000] = 0x5A;
+            (["a.bin", "b.bin", "c.bin", "d.bin"][i as usize], data)
+        })
+        .collect();
+    let mut sz = ArchiveWriter::create(&path).unwrap();
+    sz.set_content_methods(vec![EncoderMethod::COPY.into()]);
+    for (name, data) in &files {
+        let mut entry = ArchiveEntry::new_file(name);
+        entry.size = data.len() as u64;
+        sz.push_archive_entry(entry, Some(Cursor::new(data.as_slice())))
+            .unwrap();
+    }
+    sz.finish().unwrap();
+
+    let settings = EngineSettings::default();
+    let job = inspected_job(&path, &settings);
+    assert_eq!(job.backend, "sevenz_builtin");
+    let out = tmp.join("out");
+    let cancel = AtomicBool::new(false);
+    let mut vault = PasswordVault::open(&tmp.join("vault.json"));
+    let mut job = job;
+    let (dir, _, blocked) = extract_job_single(
+        &mut job,
+        &mut vault,
+        &settings,
+        &DestinationPolicy::FlatInDirectory(out),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(blocked, 0);
+    for (name, data) in &files {
+        assert_eq!(fs::read(dir.join(name)).unwrap(), *data);
+    }
+}
+
+#[test]
+fn test_7z_zip_slip_and_symlink_are_blocked() {
+    let tmp = TempDir::new("slip7z");
+    let path = tmp.join("slip.7z");
+    let mut sz = ArchiveWriter::create(&path).unwrap();
+    let ok = b"safe";
+    let mut kept = ArchiveEntry::new_file("ok.txt");
+    kept.size = ok.len() as u64;
+    sz.push_archive_entry(kept, Some(Cursor::new(ok.as_slice())))
+        .unwrap();
+    let evil = b"pwned";
+    let mut slip = ArchiveEntry::new_file("../evil.txt");
+    slip.size = evil.len() as u64;
+    sz.push_archive_entry(slip, Some(Cursor::new(evil.as_slice())))
+        .unwrap();
+    let link = b"elsewhere";
+    let mut symlink = ArchiveEntry::new_file("link.txt");
+    symlink.size = link.len() as u64;
+    symlink.has_windows_attributes = true;
+    symlink.windows_attributes = (0o120777 << 16) | 0x8000;
+    sz.push_archive_entry(symlink, Some(Cursor::new(link.as_slice())))
+        .unwrap();
+    let junction = b"reparse";
+    let mut reparse = ArchiveEntry::new_file("junction.txt");
+    reparse.size = junction.len() as u64;
+    reparse.has_windows_attributes = true;
+    reparse.windows_attributes = 0x400;
+    sz.push_archive_entry(reparse, Some(Cursor::new(junction.as_slice())))
+        .unwrap();
+    sz.finish().unwrap();
+
+    let settings = EngineSettings::default();
+    let mut job = inspected_job(&path, &settings);
+    assert!(job.members.iter().any(|m| m.is_zip_slip));
+    assert!(job
+        .members
+        .iter()
+        .any(|m| m.is_symlink && m.display_name == "link.txt"));
+    assert!(job
+        .members
+        .iter()
+        .any(|m| m.is_symlink && m.display_name == "junction.txt"));
+    let out = tmp.join("out");
+    fs::create_dir_all(&out).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut vault = PasswordVault::open(&tmp.join("vault.json"));
+    let (_, _, blocked) = extract_job_single(
+        &mut job,
+        &mut vault,
+        &settings,
+        &DestinationPolicy::FlatInDirectory(out.clone()),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert!(blocked >= 3, "blocked={blocked}");
+    assert_eq!(fs::read(out.join("ok.txt")).unwrap(), ok);
+    assert!(!out.join("evil.txt").exists());
+    assert!(!tmp.join("evil.txt").exists());
+    assert!(!out.join("link.txt").exists());
+    assert!(!out.join("junction.txt").exists());
+}
+
+#[test]
+fn test_7z_zip_bomb_stops_before_excess_bytes_are_kept() {
+    use crate::sevenz::{extract_7z_builtin, Builtin7zExtractFail};
+    let tmp = TempDir::new("bomb7z");
+    let path = tmp.join("bomb.7z");
+    let zeros = vec![0u8; 4 * 1024 * 1024];
+    make_7z_file(&path, &[("zeros.bin", &zeros)]);
+    let settings = EngineSettings {
+        min_ratio_check_bytes: 32 * 1024,
+        max_compression_ratio: 8.0,
+        ..EngineSettings::default()
+    };
+    let job = inspected_job(&path, &settings);
+    let stage = tmp.join("stage");
+    fs::create_dir_all(&stage).unwrap();
+    let cancel = AtomicBool::new(false);
+    let err =
+        extract_7z_builtin(&job, &stage, None, &settings, None, &cancel, &mut |_| {}).unwrap_err();
+    let Builtin7zExtractFail::Engine(msg) = err else {
+        panic!("expected engine abort, got {err:?}");
+    };
+    assert!(msg.to_ascii_lowercase().contains("ratio"), "message={msg}");
+    let mut kept = 0u64;
+    fn sum_files(dir: &Path, kept: &mut u64) {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                sum_files(&path, kept);
+            } else if let Ok(meta) = fs::metadata(&path) {
+                *kept += meta.len();
+            }
+        }
+    }
+    sum_files(&stage, &mut kept);
+    let allowed =
+        (fs::metadata(&path).unwrap().len() as f64 * settings.max_compression_ratio) as u64;
+    assert!(kept <= allowed, "kept {kept} bytes, ratio budget {allowed}");
+    assert!(kept < zeros.len() as u64);
+}
+
+#[test]
+fn test_7z_cancel_multiblock_and_solid_leaves_no_stage() {
+    use sevenz_turbo::encoder_options::Lzma2Options;
+    let tmp = TempDir::new("cancel7z");
+    let work = tmp.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let payload = vec![3u8; 2 * 1024 * 1024];
+
+    let multi = work.join("multi.7z");
+    let mut sz = ArchiveWriter::create(&multi).unwrap();
+    sz.set_content_methods(vec![Lzma2Options::from_level(5).into()]);
+    for name in ["a.bin", "b.bin", "c.bin", "d.bin"] {
+        let mut entry = ArchiveEntry::new_file(name);
+        entry.size = payload.len() as u64;
+        sz.push_archive_entry(entry, Some(Cursor::new(payload.as_slice())))
+            .unwrap();
+    }
+    sz.finish().unwrap();
+
+    let solid = work.join("solid.7z");
+    let mut sz = ArchiveWriter::create(&solid).unwrap();
+    sz.set_content_methods(vec![Lzma2Options::from_level(5).into()]);
+    let mut entry_a = ArchiveEntry::new_file("a.bin");
+    entry_a.size = payload.len() as u64;
+    let mut entry_b = ArchiveEntry::new_file("b.bin");
+    entry_b.size = payload.len() as u64;
+    sz.push_archive_entries(
+        vec![entry_a, entry_b],
+        vec![
+            sevenz_turbo::SourceReader::new(Cursor::new(payload.as_slice())),
+            sevenz_turbo::SourceReader::new(Cursor::new(payload.as_slice())),
+        ],
+    )
+    .unwrap();
+    sz.finish().unwrap();
+
+    let settings = EngineSettings {
+        extract_nested: false,
+        ..EngineSettings::default()
+    };
+    for path in [&multi, &solid] {
+        let mut job = inspected_job(path, &settings);
+        let cancel = AtomicBool::new(false);
+        let mut vault = PasswordVault::open(&tmp.join("vault.json"));
+        let started = Instant::now();
+        let err = extract_job_single(
+            &mut job,
+            &mut vault,
+            &settings,
+            &DestinationPolicy::FlatInParent,
+            &cancel,
+            |_| cancel.store(true, Ordering::Relaxed),
+        );
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "{} cancel hung",
+            path.display()
+        );
+        assert_eq!(err, Err(ExtractError::Cancelled), "{}", path.display());
+        assert_no_stage_dirs(&work);
+        assert_no_stage_dirs(&tmp.path);
+    }
+}
+
+#[test]
+fn test_7z_polyglot_offset_and_raw_split_extract() {
+    let tmp = TempDir::new("poly7z");
+    let mut payload = b"polyglot-7z-payload".to_vec();
+    let sz_path = tmp.join("inner.7z");
+    make_7z_file(&sz_path, &[("folder/note.txt", &payload)]);
+    let mut raw = fs::read(&sz_path).unwrap();
+    while !raw.len().is_multiple_of(3) {
+        payload.push(b'x');
+        make_7z_file(&sz_path, &[("folder/note.txt", &payload)]);
+        raw = fs::read(&sz_path).unwrap();
+    }
+    let mut poly =
+        b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xFF\xD9".to_vec();
+    poly.extend_from_slice(&raw);
+    let disguised = tmp.join("photo.jpg");
+    fs::write(&disguised, &poly).unwrap();
+
+    let bridge = AppBridge::new(&tmp.join("data"));
+    let (ids, _) = bridge.enqueue_paths(&[disguised], false);
+    let st = bridge.get_bootstrap_state(false);
+    assert_eq!(st["jobs"][0]["archiveFormat"], "7z");
+    assert_eq!(st["jobs"][0]["backend"], "sevenz_builtin");
+    let out = tmp.join("out");
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out.clone()));
+    assert_eq!(ok, 1, "errs={errs:?}");
+    assert_eq!(fs::read(out.join("folder/note.txt")).unwrap(), payload);
+
+    let c1 = raw.len() / 3;
+    let c2 = (raw.len() * 2) / 3;
+    let p0 = tmp.join("chunk_a.bin");
+    let p1 = tmp.join("chunk_b.bin");
+    let p2 = tmp.join("chunk_c.bin");
+    fs::write(&p0, &raw[..c1]).unwrap();
+    fs::write(&p1, &raw[c1..c2]).unwrap();
+    fs::write(&p2, &raw[c2..]).unwrap();
+    let (ids, _) = bridge.enqueue_paths(&[p1.clone(), p2.clone(), p0.clone()], false);
+    let out2 = tmp.join("out2");
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out2));
+    assert_eq!(ok, 1, "split errs={errs:?}");
+    assert_eq!(fs::read(out2.join("folder/note.txt")).unwrap(), payload);
+}
+
+#[test]
+fn test_7z_nested_archive_beside_plain_files_is_found() {
+    let tmp = TempDir::new("nestmix");
+    let inner = make_zip_bytes(&[("inside.txt", b"nested-ok")], None, true);
+    let outer = tmp.join("bundle.dat");
+    make_7z_file(
+        &outer,
+        &[
+            ("notes.txt", b"plain-note"),
+            ("random.bin", b"\x00\x01\x02not-an-archive"),
+            ("payload.dat", &inner),
+        ],
+    );
+    let bridge = AppBridge::new(&tmp.join("data"));
+    let (ids, _) = bridge.enqueue_paths(&[outer], false);
+    let out = tmp.join("out");
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out));
+    assert_eq!(ok, 1, "errs={errs:?}");
+    assert_eq!(
+        fs::read(out.join("bundle/notes.txt")).unwrap(),
+        b"plain-note"
+    );
+    assert_eq!(
+        fs::read(out.join("bundle/payload/inside.txt")).unwrap(),
+        b"nested-ok"
+    );
+}
+
+fn find_named(dir: &Path, name: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.file_name().and_then(|n| n.to_str()) == Some(name) {
+            return Some(path);
+        }
+        if path.is_dir() {
+            if let Some(found) = find_named(&path, name) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn sniff_keeps_a_rolling_tail_across_short_chunks() {
+    use crate::detector::{ExtractSniff, SEVEN_Z_SIG};
+    let mut sniff = ExtractSniff::new(1024, 64);
+    let mut bytes = vec![0u8; 3];
+    bytes.extend_from_slice(SEVEN_Z_SIG);
+    for byte in bytes {
+        sniff.push(&[byte]);
+    }
+    assert!(
+        sniff.is_candidate(),
+        "a 7z signature split into 1-byte writes was missed"
+    );
+}
+
+#[test]
+fn sniff_large_cover_is_not_proven_plain_and_plain_past_window_is() {
+    use crate::detector::{ExtractSniff, SEVEN_Z_SIG};
+    let max_scan = 64u64;
+    let mut cover = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    cover.resize(400, 1);
+    let mut sniff = ExtractSniff::new(max_scan, cover.len() as u64);
+    sniff.push(&cover);
+    assert!(
+        !sniff.proven_plain(),
+        "a cover larger than the scan window must stay a candidate"
+    );
+
+    let plain = vec![0u8; 400];
+    let mut sniff = ExtractSniff::new(max_scan, plain.len() as u64);
+    sniff.push(&plain);
+    assert!(
+        sniff.proven_plain(),
+        "a non-cover searched across probe_file's window is plain"
+    );
+
+    let mut straddling = vec![0u8; max_scan as usize - 5];
+    straddling.extend_from_slice(SEVEN_Z_SIG);
+    let mut sniff = ExtractSniff::new(max_scan, straddling.len() as u64);
+    sniff.push(&straddling);
+    assert!(
+        sniff.is_candidate(),
+        "signature ending one byte past the scan cap was missed"
+    );
+}
+
+#[test]
+fn test_7z_cancel_after_bytes_stops_multiblock_and_solid() {
+    use sevenz_turbo::encoder_options::Lzma2Options;
+    let tmp = TempDir::new("cancelmid");
+    let work = tmp.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let payload = vec![9u8; 3 * 1024 * 1024];
+
+    let multi = work.join("multi.7z");
+    let mut sz = ArchiveWriter::create(&multi).unwrap();
+    sz.set_content_methods(vec![Lzma2Options::from_level(5).into()]);
+    for name in ["a.bin", "b.bin", "c.bin"] {
+        let mut entry = ArchiveEntry::new_file(name);
+        entry.size = payload.len() as u64;
+        sz.push_archive_entry(entry, Some(Cursor::new(payload.as_slice())))
+            .unwrap();
+    }
+    sz.finish().unwrap();
+
+    let solid = work.join("solid.7z");
+    let mut sz = ArchiveWriter::create(&solid).unwrap();
+    sz.set_content_methods(vec![Lzma2Options::from_level(5).into()]);
+    let mut entry_a = ArchiveEntry::new_file("a.bin");
+    entry_a.size = payload.len() as u64;
+    let mut entry_b = ArchiveEntry::new_file("b.bin");
+    entry_b.size = payload.len() as u64;
+    sz.push_archive_entries(
+        vec![entry_a, entry_b],
+        vec![
+            sevenz_turbo::SourceReader::new(Cursor::new(payload.as_slice())),
+            sevenz_turbo::SourceReader::new(Cursor::new(payload.as_slice())),
+        ],
+    )
+    .unwrap();
+    sz.finish().unwrap();
+
+    let settings = EngineSettings {
+        extract_nested: false,
+        ..EngineSettings::default()
+    };
+    for path in [&multi, &solid] {
+        let mut job = inspected_job(path, &settings);
+        let cancel = AtomicBool::new(false);
+        let mut vault = PasswordVault::open(&tmp.join("vault.json"));
+        let started = Instant::now();
+        let err = extract_job_single(
+            &mut job,
+            &mut vault,
+            &settings,
+            &DestinationPolicy::FlatInParent,
+            &cancel,
+            |progress| {
+                if progress.written_bytes > 0 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "{} cancel spun for {:?}",
+            path.display(),
+            started.elapsed()
+        );
+        assert_eq!(err, Err(ExtractError::Cancelled), "{}", path.display());
+        assert_no_stage_dirs(&work);
+        assert_no_stage_dirs(&tmp.path);
+        assert!(!work.join("a.bin").exists(), "{}", path.display());
+        assert!(!work.join("b.bin").exists(), "{}", path.display());
+    }
+}
+
+#[test]
+fn test_7z_multiblock_zip_bomb_does_not_write_later_blocks() {
+    use crate::sevenz::{extract_7z_builtin, Builtin7zExtractFail};
+    let tmp = TempDir::new("bombblocks");
+    let path = tmp.join("bomb.7z");
+    let zeros = vec![0u8; 1024 * 1024];
+    let mut sz = ArchiveWriter::create(&path).unwrap();
+    for name in ["a.bin", "b.bin", "c.bin", "d.bin"] {
+        let mut entry = ArchiveEntry::new_file(name);
+        entry.size = zeros.len() as u64;
+        sz.push_archive_entry(entry, Some(Cursor::new(zeros.as_slice())))
+            .unwrap();
+    }
+    sz.finish().unwrap();
+
+    let settings = EngineSettings {
+        min_ratio_check_bytes: 32 * 1024,
+        max_compression_ratio: 4.0,
+        extract_nested: false,
+        ..EngineSettings::default()
+    };
+    let job = inspected_job(&path, &settings);
+    assert!(
+        job.members.len() >= 4,
+        "expected one member per block, got {}",
+        job.members.len()
+    );
+    let stage = tmp.join("stage");
+    fs::create_dir_all(&stage).unwrap();
+    let cancel = AtomicBool::new(false);
+    let err =
+        extract_7z_builtin(&job, &stage, None, &settings, None, &cancel, &mut |_| {}).unwrap_err();
+    let Builtin7zExtractFail::Engine(msg) = err else {
+        panic!("expected ratio abort, got {err:?}");
+    };
+    assert!(msg.to_ascii_lowercase().contains("ratio"), "message={msg}");
+    assert!(
+        stage.join("a.bin").exists(),
+        "the block that tripped the guard should exist"
+    );
+    for name in ["b.bin", "c.bin", "d.bin"] {
+        assert!(
+            !stage.join(name).exists(),
+            "{name} was written after the zip-bomb guard tripped"
+        );
+    }
+}
+
+#[test]
+fn test_7z_nested_past_scan_window_and_duplicate_path_are_unpacked() {
+    let tmp = TempDir::new("nestwin");
+    let scan_mb = 1u64;
+    let scan = (scan_mb * 1024 * 1024) as usize;
+    let inner = tmp.join("inner.7z");
+    make_7z_file(&inner, &[("inside.txt", b"past-window")]);
+    let inner_bytes = fs::read(&inner).unwrap();
+
+    let mut png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    let pad = scan + 64 * 1024;
+    png.extend_from_slice(&(pad as u32).to_be_bytes());
+    png.extend_from_slice(b"IDAT");
+    png.resize(png.len() + pad, 0);
+    png.extend_from_slice(&[0, 0, 0, 0]);
+    png.extend_from_slice(&0u32.to_be_bytes());
+    png.extend_from_slice(b"IEND");
+    png.extend_from_slice(&[0, 0, 0, 0]);
+    png.extend_from_slice(&inner_bytes);
+    let cover = tmp.join("cover.7z");
+    make_7z_file(&cover, &[("photo.png", &png)]);
+
+    let mut plain = vec![0u8; scan - 5];
+    plain.extend_from_slice(&inner_bytes);
+    let past = tmp.join("past.7z");
+    make_7z_file(&past, &[("blob.bin", &plain)]);
+
+    let zip_inner = make_zip_bytes(&[("inside.txt", b"from-second")], None, true);
+    let dup = tmp.join("dup.7z");
+    let mut sz = ArchiveWriter::create(&dup).unwrap();
+    let plain_bytes = b"not-an-archive";
+    let mut first = ArchiveEntry::new_file("payload.dat");
+    first.size = plain_bytes.len() as u64;
+    sz.push_archive_entry(first, Some(Cursor::new(plain_bytes.as_slice())))
+        .unwrap();
+    let mut second = ArchiveEntry::new_file("payload.dat.");
+    second.size = zip_inner.len() as u64;
+    sz.push_archive_entry(second, Some(Cursor::new(zip_inner.as_slice())))
+        .unwrap();
+    sz.finish().unwrap();
+
+    let settings = EngineSettings {
+        max_polyglot_scan_mb: scan_mb,
+        extract_nested: true,
+        ..EngineSettings::default()
+    };
+    for (path, needle) in [
+        (&cover, "past-window"),
+        (&past, "past-window"),
+        (&dup, "from-second"),
+    ] {
+        let mut job = inspected_job(path, &settings);
+        let mut vault = PasswordVault::open(&tmp.join("vault.json"));
+        let out = tmp.path.join(path.file_stem().unwrap());
+        fs::create_dir_all(&out).unwrap();
+        let cancel = AtomicBool::new(false);
+        extract_job_single(
+            &mut job,
+            &mut vault,
+            &settings,
+            &DestinationPolicy::FlatInDirectory(out.clone()),
+            &cancel,
+            |_| {},
+        )
+        .unwrap_or_else(|err| panic!("{} extract failed: {err:?}", path.display()));
+        let found = find_named(&out, "inside.txt").unwrap_or_else(|| {
+            panic!(
+                "{} did not unpack inside.txt under {}",
+                path.display(),
+                out.display()
+            )
+        });
+        assert_eq!(
+            fs::read(&found).unwrap(),
+            needle.as_bytes(),
+            "{}",
+            found.display()
+        );
+    }
 }

@@ -823,11 +823,76 @@ pub fn compute_destination_dir(
     }
 }
 
+fn collect_tree(root: &Path, created: &mut Vec<String>) -> io::Result<()> {
+    for entry in fs::read_dir(long_path(root))? {
+        let entry = entry?;
+        // `read_dir` on a `\\?\` directory returns that prefix. Nested-clean
+        // paths are `final_dir.join(name)`, so record the same shape and keep
+        // the prefix on the filesystem call only.
+        let path = root.join(entry.file_name());
+        let meta = fs::symlink_metadata(long_path(&path))?;
+        created.push(path.to_string_lossy().into_owned());
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            collect_tree(&path, created)?;
+        }
+    }
+    Ok(())
+}
+
+fn sole_directory_name(stage_dir: &Path) -> Option<std::ffi::OsString> {
+    let mut only = None;
+    for entry in fs::read_dir(long_path(stage_dir)).ok()? {
+        let entry = entry.ok()?;
+        if only.is_some() {
+            return None;
+        }
+        let path = stage_dir.join(entry.file_name());
+        let meta = fs::symlink_metadata(long_path(&path)).ok()?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return None;
+        }
+        only = Some(entry.file_name());
+    }
+    only
+}
+
+fn finish_renamed(dir: &Path) -> io::Result<Vec<String>> {
+    let mut created = vec![dir.to_string_lossy().into_owned()];
+    collect_tree(dir, &mut created)?;
+    Ok(created)
+}
+
 fn promote_stage(
     stage_dir: &Path,
     dest_dir: &Path,
     create_unique_folder: bool,
 ) -> io::Result<(PathBuf, Vec<String>)> {
+    if let Some(parent) = dest_dir.parent() {
+        fs::create_dir_all(long_path(parent))?;
+    }
+    if create_unique_folder || !dest_dir.exists() {
+        let final_dir = if create_unique_folder {
+            unique_dir_path(dest_dir.to_path_buf())
+        } else {
+            dest_dir.to_path_buf()
+        };
+        if fs::rename(long_path(stage_dir), long_path(&final_dir)).is_ok() {
+            let created = finish_renamed(&final_dir)?;
+            return Ok((final_dir, created));
+        }
+    } else if let Some(name) = sole_directory_name(stage_dir) {
+        // sibling_smart leaves one top folder in the stage. Rename that folder
+        // when the destination does not already have it, instead of copying
+        // every file out of the stage.
+        let dest_child = dest_dir.join(&name);
+        if !dest_child.exists()
+            && fs::rename(long_path(&stage_dir.join(&name)), long_path(&dest_child)).is_ok()
+        {
+            let created = finish_renamed(&dest_child)?;
+            let _ = fs::remove_dir(long_path(stage_dir));
+            return Ok((dest_dir.to_path_buf(), created));
+        }
+    }
     let final_dir = if create_unique_folder {
         unique_dir_path(dest_dir.to_path_buf())
     } else {
@@ -1115,17 +1180,27 @@ fn extract_job_recursive(
     emit_progress(on_progress, "", 0, total_entries, 0, total_bytes);
 
     let (dest_base, create_unique) = resolve_destination(job, settings, policy);
-    let stage_parent = dest_base
-        .parent()
-        .filter(|p| p.exists())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(std::env::temp_dir);
+    // The stage has to live on the destination filesystem, or the final rename
+    // fails and every extracted byte is copied. Create the destination parent
+    // first so that directory exists before the stage is placed beside it.
+    let stage_parent = match dest_base.parent() {
+        Some(parent)
+            if !parent.as_os_str().is_empty() && fs::create_dir_all(long_path(parent)).is_ok() =>
+        {
+            parent.to_path_buf()
+        }
+        // A drive root or mount has no creatable parent. Stage inside it so
+        // the final rename stays on the same filesystem.
+        _ if dest_base.is_dir() => dest_base.clone(),
+        _ => std::env::temp_dir(),
+    };
     let mut stage_dir =
         stage_parent.join(format!(".unveilzip_stage_{}", crate::models::new_id("s")));
-    if fs::create_dir_all(&stage_dir).is_err() {
+    if fs::create_dir_all(long_path(&stage_dir)).is_err() {
         stage_dir =
             std::env::temp_dir().join(format!("unveilzip_stage_{}", crate::models::new_id("s")));
-        fs::create_dir_all(&stage_dir).map_err(|e| ExtractError::engine(e.to_string()))?;
+        fs::create_dir_all(long_path(&stage_dir))
+            .map_err(|e| ExtractError::engine(e.to_string()))?;
     }
 
     let motw_raw = job.parts.iter().find_map(|p| p.motw_raw.clone());
@@ -1140,6 +1215,7 @@ fn extract_job_recursive(
         err
     };
 
+    let mut nested_clean: HashSet<PathBuf> = HashSet::new();
     let blocked = if fmt == "zip" {
         match extract_zip_to_stage(
             job,
@@ -1162,10 +1238,13 @@ fn extract_job_recursive(
             cancel,
             on_progress,
         ) {
-            Ok((_files, b)) => b,
+            Ok((_files, b, clean)) => {
+                nested_clean = clean;
+                b
+            }
             Err(Builtin7zExtractFail::Unsupported(reason)) => {
                 let _ = remove_tree(&stage_dir);
-                let _ = fs::create_dir_all(&stage_dir);
+                let _ = fs::create_dir_all(long_path(&stage_dir));
                 let Some(exe) = find_seven_zip(&settings.seven_zip_path) else {
                     let msg =
                         format!("7z archive uses a codec requiring external 7z.exe. {reason}");
@@ -1219,6 +1298,10 @@ fn extract_job_recursive(
 
     let (final_dir, mut created_paths) = promote_stage(&stage_dir, &dest_base, create_unique)
         .map_err(|e| fail_stage(job, ExtractError::engine(e.to_string())))?;
+    let nested_clean: HashSet<PathBuf> = nested_clean
+        .into_iter()
+        .map(|rel| final_dir.join(rel))
+        .collect();
     let _ = remove_tree(&stage_dir);
 
     let mut total_blocked = blocked;
@@ -1240,6 +1323,7 @@ fn extract_job_recursive(
             visited_sigs,
             &next_inherited,
             cancel,
+            &nested_clean,
             on_progress,
         )?;
         total_blocked += extra_blocked;
@@ -1283,6 +1367,7 @@ fn run_nested_pass(
     visited_sigs: &mut HashSet<Vec<String>>,
     inherited_passwords: &[(String, String)],
     cancel: &AtomicBool,
+    proven_plain: &HashSet<PathBuf>,
     on_progress: &mut dyn FnMut(&ExtractProgress),
 ) -> Result<usize, ExtractError> {
     let mut by_dir: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
@@ -1299,6 +1384,9 @@ fn run_nested_pass(
     let next_depth = parent_job.depth + 1;
 
     for (dir, files) in by_dir {
+        if !files.is_empty() && files.iter().all(|path| proven_plain.contains(path)) {
+            continue;
+        }
         let (children, _dupes) =
             group_paths_into_jobs(&files, settings, next_depth, Some(parent_job.title.clone()));
         for mut child in children {

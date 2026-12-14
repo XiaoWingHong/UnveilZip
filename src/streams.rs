@@ -1,9 +1,13 @@
 use crate::models::FileProbe;
 use crate::win32::long_path;
+use sevenz_turbo::ReadAt;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
+use std::sync::OnceLock;
+
+const READ_AHEAD: usize = 256 * 1024;
 
 pub const CD_SIG: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
 pub const EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
@@ -23,13 +27,32 @@ impl Segment {
     }
 }
 
+struct OpenSlice {
+    file: File,
+    /// Next absolute file offset a sequential read would hit.
+    cursor: u64,
+}
+
 /// Zero-copy virtual stream unifying split files, offset polyglot slices, and small in-memory patches.
 pub struct VirtualSplitStream {
     segments: Vec<Segment>,
     offsets: Vec<u64>,
     pub total_size: u64,
     pos: u64,
-    handles: HashMap<usize, File>,
+    handles: HashMap<usize, OpenSlice>,
+    cache: Vec<u8>,
+    cache_at: u64,
+    cache_len: usize,
+}
+
+/// Lock-free positional view of the same segments. Each read names its offset
+/// (`pread` / `seek_read`), so several decoder threads can share one archive
+/// without moving a cursor. Segment files open on first use.
+pub struct PositionalSplitStream {
+    segments: Vec<Segment>,
+    offsets: Vec<u64>,
+    total_size: u64,
+    files: Vec<OnceLock<File>>,
 }
 
 impl VirtualSplitStream {
@@ -47,6 +70,9 @@ impl VirtualSplitStream {
             total_size: cur,
             pos: 0,
             handles: HashMap::new(),
+            cache: Vec::new(),
+            cache_at: 0,
+            cache_len: 0,
         }
     }
 
@@ -56,10 +82,52 @@ impl VirtualSplitStream {
             Err(i) => i.saturating_sub(1),
         }
     }
-}
 
-impl Read for VirtualSplitStream {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    fn copy_from_cache(&mut self, buf: &mut [u8]) -> Option<usize> {
+        if self.cache_len == 0
+            || self.pos < self.cache_at
+            || self.pos >= self.cache_at + self.cache_len as u64
+        {
+            return None;
+        }
+        let off = (self.pos - self.cache_at) as usize;
+        let n = (self.cache_len - off).min(buf.len());
+        if n == 0 {
+            return None;
+        }
+        buf[..n].copy_from_slice(&self.cache[off..off + n]);
+        self.pos += n as u64;
+        Some(n)
+    }
+
+    fn fill_cache(&mut self) -> io::Result<()> {
+        let mut buf = std::mem::take(&mut self.cache);
+        // Drop the old length before the read. A failure used to leave `cache`
+        // empty while `cache_len` still described the previous buffer, and the
+        // next `read` indexed off the end.
+        self.cache_len = 0;
+        if buf.len() < READ_AHEAD {
+            buf.resize(READ_AHEAD, 0);
+        }
+        let start = self.pos;
+        match self.read_unbuffered(&mut buf) {
+            Ok(n) => {
+                self.pos = start;
+                self.cache = buf;
+                self.cache_at = start;
+                self.cache_len = n;
+                Ok(())
+            }
+            Err(err) => {
+                self.pos = start;
+                self.cache = buf;
+                Err(err)
+            }
+        }
+    }
+
+    /// Sequential fill. Skips `lseek` when this segment's cursor is already at the next byte.
+    fn read_unbuffered(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() || self.pos >= self.total_size || self.segments.is_empty() {
             return Ok(0);
         }
@@ -84,20 +152,41 @@ impl Read for VirtualSplitStream {
                 Segment::FileSlice { path, start, .. } => {
                     if let std::collections::hash_map::Entry::Vacant(e) = self.handles.entry(idx) {
                         let fh = File::open(long_path(path))?;
-                        e.insert(fh);
+                        e.insert(OpenSlice {
+                            file: fh,
+                            cursor: u64::MAX,
+                        });
                     }
                     let fh = self.handles.get_mut(&idx).unwrap();
-                    fh.seek(SeekFrom::Start(*start + inner))?;
-                    let n = fh.read(&mut buf[total_read..total_read + want])?;
+                    let want_off = *start + inner;
+                    if fh.cursor != want_off {
+                        fh.file.seek(SeekFrom::Start(want_off))?;
+                        fh.cursor = want_off;
+                    }
+                    let n = fh.file.read(&mut buf[total_read..total_read + want])?;
                     if n == 0 {
                         break;
                     }
+                    fh.cursor += n as u64;
                     total_read += n;
                     self.pos += n as u64;
                 }
             }
         }
         Ok(total_read)
+    }
+}
+
+impl Read for VirtualSplitStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.pos >= self.total_size || self.segments.is_empty() {
+            return Ok(0);
+        }
+        if let Some(n) = self.copy_from_cache(buf) {
+            return Ok(n);
+        }
+        self.fill_cache()?;
+        Ok(self.copy_from_cache(buf).unwrap_or(0))
     }
 }
 
@@ -115,15 +204,138 @@ impl Seek for VirtualSplitStream {
             ));
         }
         self.pos = next as u64;
+        if self.cache_len > 0
+            && (self.pos < self.cache_at || self.pos >= self.cache_at + self.cache_len as u64)
+        {
+            self.cache_len = 0;
+        }
         Ok(self.pos)
     }
 }
 
-pub fn open_raw_stream(
+impl PositionalSplitStream {
+    pub fn new(segments: Vec<Segment>) -> Self {
+        let mut offsets = Vec::with_capacity(segments.len());
+        let mut cur = 0u64;
+        let filtered: Vec<Segment> = segments.into_iter().filter(|s| s.len() > 0).collect();
+        for seg in &filtered {
+            offsets.push(cur);
+            cur = cur.saturating_add(seg.len());
+        }
+        let files = (0..filtered.len()).map(|_| OnceLock::new()).collect();
+        Self {
+            segments: filtered,
+            offsets,
+            total_size: cur,
+            files,
+        }
+    }
+
+    fn find_segment(&self, pos: u64) -> usize {
+        match self.offsets.binary_search(&pos) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        }
+    }
+
+    fn open_segment(&self, idx: usize, path: &std::path::Path) -> io::Result<&File> {
+        if let Some(file) = self.files[idx].get() {
+            return Ok(file);
+        }
+        let opened = File::open(long_path(path))?;
+        let _ = self.files[idx].set(opened);
+        self.files[idx]
+            .get()
+            .ok_or_else(|| io::Error::other("segment file failed to open"))
+    }
+}
+
+fn read_at_retry(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    loop {
+        match pread_file(file, buf, offset) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
+fn pread_file(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_at(file, buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::FileExt::seek_read(file, buf, offset)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, buf, offset);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "positional read is unavailable on this platform",
+        ))
+    }
+}
+
+impl ReadAt for PositionalSplitStream {
+    fn read_at(&self, buf: &mut [u8], mut offset: u64) -> io::Result<usize> {
+        if buf.is_empty() || offset >= self.total_size || self.segments.is_empty() {
+            return Ok(0);
+        }
+        let mut filled = 0usize;
+        while filled < buf.len() && offset < self.total_size {
+            let idx = self.find_segment(offset);
+            let seg_start = self.offsets[idx];
+            let inner = offset - seg_start;
+            let avail = self.segments[idx].len() - inner;
+            let want = ((buf.len() - filled) as u64).min(avail) as usize;
+            if want == 0 {
+                break;
+            }
+            let n = match &self.segments[idx] {
+                Segment::Memory(data) => {
+                    let s = inner as usize;
+                    let n = want.min(data.len().saturating_sub(s));
+                    buf[filled..filled + n].copy_from_slice(&data[s..s + n]);
+                    n
+                }
+                Segment::FileSlice { path, start, .. } => {
+                    let file = self.open_segment(idx, path)?;
+                    let mut got = 0usize;
+                    while got < want {
+                        let n = read_at_retry(
+                            file,
+                            &mut buf[filled + got..filled + want],
+                            *start + inner + got as u64,
+                        )?;
+                        if n == 0 {
+                            break;
+                        }
+                        got += n;
+                    }
+                    got
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            filled += n;
+            offset += n as u64;
+        }
+        Ok(filled)
+    }
+
+    fn size(&self) -> io::Result<u64> {
+        Ok(self.total_size)
+    }
+}
+
+fn archive_segments(
     parts: &[FileProbe],
     archive_offset: u64,
     missing_pk_prefix: bool,
-) -> VirtualSplitStream {
+) -> Vec<Segment> {
     let mut segs = Vec::with_capacity(parts.len() + 1);
     if missing_pk_prefix {
         segs.push(Segment::Memory(b"PK".to_vec()));
@@ -137,7 +349,25 @@ pub fn open_raw_stream(
             len,
         });
     }
-    VirtualSplitStream::new(segs)
+    segs
+}
+
+pub fn open_raw_stream(
+    parts: &[FileProbe],
+    archive_offset: u64,
+    missing_pk_prefix: bool,
+) -> VirtualSplitStream {
+    VirtualSplitStream::new(archive_segments(parts, archive_offset, missing_pk_prefix))
+}
+
+/// Positional archive source. Polyglot `archive_offset` and multi-volume parts
+/// stay as slices of the original files: nothing copies the archive first.
+pub fn open_positional_stream(
+    parts: &[FileProbe],
+    archive_offset: u64,
+    missing_pk_prefix: bool,
+) -> PositionalSplitStream {
+    PositionalSplitStream::new(archive_segments(parts, archive_offset, missing_pk_prefix))
 }
 
 /// Rebases a native multi-disk spanned ZIP (PK\x07\x08, .z01/.z02/.zip) into a single virtual stream.
