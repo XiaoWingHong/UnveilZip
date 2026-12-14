@@ -969,18 +969,15 @@ fn live_directory_symlink(path: &Path) -> io::Result<bool> {
             Err(err) => return Err(err),
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::Other,
-        "refusing to follow a directory symlink",
-    ))
+    Err(io::Error::other("refusing to follow a directory symlink"))
 }
 
 fn refuse_live_directory_symlink(path: &Path) -> io::Result<()> {
     if live_directory_symlink(path)? {
-        Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("refusing to follow directory symlink {}", path.display()),
-        ))
+        Err(io::Error::other(format!(
+            "refusing to follow directory symlink {}",
+            path.display()
+        )))
     } else {
         Ok(())
     }

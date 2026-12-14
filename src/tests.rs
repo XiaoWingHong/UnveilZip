@@ -3708,7 +3708,7 @@ fn extraction_containment_long_names() {
     check_member(&two_hundred_a, true, &mut counts);
     let (rel, escaped, _) = sanitize_member_relpath(&two_hundred_a, true);
     let segs = path_segments(rel.as_ref().expect("200 a segments"));
-    assert_eq!(escaped, false);
+    assert!(!escaped);
     assert_eq!(
         segs.len(),
         200,
@@ -3728,7 +3728,7 @@ fn extraction_containment_long_names() {
     check_member(&two_hundred_con, true, &mut counts);
     let (rel, escaped, _) = sanitize_member_relpath(&two_hundred_con, true);
     let segs = path_segments(rel.as_ref().expect("200 CON segments"));
-    assert_eq!(escaped, false);
+    assert!(!escaped);
     assert_eq!(
         segs.len(),
         200,
@@ -3749,11 +3749,11 @@ fn extraction_containment_long_names() {
     );
 
     let mut con_tail = String::from("CON");
-    con_tail.extend(std::iter::repeat('.').take(200));
-    con_tail.extend(std::iter::repeat(' ').take(200));
+    con_tail.extend(std::iter::repeat_n('.', 200));
+    con_tail.extend(std::iter::repeat_n(' ', 200));
     check_member(&con_tail, true, &mut counts);
     let (rel, escaped, _) = sanitize_member_relpath(&con_tail, true);
-    assert_eq!(escaped, false);
+    assert!(!escaped);
     assert_eq!(
         display_rel(&rel),
         "_CON",
@@ -3937,10 +3937,7 @@ fn extraction_containment_cjk_bytes() {
             }
             let before = counts.pattern1;
             check_member(&decoded, true, &mut counts);
-            if counts.pattern1 > before
-                && decoded.chars().any(|ch| !ch.is_ascii())
-                && non_ascii_pattern1.len() < 12
-            {
+            if counts.pattern1 > before && !decoded.is_ascii() && non_ascii_pattern1.len() < 12 {
                 let (rel, escaped, _) = sanitize_member_relpath(&decoded, true);
                 non_ascii_pattern1.push(format!(
                     "{enc} {bytes:?} decoded {decoded:?} => {} escaped={escaped}",
@@ -4451,7 +4448,7 @@ fn extraction_containment_abort_and_delete() {
     let archive = tmp.join("byte.zip");
     fs::write(
         &archive,
-        make_zip_bytes(&[("blob.bin", &vec![9u8; 64])], None, true),
+        make_zip_bytes(&[("blob.bin", &[9u8; 64])], None, true),
     )
     .unwrap();
     let (mut job, mut vault, mut settings) = ready_job(&archive);
@@ -4492,7 +4489,7 @@ fn extraction_containment_abort_and_delete() {
     let ratio_zip = tmp.join("ratio.zip");
     fs::write(
         &ratio_zip,
-        make_zip_bytes(&[("fat.bin", &vec![1u8; 64])], None, true),
+        make_zip_bytes(&[("fat.bin", &[1u8; 64])], None, true),
     )
     .unwrap();
     let (mut job, mut vault, mut settings) = ready_job(&ratio_zip);
