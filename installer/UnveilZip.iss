@@ -37,7 +37,7 @@ Name: "chinesetraditional"; MessagesFile: "compiler:Languages\ChineseTraditional
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "contextmenu"; Description: "Add the UnveilZip extract submenu to the Explorer right-click menu"; Flags: checkedonce
+Name: "contextmenu"; Description: "Add the UnveilZip extract submenu to the Explorer right-click menu"
 
 [Files]
 Source: "..\dist\portable\UnveilZip.exe"; DestDir: "{app}"; Flags: ignoreversion
