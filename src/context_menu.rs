@@ -166,7 +166,10 @@ pub const ASSOCIATION_REGISTERED: &str = r"Software\RegisteredApplications";
 
 /// Keys written for the opt-in per-user association. `UserChoice` is absent
 /// on purpose: Windows Default Apps is where the user confirms the default.
-pub fn association_registry_keys() -> &'static [&'static str] {
+/// Test-only. The Windows bin writes these constants directly, and
+/// `#![cfg_attr(not(windows), allow(dead_code))]` hides this on Linux.
+#[cfg(test)]
+fn association_registry_keys() -> &'static [&'static str] {
     &[
         ASSOCIATION_PROGID,
         ASSOCIATION_CAPABILITIES,
