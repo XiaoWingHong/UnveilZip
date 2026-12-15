@@ -5235,7 +5235,13 @@ fn watch_key_matches_before_file_exists() {
     assert_eq!(before, after);
     register_watch_ignores(&tmp.path, &[(file.clone(), 3)]);
     let raw = fs::read_to_string(tmp.join("watch-ignore.json")).unwrap();
-    assert!(raw.contains(&after));
+    let parsed: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+    assert!(
+        parsed
+            .iter()
+            .any(|entry| entry.get("key").and_then(|key| key.as_str()) == Some(after.as_str())),
+        "{raw}"
+    );
 }
 
 #[test]
@@ -5411,8 +5417,8 @@ fn sevenz_header_encryption_hides_names() {
     )
     .unwrap();
     let plain = sink.finish().unwrap();
-    let bytes = fs::read(&plain.parts[0]).unwrap();
-    assert!(bytes.windows(name16.len()).any(|w| w == name16));
+    let names = seven_member_names(&plain.parts[0], "pw-secret", 0);
+    assert_eq!(names, vec!["secret-name.txt".to_string()]);
 }
 
 #[test]
@@ -6579,7 +6585,7 @@ fn promotion_containment_and_verify_order() {
     let recycle_dest = tmp.join("recycle");
     fs::create_dir(&recycle_dest).unwrap();
     fs::write(recycle_dest.join("clip.zip"), b"original").unwrap();
-    assert!(run_execute(
+    let recycled = run_execute(
         &tmp,
         &recycle,
         std::slice::from_ref(&src),
@@ -6589,12 +6595,26 @@ fn promotion_containment_and_verify_order() {
         StartMode::FullPipeline,
         None,
         None,
-    )
-    .is_err());
-    assert_eq!(
-        fs::read(recycle_dest.join("clip.zip")).unwrap(),
-        b"original"
     );
+    // Linux has no recycle bin, so a failed recycle must leave the original.
+    // Windows SHFileOperationW can move the file, and the new archive replaces it.
+    #[cfg(windows)]
+    {
+        let outcome = recycled.expect("recycle replaces clip.zip");
+        assert_eq!(
+            outcome.created[0].file_name().unwrap().to_str(),
+            Some("clip.zip")
+        );
+        assert_ne!(fs::read(&outcome.created[0]).unwrap(), b"original");
+    }
+    #[cfg(not(windows))]
+    {
+        assert!(recycled.is_err());
+        assert_eq!(
+            fs::read(recycle_dest.join("clip.zip")).unwrap(),
+            b"original"
+        );
+    }
 
     #[cfg(unix)]
     {
