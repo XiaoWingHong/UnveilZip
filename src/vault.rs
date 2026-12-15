@@ -427,6 +427,79 @@ impl PasswordVault {
             .unwrap_or_default()
     }
 
+    #[allow(dead_code)]
+    pub fn resolve_entry(&self, entry_id: &str) -> Result<&str, VaultResolveError> {
+        if self.is_locked {
+            return Err(VaultResolveError::Locked);
+        }
+        match self.entries.iter().find(|e| e.entry_id == entry_id) {
+            None => Err(VaultResolveError::Missing),
+            Some(entry) if entry.secret.is_empty() => Err(VaultResolveError::Empty),
+            Some(entry) => Ok(entry.secret.as_str()),
+        }
+    }
+
+    /// Rejects a locked or read-only vault, and an empty or padded secret,
+    /// before any in-memory change. A failed `save` rolls the entry back.
+    #[allow(dead_code)]
+    pub fn add_checked(
+        &mut self,
+        secret: &str,
+        label: &str,
+        tags: Vec<String>,
+        pinned: bool,
+    ) -> Result<String, String> {
+        if self.is_locked {
+            return Err("vault locked".to_string());
+        }
+        if self.read_only {
+            return Err("vault read only".to_string());
+        }
+        if secret.is_empty() || secret != secret.trim() {
+            return Err("secret must be non-empty without surrounding whitespace".to_string());
+        }
+        let prior = self.entries.clone();
+        let sec = secret;
+        let clean_tags: Vec<String> = tags
+            .into_iter()
+            .map(|t| Self::normalize_tag(&t))
+            .filter(|t| !t.is_empty())
+            .collect();
+        let entry_id = if let Some(existing) = self.entries.iter_mut().find(|e| e.secret == sec) {
+            if !label.trim().is_empty() {
+                existing.label = label.trim().to_string();
+            }
+            for tg in clean_tags {
+                if !existing.tags.contains(&tg) {
+                    existing.tags.push(tg);
+                }
+            }
+            existing.pinned = existing.pinned || pinned;
+            existing.entry_id.clone()
+        } else {
+            let entry_id = new_id("pw");
+            self.entries.push(VaultEntry {
+                entry_id: entry_id.clone(),
+                label: if label.trim().is_empty() {
+                    PW_SAVED.to_string()
+                } else {
+                    label.trim().to_string()
+                },
+                secret: sec.to_string(),
+                tags: clean_tags,
+                pinned,
+                hit_count: 0,
+                last_used_utc: String::new(),
+            });
+            entry_id
+        };
+        if let Err(err) = self.save() {
+            self.entries = prior;
+            return Err(err);
+        }
+        Ok(entry_id)
+    }
+
     pub fn record_hit(&mut self, secret: &str) {
         if let Some(e) = self.entries.iter_mut().find(|e| e.secret == secret) {
             e.hit_count += 1;
@@ -470,6 +543,35 @@ impl PasswordVault {
             .map(|(_, _, _, e)| (e.secret.clone(), e.label.clone()))
             .collect()
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultResolveError {
+    Locked,
+    Missing,
+    Empty,
+}
+
+const PASSWORD_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+
+#[allow(dead_code)]
+pub fn generate_safe_password(len: usize) -> String {
+    let n = if len == 0 { 16 } else { len.clamp(8, 64) };
+    let mut out = String::with_capacity(n);
+    let mut rng = rand::rngs::OsRng;
+    for _ in 0..n {
+        let idx = (rng.next_u32() as usize) % PASSWORD_ALPHABET.len();
+        out.push(PASSWORD_ALPHABET[idx] as char);
+    }
+    out
+}
+
+#[allow(dead_code)]
+pub fn scrub_secret(text: &str, secret: Option<&str>) -> String {
+    let Some(secret) = secret.map(str::trim).filter(|s| !s.is_empty()) else {
+        return text.to_string();
+    };
+    text.replace(secret, "[REDACTED]")
 }
 
 pub fn extract_passwords_from_text(text: &str) -> Vec<String> {

@@ -55,11 +55,30 @@ fn parse_cd_entries(buf: &[u8]) -> Vec<(u64, Vec<u8>, usize)> {
         let name_len = u16::from_le_bytes([buf[pos + 28], buf[pos + 29]]) as usize;
         let extra_len = u16::from_le_bytes([buf[pos + 30], buf[pos + 31]]) as usize;
         let comment_len = u16::from_le_bytes([buf[pos + 32], buf[pos + 33]]) as usize;
-        let disk_start = u16::from_le_bytes([buf[pos + 34], buf[pos + 35]]) as usize;
-        let lfh_off =
+        let comp_size =
+            u32::from_le_bytes([buf[pos + 20], buf[pos + 21], buf[pos + 22], buf[pos + 23]]);
+        let uncomp_size =
+            u32::from_le_bytes([buf[pos + 24], buf[pos + 25], buf[pos + 26], buf[pos + 27]]);
+        let mut disk_start = u16::from_le_bytes([buf[pos + 34], buf[pos + 35]]) as usize;
+        let mut lfh_off =
             u32::from_le_bytes([buf[pos + 42], buf[pos + 43], buf[pos + 44], buf[pos + 45]]) as u64;
         if pos + 46 + name_len > buf.len() {
             break;
+        }
+        let extra_at = pos + 46 + name_len;
+        if extra_at + extra_len <= buf.len()
+            && (uncomp_size == 0xFFFF_FFFF
+                || comp_size == 0xFFFF_FFFF
+                || lfh_off == 0xFFFF_FFFF
+                || disk_start == 0xFFFF)
+        {
+            apply_zip64_extra(
+                &buf[extra_at..extra_at + extra_len],
+                uncomp_size,
+                comp_size,
+                &mut lfh_off,
+                &mut disk_start,
+            );
         }
         out.push((
             lfh_off,
@@ -69,6 +88,43 @@ fn parse_cd_entries(buf: &[u8]) -> Vec<(u64, Vec<u8>, usize)> {
         pos += 46 + name_len + extra_len + comment_len;
     }
     out
+}
+
+fn apply_zip64_extra(
+    extra: &[u8],
+    uncomp_size: u32,
+    comp_size: u32,
+    lfh_off: &mut u64,
+    disk_start: &mut usize,
+) {
+    let mut epos = 0usize;
+    while epos + 4 <= extra.len() {
+        let id = u16::from_le_bytes([extra[epos], extra[epos + 1]]);
+        let sz = u16::from_le_bytes([extra[epos + 2], extra[epos + 3]]) as usize;
+        let data_at = epos + 4;
+        if data_at + sz > extra.len() {
+            break;
+        }
+        if id == 0x0001 {
+            let data = &extra[data_at..data_at + sz];
+            let mut d = 0usize;
+            if uncomp_size == 0xFFFF_FFFF {
+                d += 8;
+            }
+            if comp_size == 0xFFFF_FFFF {
+                d += 8;
+            }
+            if *lfh_off == 0xFFFF_FFFF && d + 8 <= data.len() {
+                *lfh_off = u64::from_le_bytes(data[d..d + 8].try_into().unwrap());
+                d += 8;
+            }
+            if *disk_start == 0xFFFF && d + 4 <= data.len() {
+                *disk_start = u32::from_le_bytes(data[d..d + 4].try_into().unwrap()) as usize;
+            }
+            return;
+        }
+        epos = data_at + sz;
+    }
 }
 
 pub fn verify_raw_zip_order(ordered: &[FileProbe], archive_offset: u64) -> (bool, usize) {
@@ -83,10 +139,11 @@ pub fn verify_raw_zip_order(ordered: &[FileProbe], archive_offset: u64) -> (bool
     ) else {
         return (false, 0);
     };
+    let anchor = tail.eocd_zip64_offset.unwrap_or(eocd_off);
     let mut stream = open_raw_stream(ordered, archive_offset, false);
     let eocd_abs = stream
         .total_size
-        .saturating_sub(tail.size.saturating_sub(eocd_off));
+        .saturating_sub(tail.size.saturating_sub(anchor));
     if cd_off.saturating_add(cd_size) != eocd_abs || cd_size > 64 * 1024 * 1024 {
         return (false, 0);
     }
@@ -221,10 +278,16 @@ fn verify_7z_tail_crc(ordered: &[FileProbe], archive_offset: u64) -> bool {
     crc32fast::hash(&data) == expected_crc
 }
 
-fn crc_valid_stream(stream: VirtualSplitStream) -> bool {
+enum StreamCrc {
+    Match,
+    Mismatch,
+    Unchecked,
+}
+
+fn stream_crc(stream: VirtualSplitStream) -> StreamCrc {
     let mut archive = match zip::ZipArchive::new(stream) {
         Ok(a) => a,
-        Err(_) => return false,
+        Err(_) => return StreamCrc::Unchecked,
     };
     let mut checked = 0usize;
     let mut buf = [0u8; 65536];
@@ -239,18 +302,110 @@ fn crc_valid_stream(stream: VirtualSplitStream) -> bool {
                     match entry.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => hasher.update(&buf[..n]),
-                        Err(_) => return false,
+                        Err(_) => return StreamCrc::Mismatch,
                     }
                 }
                 if hasher.finalize() != entry.crc32() {
-                    return false;
+                    return StreamCrc::Mismatch;
                 }
                 checked += 1;
             }
-            Err(_) => return false,
+            Err(err) => {
+                if zip_password_blocks(&err) {
+                    if checked == 0 {
+                        return StreamCrc::Unchecked;
+                    }
+                    continue;
+                }
+                return StreamCrc::Mismatch;
+            }
         }
     }
-    checked > 0
+    if checked > 0 {
+        StreamCrc::Match
+    } else {
+        StreamCrc::Unchecked
+    }
+}
+
+fn zip_password_blocks(err: &zip::result::ZipError) -> bool {
+    matches!(
+        err,
+        zip::result::ZipError::UnsupportedArchive(zip::result::ZipError::PASSWORD_REQUIRED)
+            | zip::result::ZipError::InvalidPassword
+    )
+}
+
+fn crc_valid_stream(stream: VirtualSplitStream) -> bool {
+    matches!(stream_crc(stream), StreamCrc::Match)
+}
+
+/// `part_0000` … `part_0009`, and the same run before one extension
+/// (`clip.part_0000.jpg` … `clip.part_0009.jpg`), share a prefix and a counter
+/// that steps by one. `clip.part_0000.par2` is number 0. Random names are not proof.
+fn contiguous_numeric_names(parts: &[FileProbe]) -> bool {
+    if parts.len() < 2 {
+        return false;
+    }
+    let mut parsed = Vec::with_capacity(parts.len());
+    for part in parts {
+        let Some(name) = part.path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        let Some(item) = split_trailing_number(&name.to_ascii_lowercase()) else {
+            return false;
+        };
+        parsed.push(item);
+    }
+    let (prefix, first, suffix) = &parsed[0];
+    if !parsed.iter().all(|(p, _, s)| p == prefix && s == suffix) {
+        return false;
+    }
+    parsed
+        .windows(2)
+        .all(|w| w[1].1 == w[0].1.saturating_add(1))
+        && *first != parsed[1].1
+}
+
+pub(crate) fn split_trailing_number(name: &str) -> Option<(String, u64, String)> {
+    let (stem, suffix) = if let Some(idx) = name.rfind('.') {
+        let ext = &name[idx + 1..];
+        let stem_ends_with_digit = idx > 0 && name.as_bytes()[idx - 1].is_ascii_digit();
+        if stem_ends_with_digit && !ext.is_empty() && !ext.bytes().all(|b| b.is_ascii_digit()) {
+            (&name[..idx], name[idx..].to_string())
+        } else {
+            (name, String::new())
+        }
+    } else {
+        (name, String::new())
+    };
+    let bytes = stem.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 && bytes[i - 1].is_ascii_digit() {
+        i -= 1;
+    }
+    if i == bytes.len() || i == 0 {
+        return None;
+    }
+    let num = stem[i..].parse().ok()?;
+    Some((stem[..i].to_string(), num, suffix))
+}
+
+fn zip_order_confidence(ord: &[FileProbe], archive_offset: u64) -> Option<&'static str> {
+    if !verify_raw_zip_order(ord, archive_offset).0 {
+        return None;
+    }
+    let est_total: u64 = ord.iter().map(|p| p.size).sum();
+    let proof = if est_total > MAX_CRC_DISAMBIGUATE_BYTES {
+        StreamCrc::Unchecked
+    } else {
+        stream_crc(open_raw_stream(ord, archive_offset, false))
+    };
+    match proof {
+        StreamCrc::Match => Some("high"),
+        StreamCrc::Unchecked if contiguous_numeric_names(ord) => Some("high"),
+        StreamCrc::Unchecked | StreamCrc::Mismatch => None,
+    }
 }
 
 fn permute_indices(n: usize) -> Vec<Vec<usize>> {
@@ -291,6 +446,17 @@ fn solve_raw_zip_middles(
     }
 
     let chunk = head.size.saturating_sub(head.archive_offset);
+    if !middles.is_empty() {
+        let mut sorted = middles.to_vec();
+        sorted.sort_by_key(natural_sort_key);
+        let mut ord = Vec::with_capacity(middles.len() + 2);
+        ord.push(head.clone());
+        ord.extend(sorted);
+        ord.push(tail.clone());
+        if let Some(conf) = zip_order_confidence(&ord, head.archive_offset) {
+            return (ord, conf.to_string());
+        }
+    }
     if let (Some(cd_off), Some(cd_size)) = (tail.eocd_cd_offset, tail.eocd_cd_size) {
         let total_virtual = chunk * (1 + middles.len() as u64) + tail.size;
         let tail_start = total_virtual.saturating_sub(tail.size);
@@ -304,8 +470,9 @@ fn solve_raw_zip_middles(
                     for (lfh_off, nb, _) in parse_cd_entries(&cd) {
                         let slot = (lfh_off / chunk) as usize;
                         let inner = lfh_off % chunk;
+                        let need = 30u64.saturating_add(nb.len() as u64);
                         if (1..=middles.len()).contains(&slot)
-                            && inner + 30 + nb.len() as u64 <= chunk
+                            && inner.saturating_add(need) <= chunk
                         {
                             pins.entry(slot).or_default().push((inner, nb));
                         }
@@ -366,23 +533,47 @@ fn solve_raw_zip_middles(
             }
         }
         if valid.len() == 1 {
-            return (valid.remove(0), "high".to_string());
+            let only = valid.remove(0);
+            if let Some(conf) = zip_order_confidence(&only, head.archive_offset) {
+                return (only, conf.to_string());
+            }
+            return (only, "manual".to_string());
         }
         if valid.len() > 1 {
             let est_total: u64 = valid[0].iter().map(|p| p.size).sum();
             if est_total <= MAX_CRC_DISAMBIGUATE_BYTES {
                 let mut crc_hits = Vec::new();
+                let mut unchecked = 0usize;
                 for cand in &valid {
-                    if crc_valid_stream(open_raw_stream(cand, head.archive_offset, false)) {
-                        crc_hits.push(cand.clone());
-                        if crc_hits.len() > 1 {
-                            break;
+                    match stream_crc(open_raw_stream(cand, head.archive_offset, false)) {
+                        StreamCrc::Match => {
+                            crc_hits.push(cand.clone());
+                            if crc_hits.len() > 1 {
+                                break;
+                            }
                         }
+                        StreamCrc::Unchecked => unchecked += 1,
+                        StreamCrc::Mismatch => {}
                     }
                 }
                 if crc_hits.len() == 1 {
                     return (crc_hits.remove(0), "high".to_string());
                 }
+                if unchecked == valid.len() {
+                    valid.sort_by_key(|o| o.iter().map(natural_sort_key).collect::<Vec<_>>());
+                    let best = valid.remove(0);
+                    if contiguous_numeric_names(&best) {
+                        return (best, "high".to_string());
+                    }
+                    return (best, "manual".to_string());
+                }
+            } else {
+                valid.sort_by_key(|o| o.iter().map(natural_sort_key).collect::<Vec<_>>());
+                let best = valid.remove(0);
+                if contiguous_numeric_names(&best) {
+                    return (best, "high".to_string());
+                }
+                return (best, "manual".to_string());
             }
             valid.sort_by_key(|o| o.iter().map(natural_sort_key).collect::<Vec<_>>());
             return (valid.remove(0), "medium".to_string());
@@ -431,7 +622,8 @@ fn solve_spanned_zip_middles(
                                 }
                                 if let Ok(mut mfh) = File::open(long_path(&m.path)) {
                                     let all_ok = checks.iter().all(|(off, nb)| {
-                                        if off + 30 + nb.len() as u64 > m.size {
+                                        let need = 30u64.saturating_add(nb.len() as u64);
+                                        if off.saturating_add(need) > m.size {
                                             return false;
                                         }
                                         let mut hdr = vec![0u8; 30 + nb.len()];
@@ -709,13 +901,30 @@ fn build_job(
     }
 }
 
+struct Deferred7z {
+    head: FileProbe,
+    solved: Option<(Vec<FileProbe>, String)>,
+}
+
+pub(crate) fn zip_cd_end_matches(
+    cd_off: u64,
+    cd_size: u64,
+    archive_offset: u64,
+    anchor: u64,
+    pk_bonus: u64,
+) -> bool {
+    let cd_end = cd_off.saturating_add(cd_size);
+    let anchor_end = anchor.saturating_add(pk_bonus);
+    cd_end == anchor_end || cd_end.saturating_add(archive_offset) == anchor_end
+}
+
 pub fn group_paths_into_jobs(
     paths: &[PathBuf],
     settings: &EngineSettings,
     depth: u32,
     parent_title: Option<String>,
 ) -> (Vec<ArchiveJob>, Vec<PathBuf>) {
-    let mut seen_hashes = HashSet::new();
+    let mut seen_paths = HashSet::new();
     let mut unique = Vec::new();
     let mut dupes = Vec::new();
 
@@ -724,7 +933,7 @@ pub fn group_paths_into_jobs(
             continue;
         }
         if let Ok(pr) = probe_file(p, settings) {
-            if !seen_hashes.insert(pr.quick_hash.clone()) {
+            if !seen_paths.insert(pr.path.clone()) {
                 dupes.push(p.clone());
                 continue;
             }
@@ -744,11 +953,9 @@ pub fn group_paths_into_jobs(
             if let (Some(cd_off), Some(cd_size), Some(eocd_off)) =
                 (pr.eocd_cd_offset, pr.eocd_cd_size, pr.eocd_file_offset)
             {
-                let cd_end = cd_off.saturating_add(cd_size);
                 let pk_bonus = if pr.missing_pk_prefix { 2 } else { 0 };
-                if cd_end == eocd_off + pk_bonus
-                    || cd_end + pr.archive_offset == eocd_off + pk_bonus
-                {
+                let anchor = pr.eocd_zip64_offset.unwrap_or(eocd_off);
+                if zip_cd_end_matches(cd_off, cd_size, pr.archive_offset, anchor, pk_bonus) {
                     let kind = if pr.is_polyglot { "polyglot" } else { "single" };
                     consumed.insert(pr.path.clone());
                     jobs.push(build_job(
@@ -922,7 +1129,8 @@ pub fn group_paths_into_jobs(
                 || tail.path == head.path
                 || !tail.has_zip_eocd
                 || tail.eocd_disk_number != 0
-                || !matches!(tail.detected_format.as_deref(), None | Some("zip"))
+                || !(matches!(tail.detected_format.as_deref(), None | Some("zip"))
+                    || (tail.is_polyglot && tail.cover_format.is_none()))
             {
                 continue;
             }
@@ -931,7 +1139,10 @@ pub fn group_paths_into_jobs(
                 tail.eocd_cd_size,
                 tail.eocd_file_offset,
             ) {
-                let cand_total = cd_off + cd_size + tail.size.saturating_sub(eocd_off);
+                let eocd_anchor = tail.eocd_zip64_offset.unwrap_or(eocd_off);
+                let cand_total = cd_off
+                    .saturating_add(cd_size)
+                    .saturating_add(tail.size.saturating_sub(eocd_anchor));
                 if cand_total > tail.size && (cand_total - tail.size) % chunk == 0 {
                     matched = Some((tail.clone(), cand_total));
                     break;
@@ -952,7 +1163,7 @@ pub fn group_paths_into_jobs(
                 })
                 .cloned()
                 .collect();
-            let middles = if middles_opaque.len() >= needed {
+            let mut middles = if middles_opaque.len() >= needed {
                 middles_opaque
             } else {
                 unique
@@ -966,8 +1177,31 @@ pub fn group_paths_into_jobs(
                             && pr.size == chunk
                     })
                     .cloned()
-                    .collect()
+                    .collect::<Vec<_>>()
             };
+            if middles.len() < needed {
+                for pr in &unique {
+                    if consumed.contains(&pr.path)
+                        || pr.path == head.path
+                        || pr.path == tail.path
+                        || middles.iter().any(|m| m.path == pr.path)
+                    {
+                        continue;
+                    }
+                    let embedded_7z = pr.detected_format.as_deref() == Some("7z")
+                        && !pr.is_polyglot
+                        && !pr.has_zip_eocd
+                        && pr.size == chunk;
+                    if embedded_7z
+                        || (pr.is_polyglot
+                            && pr.cover_format.is_none()
+                            && !pr.has_zip_eocd
+                            && pr.size == chunk)
+                    {
+                        middles.push(pr.clone());
+                    }
+                }
+            }
             if middles.len() >= needed {
                 let (ordered, conf) = solve_raw_zip_middles(&head, &middles[..needed], &tail);
                 let total: u64 = ordered.iter().map(|p| p.size).sum();
@@ -1027,8 +1261,10 @@ pub fn group_paths_into_jobs(
         }
     }
 
-    // 4. Raw byte-split 7z validated by 32-byte Start Header expected total size + trailing NextHeader CRC-32
-    let sz_heads: Vec<FileProbe> = unique
+    // 4. Raw byte-split 7z validated by 32-byte Start Header expected total size + trailing NextHeader CRC-32.
+    // A middle slice that itself starts with a 7z header is not consumed until every
+    // candidate head has had a chance to assemble a CRC-proven set.
+    let mut sz_heads: Vec<FileProbe> = unique
         .iter()
         .filter(|pr| {
             !consumed.contains(&pr.path)
@@ -1039,6 +1275,12 @@ pub fn group_paths_into_jobs(
         })
         .cloned()
         .collect();
+    sz_heads.sort_by(|a, b| {
+        b.seven_zip_expected_total
+            .cmp(&a.seven_zip_expected_total)
+            .then_with(|| natural_sort_key(a).cmp(&natural_sort_key(b)))
+    });
+    let mut deferred_7z: Vec<Deferred7z> = Vec::new();
     for head in sz_heads {
         if consumed.contains(&head.path) {
             continue;
@@ -1056,24 +1298,52 @@ pub fn group_paths_into_jobs(
             .filter(|pr| {
                 !consumed.contains(&pr.path)
                     && pr.path != head.path
-                    && pr.detected_format.is_none()
                     && !pr.has_zip_eocd
+                    && (pr.detected_format.is_none()
+                        || (pr.detected_format.as_deref() == Some("7z") && !pr.is_polyglot))
             })
             .cloned()
             .collect();
-        let middles: Vec<FileProbe> = opaque.iter().filter(|p| p.size == chunk).cloned().collect();
-        let tails: Vec<FileProbe> = opaque
+        let mut middles: Vec<FileProbe> =
+            opaque.iter().filter(|p| p.size == chunk).cloned().collect();
+        let mut tails: Vec<FileProbe> = opaque
             .iter()
             .filter(|p| p.size == tail_size)
             .cloned()
             .collect();
+        let need_middles = if tail_size == chunk {
+            full_middles + 1
+        } else {
+            full_middles
+        };
+        if middles.len() < need_middles || (tail_size != chunk && tails.is_empty()) {
+            for pr in &unique {
+                if consumed.contains(&pr.path)
+                    || pr.path == head.path
+                    || !(pr.is_polyglot && pr.cover_format.is_none())
+                {
+                    continue;
+                }
+                if pr.size == chunk && middles.iter().all(|m| m.path != pr.path) {
+                    middles.push(pr.clone());
+                } else if pr.size == tail_size && tails.iter().all(|m| m.path != pr.path) {
+                    tails.push(pr.clone());
+                }
+            }
+        }
 
         let mut solved: Option<(Vec<FileProbe>, String)> = None;
         if tail_size == chunk {
             let need = full_middles + 1;
             if middles.len() >= need {
-                let slice = &middles[..need];
-                if need <= 5 {
+                let mut slice: Vec<FileProbe> = middles[..need].to_vec();
+                slice.sort_by_key(natural_sort_key);
+                let mut natural = vec![head.clone()];
+                natural.extend(slice.iter().cloned());
+                if verify_7z_tail_crc(&natural, head.archive_offset) {
+                    solved = Some((natural.clone(), "high".to_string()));
+                }
+                if solved.is_none() && need <= 5 {
                     for perm in permute_indices(need) {
                         let mut cand = vec![head.clone()];
                         for i in perm {
@@ -1086,15 +1356,23 @@ pub fn group_paths_into_jobs(
                     }
                 }
                 if solved.is_none() {
-                    let mut ord = vec![head.clone()];
-                    ord.extend(slice.iter().cloned());
-                    solved = Some((ord, "medium".to_string()));
+                    solved = Some((natural, "medium".to_string()));
                 }
             }
         } else if middles.len() >= full_middles && !tails.is_empty() {
-            let mid_slice = &middles[..full_middles];
-            for t in &tails {
-                if full_middles <= 5 {
+            let mut mid_sorted: Vec<FileProbe> = middles[..full_middles].to_vec();
+            mid_sorted.sort_by_key(natural_sort_key);
+            let mut tails_sorted = tails.clone();
+            tails_sorted.sort_by_key(natural_sort_key);
+            let mut natural = vec![head.clone()];
+            natural.extend(mid_sorted.iter().cloned());
+            natural.push(tails_sorted[0].clone());
+            if verify_7z_tail_crc(&natural, head.archive_offset) {
+                solved = Some((natural.clone(), "high".to_string()));
+            }
+            if solved.is_none() && full_middles <= 5 {
+                let mid_slice = &middles[..full_middles];
+                for t in &tails {
                     for perm in permute_indices(full_middles) {
                         let mut cand = vec![head.clone()];
                         for i in perm {
@@ -1106,64 +1384,99 @@ pub fn group_paths_into_jobs(
                             break;
                         }
                     }
-                }
-                if solved.is_some() {
-                    break;
+                    if solved.is_some() {
+                        break;
+                    }
                 }
             }
             if solved.is_none() {
-                let mut ord = vec![head.clone()];
-                ord.extend(mid_slice.iter().cloned());
-                ord.push(tails[0].clone());
-                solved = Some((ord, "medium".to_string()));
+                solved = Some((natural, "medium".to_string()));
             }
         }
 
         if let Some((ordered, conf)) = solved {
-            let total: u64 = ordered.iter().map(|p| p.size).sum();
-            for p in &ordered {
-                consumed.insert(p.path.clone());
+            if conf == "high" {
+                let total: u64 = ordered.iter().map(|p| p.size).sum();
+                for p in &ordered {
+                    consumed.insert(p.path.clone());
+                }
+                jobs.push(build_job(
+                    ordered,
+                    Some("7z".to_string()),
+                    head.archive_offset,
+                    total,
+                    Some(expected),
+                    "raw_split",
+                    false,
+                    "ready",
+                    UiMessage::default(),
+                    "high",
+                    settings,
+                    depth,
+                    parent_title.clone(),
+                ));
+            } else {
+                deferred_7z.push(Deferred7z {
+                    head: head.clone(),
+                    solved: Some((ordered, conf)),
+                });
             }
-            jobs.push(build_job(
-                ordered,
-                Some("7z".to_string()),
-                head.archive_offset,
-                total,
-                Some(expected),
-                "raw_split",
-                false,
-                if conf == "high" {
-                    "ready"
-                } else {
-                    "needs_order"
-                },
-                if conf == "high" {
-                    UiMessage::default()
-                } else {
-                    ui_msg("msg.needsOrder")
-                },
-                &conf,
-                settings,
-                depth,
-                parent_title.clone(),
-            ));
         } else {
-            consumed.insert(head.path.clone());
-            jobs.push(build_job(
-                vec![head.clone()],
-                Some("7z".to_string()),
-                head.archive_offset,
-                head.size,
-                Some(expected),
-                "raw_split",
-                false,
-                "incomplete",
-                ui_msg("msg.missingPartsUnknown"),
-                "incomplete",
-                settings,
-                depth,
-                parent_title.clone(),
-            ));
+            deferred_7z.push(Deferred7z {
+                head: head.clone(),
+                solved: None,
+            });
+        }
+    }
+    for Deferred7z { head, solved } in deferred_7z {
+        if consumed.contains(&head.path) {
+            continue;
+        }
+        let expected = head.seven_zip_expected_total.unwrap_or(head.size);
+        match solved {
+            Some((ordered, conf))
+                if ordered
+                    .iter()
+                    .all(|p| p.path == head.path || !consumed.contains(&p.path)) =>
+            {
+                let total: u64 = ordered.iter().map(|p| p.size).sum();
+                for p in &ordered {
+                    consumed.insert(p.path.clone());
+                }
+                jobs.push(build_job(
+                    ordered,
+                    Some("7z".to_string()),
+                    head.archive_offset,
+                    total,
+                    Some(expected),
+                    "raw_split",
+                    false,
+                    "needs_order",
+                    ui_msg("msg.needsOrder"),
+                    &conf,
+                    settings,
+                    depth,
+                    parent_title.clone(),
+                ));
+            }
+            _ => {
+                consumed.insert(head.path.clone());
+                jobs.push(build_job(
+                    vec![head.clone()],
+                    Some("7z".to_string()),
+                    head.archive_offset,
+                    head.size,
+                    Some(expected),
+                    "raw_split",
+                    false,
+                    "incomplete",
+                    ui_msg("msg.missingPartsUnknown"),
+                    "incomplete",
+                    settings,
+                    depth,
+                    parent_title.clone(),
+                ));
+            }
         }
     }
 

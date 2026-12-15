@@ -3,9 +3,11 @@ use super::{
     unsupported_method, Builtin7zExtractFail, PROGRESS_BYTES, PROGRESS_INTERVAL,
 };
 use crate::detector::ExtractSniff;
-use crate::models::{ArchiveJob, EngineSettings, ExtractProgress};
+use crate::models::{
+    member_is_selected, ArchiveJob, EngineSettings, ExtractProgress, MemberSelector,
+};
 use crate::win32::{long_path, write_zone_identifier};
-use sevenz_turbo::{Archive, Error, Password};
+use sevenz_turbo::{Archive, ArchiveEntry, Error, Password};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -61,6 +63,9 @@ impl OutGuard<'_> {
             written_bytes: written,
             total_bytes: self.total_bytes,
             indeterminate: false,
+            stage_label: None,
+            stage_index: None,
+            stage_total: None,
         });
     }
 }
@@ -182,6 +187,33 @@ fn abort_extract(
     Ok(())
 }
 
+fn entry_chosen(selected: Option<&[MemberSelector]>, index: Option<usize>) -> bool {
+    match (selected, index) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(list), Some(i)) => member_is_selected(Some(list), i),
+    }
+}
+
+/// Index of `entry` inside the archive file table. The walk passes a reference
+/// into that table, so the address is the archive index rather than the order
+/// the callback happens to run.
+pub(crate) fn archive_entry_index(
+    start: *const ArchiveEntry,
+    len: usize,
+    entry: &ArchiveEntry,
+) -> Option<usize> {
+    if start.is_null() || len == 0 {
+        return None;
+    }
+    let offset = unsafe { (entry as *const ArchiveEntry).offset_from(start) };
+    if offset < 0 {
+        return None;
+    }
+    let index = offset as usize;
+    (index < len).then_some(index)
+}
+
 fn collision_key(rel: &Path) -> String {
     // NTFS folds Unicode case, not just ASCII. `Über.dat` and `über.dat`
     // overwrite one file; the keys have to match or the first path stays
@@ -219,6 +251,7 @@ fn note_extracted_path(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn extract_7z_builtin(
     job: &ArchiveJob,
     stage_dir: &Path,
@@ -226,6 +259,7 @@ pub(super) fn extract_7z_builtin(
     settings: &EngineSettings,
     motw_raw: Option<&str>,
     cancel: &AtomicBool,
+    selected: Option<&[MemberSelector]>,
     on_progress: &mut dyn FnMut(&ExtractProgress),
 ) -> Result<(Vec<PathBuf>, usize, HashSet<PathBuf>), Builtin7zExtractFail> {
     let password = password.map(Password::from).unwrap_or_else(Password::empty);
@@ -281,9 +315,40 @@ pub(super) fn extract_7z_builtin(
     let mut clean_index: HashMap<String, PathBuf> = HashMap::new();
     let mut tainted: HashSet<String> = HashSet::new();
 
+    // `for_each_entries_direct` hands each entry as a reference into
+    // `archive.files`, including when folders are decoded out of order.
+    // The pointer is the archive index. A counter would follow visit order
+    // and would pick the anti-item's neighbor.
+    let files_ptr = reader.archive().files.as_ptr();
+    let files_len = reader.archive().files.len();
     let decoded = reader.for_each_entries_direct(|entry, src| {
         abort_extract(cancel, &cancelled, &bomb)?;
-        if entry.is_anti_item {
+        let index = archive_entry_index(files_ptr, files_len, entry);
+        if entry.is_anti_item || !entry_chosen(selected, index) {
+            if entry.has_stream() && entry.size() > 0 {
+                let mut guard = OutGuard {
+                    file: None,
+                    cancel,
+                    settings,
+                    total_compressed,
+                    written: &written,
+                    sniff: None,
+                    name: entry.name(),
+                    completed,
+                    total_entries,
+                    total_bytes,
+                    progress_mark: written.get(),
+                    progress_at: Instant::now(),
+                    on_progress,
+                    bomb: &bomb,
+                    cancelled: &cancelled,
+                };
+                if let Err(err) = sevenz_turbo::EntryRead::write_rest(src, &mut guard) {
+                    abort_extract(cancel, &cancelled, &bomb)?;
+                    return Err(Error::from(err));
+                }
+            }
+            abort_extract(cancel, &cancelled, &bomb)?;
             return Ok(true);
         }
         let blocked_entry = entry_is_symlink(entry);

@@ -21,20 +21,22 @@
 
   <!-- Compact always-on-top Mini Drop Orb layout -->
   <div id="orbShell" class="orb-mode-shell hidden">
-    <div class="row" style="min-width:0;">
-      <div class="brand-icon" style="border-radius:99px;width:34px;height:34px;">
-        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+    <div class="orb-left">
+      <button id="orbModeBtn" type="button" class="orb-mode-btn" title="" aria-label="">
+        <svg id="orbModeIcon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
           <path stroke-linecap="round" stroke-linejoin="round" d="M12 16V4m0 0l-3.5 3.5M12 4l3.5 3.5M5 17h14"/>
         </svg>
-      </div>
+        <span id="orbModeLabel" class="orb-mode-label"></span>
+      </button>
       <div style="min-width:0;">
         <div style="font-weight:600;font-size:12.5px;" id="orbTitle"></div>
-        <div style="font-size:11px;" class="text-mut truncate" id="orbSub"></div>
+        <div id="orbSub" class="text-mut truncate"></div>
       </div>
+      <div id="orbRecipeMenu" class="card orb-pop hidden"></div>
     </div>
-    <div class="row" style="gap:5px;">
+    <div class="orb-right">
       <button id="orbBrowseBtn" type="button" class="btn btn-secondary btn-xs"></button>
-      <button id="orbExtractBtn" type="button" class="btn btn-primary btn-xs"></button>
+      <button id="orbRunBtn" type="button" class="btn btn-primary btn-xs"></button>
       <button id="orbExpandBtn" type="button" class="icon-close">
         <svg width="15" height="15" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 8V4h4M20 8V4h-4M4 16v4h4M20 16v4h-4"/></svg>
       </button>
@@ -65,6 +67,14 @@
     </header>
 
     <nav id="mobileNav" class="mobile-nav"></nav>
+
+    <div id="mixedDropBanner" class="mixed-banner hidden">
+      <span id="mixedDropText"></span>
+      <div class="row">
+        <button id="mixedUnveil" type="button" class="btn btn-secondary btn-xs"></button>
+        <button id="mixedPack" type="button" class="btn btn-primary btn-xs"></button>
+      </div>
+    </div>
 
     <div class="workspace-split">
       <aside class="rail">
@@ -131,6 +141,20 @@
       inlinePwSave: true,
       statusMessage: null,
       boot: null,
+      packRecipeId: null,
+      packDraft: null,
+      packInsp: "check",
+      packPreview: null,
+      packResult: null,
+      packDest: "",
+      packStem: "",
+      packPrompt: "",
+      packOpen: null,
+      orbRecipeMenu: false,
+      historyFilter: "all",
+      memberQuery: "",
+      unchecked: {},
+      memberList: null,
     };
 
     const api = () => window.pywebview && window.pywebview.api;
@@ -311,6 +335,14 @@
       document.getElementById("btnCloseForum").setAttribute("aria-label", t("btn.close"));
       document.getElementById("dropOverlayTitle").textContent = t("drop.overlayTitle");
       document.getElementById("dropOverlaySub").textContent = t("drop.overlaySub");
+      const mixed = b.pendingMixedDrop;
+      const banner = document.getElementById("mixedDropBanner");
+      if (banner) {
+        banner.classList.toggle("hidden", !(mixed && mixed.count));
+        document.getElementById("mixedDropText").textContent = mixed ? t("pack.mixedDrop", { count: mixed.count || 0 }) : "";
+        document.getElementById("mixedUnveil").textContent = t("pack.mixedUnveil");
+        document.getElementById("mixedPack").textContent = t("pack.mixedPack");
+      }
 
       const langSel = document.getElementById("titleLangSelect");
       const sysLang = langName(b.systemLocale);
@@ -330,11 +362,140 @@
       const countTxt = t("status.counts", { ready, locked });
       document.getElementById("statusCounts").textContent = countTxt;
 
+      renderOrb();
+    }
+
+    const ORB_MODES = ["auto", "unveil", "pack"];
+    const ORB_MODE_ICONS = {
+      auto: '<path stroke-linecap="round" stroke-linejoin="round" d="M12 16V4m0 0l-3.5 3.5M12 4l3.5 3.5M5 17h14"/>',
+      unveil: '<path stroke-linecap="round" stroke-linejoin="round" d="M12 4v12m0 0l-3.5-3.5M12 16l3.5-3.5M5 20h14"/>',
+      pack: '<path stroke-linecap="round" stroke-linejoin="round" d="M12 16V4m0 0l-3.5 3.5M12 4l3.5 3.5M5 20h14"/>',
+    };
+
+    function rememberPackRecipe(id) {
+      if (!id) return;
+      ui.packRecipeId = id;
+      if (ui.packRecipeTold === id) return;
+      const tell = api() && api().remember_pack_recipe;
+      if (!tell) return;
+      ui.packRecipeTold = id;
+      tell(id).catch(() => {
+        if (ui.packRecipeTold === id) ui.packRecipeTold = null;
+      });
+    }
+
+    function packDiagHold() {
+      const lists = [
+        ui.packPreview && ui.packPreview.diagnostics,
+        ui.packResult && ui.packResult.diagnostics,
+      ];
+      const blocked = lists.some(list => (list || []).some(d => d && (d.severity === "error" || d.severity === "warning")));
+      return blocked ? "check" : null;
+    }
+
+    function orbPackHold() {
+      const b = ui.boot;
+      if (!b || b.packBusy) return null;
+      if (!activeRecipe()) return "recipe";
+      if (!(b.packSources || []).length) return null;
+      const draft = ensurePackDraft();
+      const policy = draft && draft.password_policy && draft.password_policy.type;
+      if (policy === "prompt_each_time") {
+        const pw = ui.packPrompt || "";
+        if (!pw.trim() || pw !== pw.trim()) return "password";
+      }
+      if ((policy === "vault_entry" || policy === "generate_and_save") && b.vaultLocked) return "vault";
+      return packDiagHold();
+    }
+
+    function recipeMenuOpen(mode, mixed, hold) {
+      if (mode !== "pack" || mixed) return false;
+      return !hold || hold === "password" || hold === "vault" || hold === "recipe";
+    }
+
+    function renderOrb() {
+      const b = ui.boot;
+      const shown = activeRecipe();
+      if (shown) rememberPackRecipe(shown.id);
+      const jobs = b.jobs || [];
+      const ready = jobs.filter(j => j.status === "ready").length;
+      const locked = jobs.filter(j => j.status === "locked").length;
+      const countTxt = t("status.counts", { ready, locked });
+      const mode = ORB_MODES.includes(b.settings.orb_drop_mode) ? b.settings.orb_drop_mode : "auto";
+      const mixed = b.pendingMixedDrop;
+      const hold = orbPackHold();
+      const review = !mixed && mode === "pack" && Boolean(hold);
+      const canPickRecipe = recipeMenuOpen(mode, mixed, hold);
+      const modeLabel = t(`orb.mode.${mode}`);
+      const modeBtn = document.getElementById("orbModeBtn");
+      modeBtn.dataset.mode = mode;
+      modeBtn.title = t("orb.modeCycle");
+      modeBtn.setAttribute("aria-label", t("orb.modeCycle"));
+      document.getElementById("orbModeLabel").textContent = modeLabel;
+      document.getElementById("orbModeIcon").innerHTML = ORB_MODE_ICONS[mode];
       document.getElementById("orbTitle").textContent = t("orb.title");
-      document.getElementById("orbSub").textContent = countTxt;
-      document.getElementById("orbBrowseBtn").textContent = t("btn.drop");
-      document.getElementById("orbExtractBtn").textContent = t("btn.unveil");
-      document.getElementById("orbExtractBtn").disabled = ready === 0 || b.extracting;
+
+      const sub = document.getElementById("orbSub");
+      const menu = document.getElementById("orbRecipeMenu");
+      const runBtn = document.getElementById("orbRunBtn");
+      const browseBtn = document.getElementById("orbBrowseBtn");
+      const expandBtn = document.getElementById("orbExpandBtn");
+      const recipeIdle = mode === "pack" && !mixed && !review;
+      let active = null;
+      if (canPickRecipe) {
+        const recipes = b.recipes || [];
+        const wanted = ui.packRecipeId || b.settings.default_recipe_id;
+        active = recipes.find(r => r.id === wanted) || recipes.find(r => r.id === b.settings.default_recipe_id) || recipes[0] || null;
+      }
+      menu.classList.toggle("hidden", !(canPickRecipe && ui.orbRecipeMenu));
+      menu.replaceChildren();
+      if (canPickRecipe && ui.orbRecipeMenu) {
+        for (const recipe of (b.recipes || [])) {
+          const item = el("button", "orb-pop-item" + (active && recipe.id === active.id ? " active" : ""), recipe.name || recipe.id);
+          item.type = "button";
+          item.addEventListener("click", () => {
+            ui.orbRecipeMenu = false;
+            ui.packRecipeId = recipe.id;
+            ui.packDraft = null;
+            ui.packPreview = null;
+            renderAll();
+          });
+          menu.appendChild(item);
+        }
+      }
+
+      if (mixed) {
+        sub.textContent = t("pack.mixedDrop", { count: mixed.count || 0 });
+        browseBtn.textContent = t("orb.mixedUnveil");
+        runBtn.textContent = t("orb.mixedPack");
+        runBtn.classList.remove("orb-review");
+      } else if (review) {
+        sub.textContent = t(`orb.review.${hold}`);
+        browseBtn.textContent = t("btn.drop");
+        runBtn.textContent = t("orb.reviewPill");
+        runBtn.classList.add("orb-review");
+      } else if (recipeIdle) {
+        sub.textContent = active ? (active.name || active.id) : t("orb.noRecipe");
+        browseBtn.textContent = t("btn.drop");
+        runBtn.textContent = t("btn.pack");
+        runBtn.classList.remove("orb-review");
+      } else {
+        sub.textContent = countTxt;
+        browseBtn.textContent = t("btn.drop");
+        runBtn.textContent = t("btn.unveil");
+        runBtn.classList.remove("orb-review");
+      }
+      sub.classList.toggle("orb-sub-recipe", canPickRecipe);
+      sub.title = canPickRecipe ? t("orb.switchRecipe") : "";
+      if (canPickRecipe) sub.setAttribute("aria-label", t("orb.switchRecipe"));
+      else sub.removeAttribute("aria-label");
+      const packing = !mixed && mode === "pack";
+      const noSources = !(b.packSources || []).length;
+      runBtn.disabled = Boolean(b.extracting)
+        || (packing && (Boolean(b.packBusy) || noSources))
+        || (!mixed && mode !== "pack" && ready === 0);
+      expandBtn.title = t("app.restoreWindow");
+      expandBtn.setAttribute("aria-label", t("app.restoreWindow"));
     }
 
     function renderNav() {
@@ -343,6 +504,7 @@
       const doneCnt = b.history.filter(h => h.status !== "undone").length;
       const items = [
         { id: "queue", label: t("nav.queue"), badge: b.jobs.length, alert: actionCnt > 0, icon: `<path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16M4 18h10"/>` },
+        { id: "pack", label: t("nav.pack"), badge: (b.packSources || []).length || null, alert: false, icon: `<path stroke-linecap="round" stroke-linejoin="round" d="M21 8v8a2 2 0 01-2 2H5a2 2 0 01-2-2V8m18 0l-9 5-9-5m18 0l-9-5-9 5"/>` },
         { id: "vault", label: t("nav.vault"), badge: b.vault.length, alert: false, icon: `<path stroke-linecap="round" stroke-linejoin="round" d="M15 7a4 4 0 11-7.75 1.38L3 12.63V16h3v-2h2v-2h1.62A4 4 0 0115 7z"/>` },
         { id: "history", label: t("nav.history"), badge: doneCnt || null, alert: false, icon: `<path stroke-linecap="round" stroke-linejoin="round" d="M12 8v4l3 2m6-2a9 9 0 11-18 0 9 9 0 0118 0z"/>` },
         { id: "settings", label: t("nav.settings"), badge: null, alert: false, icon: `<path stroke-linecap="round" stroke-linejoin="round" d="M12 15a3 3 0 100-6 3 3 0 000 6z"/><path stroke-linecap="round" stroke-linejoin="round" d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 11-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 11-4 0v-.09a1.65 1.65 0 00-1-1.51 1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 11-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 110-4h.09a1.65 1.65 0 001.51-1 1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 112.83-2.83l.06.06a1.65 1.65 0 001.82.33H9a1.65 1.65 0 001-1.51V3a2 2 0 114 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 112.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 110 4h-.09c-.66 0-1.25.4-1.51 1z"/>` },
@@ -468,6 +630,69 @@
       `;
     }
 
+    function entryIndexOf(member, fallback) {
+      return Number.isInteger(member.entryIndex) ? member.entryIndex : fallback;
+    }
+
+    function isEntryChecked(job, entryIndex) {
+      const off = ui.unchecked[job.id];
+      return !(off && off.has(entryIndex));
+    }
+
+    function setEntryChecked(job, entryIndex, on) {
+      if (!ui.unchecked[job.id]) ui.unchecked[job.id] = new Set();
+      if (on) ui.unchecked[job.id].delete(entryIndex);
+      else ui.unchecked[job.id].add(entryIndex);
+    }
+
+    function visibleMembers(job) {
+      const listed = ui.memberList;
+      if (listed && listed.jobId === job.id && listed.query === ui.memberQuery) return listed.members;
+      const rows = job.members || [];
+      const q = (ui.memberQuery || "").trim().toLowerCase();
+      if (!q) return rows;
+      return rows.filter(m => String(m.name || "").toLowerCase().includes(q));
+    }
+
+    function viewIsPartial(job, visible) {
+      if ((ui.memberQuery || "").trim()) return true;
+      if ((job.memberTotalCount || 0) > (job.members || []).length) return true;
+      const listed = ui.memberList;
+      return !!(listed && listed.jobId === job.id && listed.total > visible.length);
+    }
+
+    async function extractIndexes(job) {
+      const off = new Set(ui.unchecked[job.id]);
+      if (!off.size) return null;
+      // Filtering and paging change the view, never the set of checked entries.
+      const members = [...job.members];
+      while (members.length < job.memberTotalCount) {
+        const page = await api().list_job_members(job.id, members.length, 500, "");
+        if (!page?.ok || !page.members.length) throw new Error("Missing archive members");
+        members.push(...page.members);
+      }
+      return members.flatMap((m, i) => {
+        const index = entryIndexOf(m, i);
+        return m.isDir || off.has(index) ? [] : [index];
+      });
+    }
+
+    async function extractOne(jobId, pickDestination) {
+      const job = ui.boot.jobs.find(j => j.id === jobId);
+      if (!job) return;
+      let indexes;
+      try {
+        indexes = await extractIndexes(job);
+      } catch {
+        toast(t("toast.extractFailed"), "warn");
+        return;
+      }
+      const res = await api().extract_jobs_async([job.id], pickDestination, indexes);
+      if (res && res.cancelled) return;
+      noteUnzipStarted(res);
+      if (res && res.state) await useState(res.state);
+    }
+
     function memberNotice(job, m, settings) {
       const blocked = (m.zipSlip && settings.block_zip_slip) || m.symlink;
       if (m.symlink) return `<span class="badge b-error" style="font-size:10px;padding:1px 6px;">${esc(t("insp.flagSymlink"))}</span>`;
@@ -475,6 +700,260 @@
       if (m.risky && settings.warn_executables) return `<span class="badge b-warning" style="font-size:10px;padding:1px 6px;">${esc(t("insp.flagExec"))}</span>`;
       if (m.encrypted) return `<span class="text-mut">${esc(job.matchedLabel ? t("insp.flagUnlocked") : t("insp.flagEncrypted"))}</span>`;
       return "";
+    }
+
+    function bytesFromBase64(data) {
+      const bin = atob(data || "");
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+
+    function previewLooksRejected(bytes) {
+      const head = new TextDecoder("utf-8", { fatal: false }).decode(bytes.slice(0, 64)).trim().toLowerCase();
+      return head.startsWith("<svg") || head.startsWith("<html") || head.startsWith("<!doctype") || head.startsWith("<script");
+    }
+
+    function previewImageMime(bytes) {
+      if (previewLooksRejected(bytes)) return "";
+      if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
+      if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+      if (bytes.length >= 6) {
+        const sig = String.fromCharCode(...bytes.slice(0, 6));
+        if (sig === "GIF87a" || sig === "GIF89a") return "image/gif";
+      }
+      if (bytes.length >= 12 && String.fromCharCode(...bytes.slice(0, 4)) === "RIFF" && String.fromCharCode(...bytes.slice(8, 12)) === "WEBP") return "image/webp";
+      return "";
+    }
+
+    function showPreviewMessage(text) {
+      const box = document.getElementById("memberPreview");
+      if (!box) return;
+      box.replaceChildren();
+      const p = document.createElement("p");
+      p.textContent = text;
+      box.appendChild(p);
+    }
+
+    async function previewMember(job, member) {
+      const res = await api().preview_member(job.id, entryIndexOf(member, 0));
+      const box = document.getElementById("memberPreview");
+      if (!box) return;
+      box.replaceChildren();
+      if (!res || res.ok === false) {
+        showPreviewMessage(t(res && res.reason === "tooLarge" ? "insp.previewTooLarge" : "insp.previewRejected"));
+        return;
+      }
+      if (res.kind === "image") {
+        const bytes = bytesFromBase64(res.data);
+        const mime = previewImageMime(bytes);
+        if (!mime || previewLooksRejected(bytes)) {
+          showPreviewMessage(t("insp.previewRejected"));
+          return;
+        }
+        const img = document.createElement("img");
+        img.alt = "";
+        img.src = `data:${mime};base64,${res.data}`;
+        box.appendChild(img);
+        return;
+      }
+      const pre = document.createElement("pre");
+      pre.textContent = res.text || "";
+      box.appendChild(pre);
+    }
+
+    async function editZip(job, op, ...args) {
+      const res = await api().zip_edit(job.id, op, ...args);
+      if (res?.ok) {
+        if (ui.memberList?.jobId === job.id) ui.memberList = null;
+        if (op === "remove" && ui.unchecked[job.id]) {
+          const [removed] = args;
+          const off = [...ui.unchecked[job.id]].filter(i => i !== removed);
+          ui.unchecked[job.id] = new Set(off.map(i => i > removed ? i - 1 : i));
+        }
+      }
+      if (res?.state) await useState(res.state);
+      toast(res?.ok ? t("toast.zipSaved") : t("toast.zipRejected"), res?.ok ? "success" : "warn");
+    }
+
+    function mountMemberTree() {
+      const host = document.getElementById("memberTree");
+      const job = (ui.boot && ui.boot.jobs || []).find(j => j.id === ui.selectedJobId);
+      if (!host || !job) return;
+      const visible = visibleMembers(job).filter(member => ui.showBlocked || !member.zipSlip);
+      const partial = viewIsPartial(job, visible);
+      const selectBtn = document.getElementById("memberSelectVisible");
+      if (selectBtn) {
+        selectBtn.textContent = partial
+          ? t("insp.selectVisible", { count: visible.length, total: job.memberTotalCount || visible.length })
+          : t("insp.selectAll", { count: visible.length });
+        selectBtn.onclick = () => {
+          visible.forEach((m, i) => setEntryChecked(job, entryIndexOf(m, i), true));
+          renderMain();
+        };
+      }
+      const filter = document.getElementById("memberFilter");
+      if (filter) {
+        filter.addEventListener("change", async () => {
+          ui.memberQuery = filter.value;
+          if ((ui.memberQuery || "").trim() || (job.memberTotalCount || 0) > (job.members || []).length) {
+            const res = await api().list_job_members(job.id, 0, 500, ui.memberQuery);
+            ui.memberList = res && res.ok ? { jobId: job.id, query: ui.memberQuery, members: res.members || [], total: res.total || 0 } : null;
+          } else {
+            ui.memberList = null;
+          }
+          renderMain();
+        });
+      }
+      host.replaceChildren();
+      const root = { dirs: new Map(), files: [] };
+      visible.forEach((member, index) => {
+        const parts = String(member.name || "").split("/").filter(Boolean);
+        let node = root;
+        const dirParts = member.isDir ? parts : parts.slice(0, -1);
+        dirParts.forEach(seg => {
+          if (!node.dirs.has(seg)) node.dirs.set(seg, { dirs: new Map(), files: [] });
+          node = node.dirs.get(seg);
+        });
+        if (!member.isDir) node.files.push({ member, index, leaf: parts[parts.length - 1] || member.name || "" });
+      });
+      const settings = ui.boot.settings || {};
+      const filesUnder = node => {
+        const out = [...node.files];
+        node.dirs.forEach(child => out.push(...filesUnder(child)));
+        return out;
+      };
+      const paint = (parent, node, depth) => {
+        node.dirs.forEach((child, name) => {
+          const row = document.createElement("div");
+          row.className = "tree-row";
+          row.style.paddingLeft = `${8 + depth * 14}px`;
+          const box = document.createElement("input");
+          box.type = "checkbox";
+          const files = filesUnder(child);
+          const on = files.filter(file => isEntryChecked(job, entryIndexOf(file.member, file.index))).length;
+          box.checked = files.length > 0 && on === files.length;
+          box.indeterminate = on > 0 && on < files.length;
+          box.addEventListener("change", () => {
+            files.forEach(file => setEntryChecked(job, entryIndexOf(file.member, file.index), box.checked));
+            renderMain();
+          });
+          const label = document.createElement("span");
+          label.className = "tree-name";
+          label.textContent = name;
+          row.append(box, label);
+          parent.appendChild(row);
+          paint(parent, child, depth + 1);
+        });
+        node.files.forEach(file => {
+          const row = document.createElement("div");
+          const blocked = (file.member.zipSlip && settings.block_zip_slip) || file.member.symlink;
+          row.className = `tree-row${blocked ? " row-blocked" : ""}`;
+          row.style.paddingLeft = `${8 + depth * 14}px`;
+          const box = document.createElement("input");
+          box.type = "checkbox";
+          const entryIndex = entryIndexOf(file.member, file.index);
+          box.checked = isEntryChecked(job, entryIndex);
+          box.addEventListener("change", () => {
+            setEntryChecked(job, entryIndex, box.checked);
+            renderMain();
+          });
+          const label = document.createElement("span");
+          label.className = "tree-name";
+          label.textContent = file.leaf;
+          label.addEventListener("click", () => previewMember(job, file.member));
+          const size = document.createElement("span");
+          size.className = "text-sec";
+          size.textContent = fmtBytes(file.member.size);
+          row.append(box, label, size);
+          if (job.zipEditable) {
+            const rename = document.createElement("button");
+            rename.type = "button";
+            rename.className = "btn btn-secondary btn-xs";
+            rename.textContent = t("insp.renameEntry");
+            rename.addEventListener("click", async () => {
+              const input = document.createElement("input");
+              input.className = "input";
+              input.value = file.leaf;
+              row.appendChild(input);
+              input.addEventListener("change", async () => {
+                await editZip(job, "rename", entryIndex, input.value);
+              }, { once: true });
+            });
+            const remove = document.createElement("button");
+            remove.type = "button";
+            remove.className = "btn btn-secondary btn-xs";
+            remove.textContent = t("insp.removeEntry");
+            remove.addEventListener("click", async () => {
+              await editZip(job, "remove", entryIndex);
+            });
+            row.append(rename, remove);
+          }
+          parent.appendChild(row);
+        });
+      };
+      paint(host, root, 0);
+      const tools = document.getElementById("memberTools");
+      if (tools) {
+        tools.replaceChildren();
+        const testBtn = document.createElement("button");
+        testBtn.type = "button";
+        testBtn.className = "btn btn-secondary btn-xs";
+        testBtn.textContent = t("insp.testArchive");
+        testBtn.addEventListener("click", async () => {
+          const res = await api().test_archive(job.id);
+          toast(res && res.ok ? t("toast.testOk") : t("toast.testFail"), res && res.ok ? "success" : "warn");
+        });
+        const hashBtn = document.createElement("button");
+        hashBtn.type = "button";
+        hashBtn.className = "btn btn-secondary btn-xs";
+        hashBtn.textContent = t("insp.fileHash");
+        hashBtn.addEventListener("click", async () => {
+          const path = job.parts && job.parts[0] && job.parts[0].path;
+          const res = await api().hash_file(path || "");
+          if (!res || res.ok === false) {
+            toast(t("toast.testFail"), "warn");
+            return;
+          }
+          showPreviewMessage(t("toast.hashReady", { crc: res.crc32, sha: res.sha256 }));
+        });
+        tools.append(testBtn, hashBtn);
+        if (job.zipEditable) {
+          const addBtn = document.createElement("button");
+          addBtn.type = "button";
+          addBtn.className = "btn btn-secondary btn-xs";
+          addBtn.textContent = t("insp.addToZip");
+          addBtn.addEventListener("click", async () => {
+            const picked = await api().pick_add_path();
+            if (!picked || !picked.path) return;
+            const leaf = String(picked.path).split(/[\\/]/).pop();
+            await editZip(job, "add", leaf, picked.path);
+          });
+          const note = document.createElement("input");
+          note.className = "input";
+          note.placeholder = t("insp.archiveNote");
+          note.setAttribute("aria-label", t("insp.archiveNote"));
+          const saveNote = document.createElement("button");
+          saveNote.type = "button";
+          saveNote.className = "btn btn-secondary btn-xs";
+          saveNote.textContent = t("insp.saveNote");
+          saveNote.addEventListener("click", async () => {
+            await editZip(job, "comment", note.value);
+          });
+          tools.append(addBtn, note, saveNote);
+        }
+      }
+      const stage = document.getElementById("btnStagePack");
+      if (stage) {
+        stage.addEventListener("click", async () => {
+          const path = job.parts && job.parts[0] && job.parts[0].path;
+          if (!path) return;
+          const res = await api().add_pack_sources(path);
+          if (res && res.state) await useState(res.state);
+          ui.activeTab = "pack";
+          renderAll();
+        });
+      }
     }
 
     function renderInspector(job) {
@@ -511,7 +990,6 @@
         } else if (!job.members.length) {
           body = `<div class="empty-box text-mut" style="font-size:12px;">${esc(tm(job.statusMessage))}</div>`;
         } else {
-          const rows = job.members.filter(m => ui.showBlocked || !m.zipSlip);
           const warnings = job.warningMessages || [];
           body = `
             <div class="stack-sm">
@@ -539,29 +1017,14 @@
                   </label>
                 ` : ""}
               </div>
-              <div class="table-wrap" style="max-height:310px;overflow-y:auto;">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>${esc(t("insp.colEntry"))}</th>
-                      <th class="text-right">${esc(t("insp.colSize"))}</th>
-                      <th class="text-right">${esc(t("insp.colStatus"))}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    ${rows.map(m => {
-                      const blocked = (m.zipSlip && s.block_zip_slip) || m.symlink;
-                      return `
-                        <tr class="${blocked ? "row-blocked" : ""}">
-                          <td class="mono break-all ${blocked ? "line-through" : ""}" style="font-size:11px;">${esc(m.name)}</td>
-                          <td class="text-right text-sec" style="white-space:nowrap;">${m.isDir ? "—" : fmtBytes(m.size)}</td>
-                          <td class="text-right" style="white-space:nowrap;">${memberNotice(job, m, s)}</td>
-                        </tr>
-                      `;
-                    }).join("")}
-                  </tbody>
-                </table>
+              ${job.editBlocked ? `<div class="alert-warn"><div>${esc(t("insp.editInstead"))}</div><div class="row" style="gap:6px;margin-top:6px;"><button type="button" id="btnStagePack" class="btn btn-secondary btn-xs">${esc(t("insp.stageInPack"))}</button></div></div>` : ""}
+              <div class="row" style="gap:6px;">
+                <input id="memberFilter" class="input" style="flex:1;" value="${esc(ui.memberQuery)}" placeholder="${esc(t("insp.filterNames"))}" aria-label="${esc(t("insp.filterNames"))}" />
+                <button type="button" id="memberSelectVisible" class="btn btn-secondary btn-xs"></button>
               </div>
+              <div id="memberTree" class="member-tree"></div>
+              <div id="memberPreview" class="member-preview"></div>
+              <div id="memberTools" class="row" style="gap:6px;flex-wrap:wrap;"></div>
             </div>
           `;
         }
@@ -771,8 +1234,25 @@
       `;
     }
 
+    function historyVisible(h) {
+      if (ui.historyFilter === "packed") return h.kind === "pack";
+      if (ui.historyFilter === "unveiled") return h.kind !== "pack";
+      return true;
+    }
+
+    function historyStatusLabel(h) {
+      if (h.status === "undone") return t("history.undone");
+      if (h.status === "partial_undo") return t("history.partialUndo", { count: h.undo_skipped || 0 });
+      return t("history.verified");
+    }
+
     function renderHistory() {
-      const hList = ui.boot.history;
+      const hList = (ui.boot.history || []).filter(historyVisible);
+      const filters = [
+        ["all", "history.filterAll"],
+        ["unveiled", "history.filterUnveiled"],
+        ["packed", "history.filterPacked"],
+      ];
       return `
         <div class="stack-md">
           <div class="row-between">
@@ -780,16 +1260,24 @@
               <h1 style="margin:0;font-size:16px;">${esc(t("history.title"))}</h1>
               <p class="text-sec" style="margin:2px 0 0;font-size:12px;">${esc(t("history.sub"))}</p>
             </div>
-            <button id="btnClearHist" type="button" class="btn btn-secondary" ${hList.length ? "" : "disabled"}>${esc(t("btn.clearLog"))}</button>
+            <button id="btnClearHist" type="button" class="btn btn-secondary" ${ui.boot.history.length ? "" : "disabled"}>${esc(t("btn.clearLog"))}</button>
           </div>
-          ${hList.length ? `<div class="stack-sm">${hList.map(h => `
+          <div class="row-wrap">
+            ${filters.map(([id, key]) => `<button type="button" data-hist-filter="${id}" class="pill ${ui.historyFilter === id ? "active" : ""}">${esc(t(key))}</button>`).join("")}
+          </div>
+          ${hList.length ? `<div class="stack-sm">${hList.map(h => {
+            const undoBlocked = h.status === "undone" || h.status === "partial_undo" || h.sources_deleted || h.overwrote_existing;
+            const undoTitle = h.overwrote_existing ? t("history.undoOverwrote") : (h.sources_deleted ? t("history.undoUnavailableDeleted") : "");
+            const kindLabel = h.kind === "pack" ? t("history.kindPacked") : t("history.kindUnveiled");
+            return `
             <div class="card" style="padding:12px 14px;${h.status === "undone" ? "opacity:0.65;" : ""}">
               <div class="row-between">
                 <div style="min-width:0;">
                   <div class="row-wrap" style="gap:7px;">
                     <span style="font-weight:600;">${esc(h.title)}</span>
+                    <span class="tag-mini">${esc(kindLabel)}</span>
                     ${h.disguise_label ? `<span class="tag-mini">${esc(displayLabel(h.disguise_label))}</span>` : ""}
-                    <span class="badge ${h.status === "undone" ? "b-skipped" : "b-ready"}">${esc(h.status === "undone" ? t("history.undone") : t("history.verified"))}</span>
+                    <span class="badge ${h.status === "undone" || h.status === "partial_undo" ? "b-skipped" : "b-ready"}">${esc(historyStatusLabel(h))}</span>
                   </div>
                   <div class="mono text-sec break-all" style="font-size:11.5px;margin-top:3px;">${esc(h.output_dir)}</div>
                   <div class="row-wrap text-mut" style="font-size:11px;margin-top:3px;gap:12px;">
@@ -805,11 +1293,12 @@
                 <div class="row">
                   <button type="button" data-open-path="${esc(h.output_dir)}" class="btn btn-secondary btn-xs" ${h.status === "undone" ? "disabled" : ""}>${esc(t("btn.openFolder"))}</button>
                   <button type="button" data-copy-path="${esc(h.output_dir)}" class="btn btn-secondary btn-xs">${esc(t("btn.copyPath"))}</button>
-                  <button type="button" data-undo="${h.record_id}" class="btn btn-secondary btn-xs" ${h.sources_deleted ? `title="${esc(t("history.undoUnavailableDeleted"))}"` : ""} ${h.status === "undone" || h.sources_deleted ? "disabled" : ""}>${esc(t("btn.undoExtract"))}</button>
+                  <button type="button" data-undo="${h.record_id}" class="btn btn-secondary btn-xs" ${undoTitle ? `title="${esc(undoTitle)}"` : ""} ${undoBlocked ? "disabled" : ""}>${esc(t("btn.undoExtract"))}</button>
                 </div>
               </div>
             </div>
-          `).join("")}</div>` : `
+          `;
+          }).join("")}</div>` : `
             <div class="card empty-box stack-sm" style="align-items:center;">
               <div style="font-weight:600;">${esc(t("history.emptyTitle"))}</div>
               <div class="text-mut" style="font-size:12px;max-width:380px;">${esc(t("history.emptySub"))}</div>
@@ -900,6 +1389,53 @@
             ` : ""}
           </div>
 
+          <div class="settings-sec-head">${esc(t("settings.secPack"))}</div>
+          <div class="card settings-card">
+            <div class="settings-row">
+              <div style="flex:1;min-width:200px;">
+                <div class="settings-title">${esc(t("settings.rarPath"))}</div>
+                <div class="settings-desc">${esc(t("settings.rarPathDesc"))}</div>
+              </div>
+              <div class="row">
+                <input data-set="rar_path" type="text" class="input" style="width:240px;" value="" aria-label="${esc(t("settings.rarPath"))}" />
+                <button id="btnPickRar" type="button" class="btn btn-secondary">${esc(t("btn.browse"))}</button>
+              </div>
+            </div>
+            <div class="settings-row">
+              <div style="flex:1;min-width:200px;">
+                <div class="settings-title">${esc(t("settings.par2Path"))}</div>
+                <div class="settings-desc">${esc(t("settings.par2PathDesc"))}</div>
+              </div>
+              <div class="row">
+                <input data-set="par2_path" type="text" class="input" style="width:240px;" value="" aria-label="${esc(t("settings.par2Path"))}" />
+                <button id="btnPickPar2" type="button" class="btn btn-secondary">${esc(t("btn.browse"))}</button>
+              </div>
+            </div>
+            <div class="settings-row">
+              <div>
+                <div class="settings-title">${esc(t("settings.defaultRecipe"))}</div>
+                <div class="settings-desc">${esc(t("settings.defaultRecipeDesc"))}</div>
+              </div>
+              <select data-set="default_recipe_id" class="select" aria-label="${esc(t("settings.defaultRecipe"))}"></select>
+            </div>
+            ${sw("copy_share_card_on_shell_pack", t("settings.shareCard"), t("settings.shareCardDesc"))}
+            ${sw("show_shell_pack_done_toast", t("settings.packToast"), t("settings.packToastDesc"))}
+            <div class="settings-row">
+              <div style="flex:1;min-width:200px;">
+                <div class="settings-title">${esc(t("settings.contextMenu"))}</div>
+                <div class="settings-desc">${esc(t("settings.contextMenuDesc"))}</div>
+              </div>
+              <button type="button" class="btn btn-secondary" id="btnContextMenu">${esc(t(b.contextMenuRegistered ? "settings.contextMenuOff" : "settings.contextMenuOn"))}</button>
+            </div>
+            <div class="settings-row">
+              <div style="flex:1;min-width:200px;">
+                <div class="settings-title">${esc(t("settings.fileAssoc"))}</div>
+                <div class="settings-desc">${esc(t("settings.fileAssocDesc"))}</div>
+              </div>
+              <button type="button" class="btn btn-secondary" id="btnFileAssoc">${esc(t(b.fileAssociationsRegistered ? "settings.fileAssocOff" : "settings.fileAssocOn"))}</button>
+            </div>
+          </div>
+
           <details class="advanced">
             <summary>${esc(t("settings.secAdvanced"))}</summary>
             <div class="settings-card">
@@ -954,12 +1490,626 @@
       `;
     }
 
+    function freshRecipeId(name) {
+      const taken = new Set(((ui.boot && ui.boot.recipes) || []).map(r => r.id));
+      let base = String(name || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+      if (base.length > 32) base = base.slice(0, 32).replace(/-+$/g, "");
+      if (!base || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(base)) base = "recipe";
+      let id = base;
+      let n = 2;
+      while (taken.has(id)) {
+        const suffix = "-" + n;
+        id = (base + suffix).slice(0, 40).replace(/-+$/g, "");
+        if (!id) id = "recipe" + suffix;
+        n += 1;
+        if (n > 200) return "recipe-" + n;
+      }
+      return id;
+    }
+
+    function activeRecipe() {
+      const b = ui.boot;
+      const list = (b && b.recipes) || [];
+      const wanted = ui.packRecipeId || (b && b.settings && b.settings.default_recipe_id);
+      return list.find(r => r.id === wanted) || list.find(r => r.id === (b && b.settings && b.settings.default_recipe_id)) || list[0] || null;
+    }
+
+    function ensurePackDraft() {
+      const found = activeRecipe();
+      if (!found) {
+        ui.packDraft = null;
+        return null;
+      }
+      if (ui.packDraft && ui.packDraft.id === found.id) return ui.packDraft;
+      ui.packDraft = JSON.parse(JSON.stringify(found));
+      ui.packRecipeId = found.id;
+      return ui.packDraft;
+    }
+
+    function stageLabel(stage) {
+      const key = {
+        compress: "pack.stageCompress",
+        split: "pack.stageSplit",
+        rename: "pack.stageRename",
+        strip_pk: "pack.stageStrip",
+        carrier_prepend: "pack.stageCarrier",
+        random_zip_comment: "pack.stageComment",
+        parity_par2: "pack.stagePar2",
+      }[stage.type] || "pack.stageCompress";
+      return t(key);
+    }
+
+    function blankStage(type) {
+      const hasCompress = ((ui.packDraft && ui.packDraft.stages) || []).some(s => s.type === "compress" && s.enabled);
+      if (type === "compress") {
+        return { type: "compress", enabled: true, format: "zip", level: hasCompress ? "store" : "normal", encrypt_headers: false, exclude_globs: [], strip_metadata: false, rar_recovery_pct: null };
+      }
+      if (type === "split") return { type: "split", enabled: true, mode: { mode: "raw_bytes", bytes: 65536 } };
+      if (type === "rename") return { type: "rename", enabled: true, pattern: { pattern: "keep_stem" }, suffix: null };
+      if (type === "strip_pk") return { type: "strip_pk", enabled: true };
+      if (type === "carrier_prepend") return { type: "carrier_prepend", enabled: true, carrier_path: "" };
+      if (type === "random_zip_comment") return { type: "random_zip_comment", enabled: true, byte_len: 32 };
+      return { type: "parity_par2", enabled: true, redundancy_pct: 5 };
+    }
+
+    function renderPack() {
+      const b = ui.boot;
+      const busy = Boolean(b.packBusy);
+      const checkOn = ui.packInsp !== "output";
+      return `
+        <div class="stack-md pack-wrap">
+          <div class="drop-zone">
+            <div class="row" style="flex:1;min-width:240px;gap:14px;">
+              <div class="drop-icon">
+                <svg width="20" height="20" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M12 16V4m0 0l-4 4m4-4l4 4M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2"/>
+                </svg>
+              </div>
+              <div class="drop-copy">
+                <h1>${esc(t("pack.title"))}</h1>
+                <p>${esc(t("pack.sub"))}</p>
+              </div>
+            </div>
+            <div class="row-wrap">
+              <button id="packAddFiles" type="button" class="btn btn-secondary">${esc(t("pack.addFiles"))}</button>
+              <button id="packAddFolder" type="button" class="btn btn-secondary">${esc(t("pack.addFolder"))}</button>
+              <button id="packRemask" type="button" class="btn btn-secondary${b.packReMask ? " active" : ""}" aria-pressed="${b.packReMask ? "true" : "false"}">${esc(t("pack.remask"))}</button>
+            </div>
+          </div>
+          <div id="packSourceList" class="card pack-sources"></div>
+          <div class="pack-grid">
+            <div class="stack-sm">
+              <div class="row-wrap">
+                <select id="packRecipeSelect" class="select" aria-label="${esc(t("pack.title"))}"></select>
+                <button id="packSave" type="button" class="btn btn-secondary btn-xs">${esc(t("pack.save"))}</button>
+                <button id="packSaveAs" type="button" class="btn btn-secondary btn-xs">${esc(t("pack.saveAs"))}</button>
+                <button id="packDuplicate" type="button" class="btn btn-secondary btn-xs">${esc(t("pack.duplicate"))}</button>
+                <button id="packImport" type="button" class="btn btn-secondary btn-xs">${esc(t("pack.import"))}</button>
+                <button id="packExport" type="button" class="btn btn-secondary btn-xs">${esc(t("pack.export"))}</button>
+              </div>
+              <div id="packPinRow" class="row-wrap"></div>
+              <div id="packStageList" class="stack-sm"></div>
+              <div class="row">
+                <button id="packAddStageBtn" type="button" class="btn btn-secondary">${esc(t("pack.addStage"))}</button>
+              </div>
+              <div id="packAddMenu" class="card pack-menu hidden"></div>
+            </div>
+            <div class="card pack-side">
+              <div class="row-wrap pack-tabs">
+                <button type="button" data-pack-tab="output" class="pill ${checkOn ? "" : "active"}">${esc(t("pack.output"))}</button>
+                <button type="button" data-pack-tab="check" class="pill ${checkOn ? "active" : ""}">${esc(t("pack.dryCheck"))}</button>
+              </div>
+              <div id="packOutput" class="${checkOn ? "hidden" : "stack-sm"}"></div>
+              <div id="packCheck" class="${checkOn ? "stack-sm" : "hidden"}"></div>
+            </div>
+          </div>
+          <div id="packProgress" class="pack-progress ${busy ? "" : "hidden"}"></div>
+          <div id="packDrawer" class="card pack-drawer hidden"></div>
+          <div class="pack-footer row-between">
+            <button id="packClear" type="button" class="btn btn-secondary">${esc(t("pack.clear"))}</button>
+            <div class="row">
+              <button id="packRefresh" type="button" class="btn btn-secondary">${esc(t("pack.refresh"))}</button>
+              <button id="packRun" type="button" class="btn btn-primary" ${busy ? "disabled" : ""}>${esc(t("pack.packReady", { count: ((b.packSources || []).length) }))}</button>
+              <button id="packCancel" type="button" class="btn btn-secondary" ${busy ? "" : "disabled"}>${esc(t("pack.cancel"))}</button>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    function el(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text != null) node.textContent = text;
+      return node;
+    }
+
+    function fillPack() {
+      const draft = ensurePackDraft();
+      const b = ui.boot;
+      const sources = b.packSources || [];
+      const list = document.getElementById("packSourceList");
+      if (!list) return;
+      list.replaceChildren();
+      if (!sources.length) {
+        list.appendChild(el("div", "pack-empty", t("pack.sourcesEmpty")));
+      } else {
+        let total = 0;
+        for (const src of sources) {
+          total += Number(src.bytes) || 0;
+          const row = el("div", "pack-source-row");
+          row.appendChild(el("span", "truncate", src.name || src.path || ""));
+          const bytes = el("span", "text-mut", fmtBytes(Number(src.bytes) || 0));
+          const remove = el("button", "btn btn-secondary btn-xs", t("btn.remove"));
+          remove.type = "button";
+          remove.addEventListener("click", async () => {
+            const res = await api().remove_pack_source(src.path);
+            if (res.state) await useState(res.state);
+          });
+          row.appendChild(bytes);
+          row.appendChild(remove);
+          list.appendChild(row);
+        }
+        list.appendChild(el("div", "text-sec", t("pack.bytesTotal", { bytes: fmtBytes(total) })));
+      }
+      const select = document.getElementById("packRecipeSelect");
+      select.replaceChildren();
+      for (const recipe of (b.recipes || [])) {
+        const opt = document.createElement("option");
+        opt.value = recipe.id;
+        opt.textContent = recipe.name || recipe.id;
+        opt.selected = draft && recipe.id === draft.id;
+        select.appendChild(opt);
+      }
+      const pins = document.getElementById("packPinRow");
+      pins.replaceChildren();
+      if (draft) {
+        for (const slot of [1, 2, 3]) {
+          const btn = el("button", "btn btn-secondary btn-xs" + (draft.pinned_slot === slot ? " active" : ""), t("pack.pin", { slot }));
+          btn.type = "button";
+          btn.setAttribute("aria-pressed", draft.pinned_slot === slot ? "true" : "false");
+          btn.addEventListener("click", () => {
+            draft.pinned_slot = draft.pinned_slot === slot ? null : slot;
+            renderMain();
+          });
+          pins.appendChild(btn);
+        }
+        const bundle = draft.bundle_mode === "per_top_level_item";
+        const pill = el("button", "pill" + (bundle ? "" : " active"), t("pack.singleBundle"));
+        pill.type = "button";
+        const pill2 = el("button", "pill" + (bundle ? " active" : ""), t("pack.perItem"));
+        pill2.type = "button";
+        pill.addEventListener("click", () => { draft.bundle_mode = "single_bundle"; renderMain(); });
+        pill2.addEventListener("click", () => { draft.bundle_mode = "per_top_level_item"; renderMain(); });
+        pins.appendChild(pill);
+        pins.appendChild(pill2);
+      }
+      const stages = document.getElementById("packStageList");
+      stages.replaceChildren();
+      (draft ? draft.stages : []).forEach((stage, index) => {
+        stages.appendChild(stageCard(stage, index, draft));
+      });
+      const menu = document.getElementById("packAddMenu");
+      menu.replaceChildren();
+      const types = ["compress", "split", "rename", "strip_pk", "carrier_prepend", "random_zip_comment", "parity_par2"];
+      for (const type of types) {
+        const btn = el("button", "btn btn-secondary btn-xs", stageLabel({ type }));
+        btn.type = "button";
+        btn.addEventListener("click", () => {
+          if (!ui.packDraft) return;
+          ui.packDraft.stages.push(blankStage(type));
+          ui.packOpen = ui.packDraft.stages.length - 1;
+          menu.classList.add("hidden");
+          renderMain();
+        });
+        menu.appendChild(btn);
+      }
+      fillPackOutput(draft);
+      fillPackCheck();
+      const progress = document.getElementById("packProgress");
+      if (b.packBusy) progress.textContent = t("pack.progress");
+      fillPackDrawer();
+    }
+
+    function stageCard(stage, index, draft) {
+      const card = el("div", "card pack-stage" + (stage.enabled ? "" : " is-off"));
+      const head = el("div", "row-between pack-stage-head");
+      head.appendChild(el("strong", "", stageLabel(stage)));
+      const actions = el("div", "row");
+      const up = el("button", "btn btn-secondary btn-xs", t("pack.stageUp"));
+      const down = el("button", "btn btn-secondary btn-xs", t("pack.stageDown"));
+      const bypass = el("button", "btn btn-secondary btn-xs", t("pack.bypass"));
+      const del = el("button", "btn btn-secondary btn-xs", t("pack.deleteStage"));
+      for (const btn of [up, down, bypass, del]) btn.type = "button";
+      up.addEventListener("click", ev => { ev.stopPropagation(); moveStage(index, -1); });
+      down.addEventListener("click", ev => { ev.stopPropagation(); moveStage(index, 1); });
+      bypass.addEventListener("click", ev => { ev.stopPropagation(); stage.enabled = !stage.enabled; renderMain(); });
+      del.addEventListener("click", ev => { ev.stopPropagation(); draft.stages.splice(index, 1); renderMain(); });
+      actions.append(up, down, bypass, del);
+      head.appendChild(actions);
+      head.addEventListener("click", () => {
+        ui.packOpen = ui.packOpen === index ? null : index;
+        renderMain();
+      });
+      card.appendChild(head);
+      const diags = ((ui.packPreview && ui.packPreview.diagnostics) || []).filter(d => d.stageIndex === index);
+      for (const diag of diags) card.appendChild(diagRow(diag));
+      if (ui.packOpen === index) card.appendChild(stageFields(stage));
+      return card;
+    }
+
+    function moveStage(index, delta) {
+      const stages = ui.packDraft && ui.packDraft.stages;
+      if (!stages) return;
+      const next = index + delta;
+      if (next < 0 || next >= stages.length) return;
+      const [item] = stages.splice(index, 1);
+      stages.splice(next, 0, item);
+      ui.packOpen = next;
+      renderMain();
+    }
+
+    function stageFields(stage) {
+      const box = el("div", "pack-fields");
+      const rarOk = Boolean(ui.boot && ui.boot.rarAvailable);
+      if (stage.type === "compress") {
+        box.appendChild(choiceField(t("pack.format"), [
+          ["zip", t("pack.formatZip")],
+          ["seven_z", t("pack.format7z")],
+          ["rar", t("pack.formatRar")],
+        ], stage.format, value => { stage.format = value; renderMain(); }, opt => opt.value === "rar" && !rarOk));
+        if (!rarOk) box.appendChild(el("div", "text-mut", t("pack.rarHint")));
+        box.appendChild(choiceField(t("pack.level"), [
+          ["store", t("pack.levelStore")],
+          ["fast", t("pack.levelFast")],
+          ["normal", t("pack.levelNormal")],
+          ["maximum", t("pack.levelMaximum")],
+        ], stage.level, value => { stage.level = value; renderMain(); }));
+        box.appendChild(checkField(t("pack.headers"), stage.encrypt_headers, value => { stage.encrypt_headers = value; }));
+        box.appendChild(checkField(t("pack.stripMeta"), stage.strip_metadata, value => { stage.strip_metadata = value; }));
+      } else if (stage.type === "split") {
+        const mode = (stage.mode && stage.mode.mode) || "raw_bytes";
+        box.appendChild(choiceField(t("pack.splitMode"), [
+          ["raw_bytes", t("pack.partBytes")],
+          ["raw_part_count", t("pack.partCountLabel")],
+        ], mode, value => {
+          stage.mode = value === "raw_part_count" ? { mode: "raw_part_count", count: 2 } : { mode: "raw_bytes", bytes: 65536 };
+          renderMain();
+        }));
+        if (mode === "raw_part_count") {
+          box.appendChild(numField(t("pack.partCountLabel"), stage.mode.count || 2, value => { stage.mode.count = value; }));
+        } else {
+          box.appendChild(numField(t("pack.partBytes"), (stage.mode && stage.mode.bytes) || 65536, value => { stage.mode.bytes = value; }));
+        }
+      } else if (stage.type === "rename") {
+        const pattern = (stage.pattern && stage.pattern.pattern) || "keep_stem";
+        box.appendChild(choiceField(t("pack.rename"), [
+          ["keep_stem", t("pack.renameKeep")],
+          ["sequential", t("pack.renameSeq")],
+          ["random_hex", t("pack.renameHex")],
+          ["uuid", t("pack.renameUuid")],
+        ], pattern, value => {
+          if (value === "sequential") stage.pattern = { pattern: "sequential", prefix: "part", pad: 4 };
+          else if (value === "random_hex") stage.pattern = { pattern: "random_hex", bytes: 4 };
+          else if (value === "uuid") stage.pattern = { pattern: "uuid" };
+          else stage.pattern = { pattern: "keep_stem" };
+          renderMain();
+        }));
+        if (pattern === "sequential") {
+          box.appendChild(textField(t("pack.prefix"), stage.pattern.prefix || "", value => { stage.pattern.prefix = value; }));
+          box.appendChild(numField(t("pack.pad"), stage.pattern.pad || 1, value => { stage.pattern.pad = value; }));
+        }
+        box.appendChild(textField(t("pack.suffix"), stage.suffix || "", value => { stage.suffix = value; }));
+      } else if (stage.type === "carrier_prepend") {
+        const row = el("div", "row");
+        const input = document.createElement("input");
+        input.className = "input";
+        input.value = stage.carrier_path || "";
+        input.addEventListener("change", () => { stage.carrier_path = input.value; });
+        const pick = el("button", "btn btn-secondary btn-xs", t("pack.pickCarrier"));
+        pick.type = "button";
+        pick.addEventListener("click", async () => {
+          const res = await api().pick_carrier();
+          if (res && res.path) {
+            stage.carrier_path = res.path;
+            renderMain();
+          }
+        });
+        row.append(input, pick);
+        box.appendChild(row);
+      } else if (stage.type === "random_zip_comment") {
+        box.appendChild(numField(t("pack.commentBytes"), stage.byte_len || 1, value => { stage.byte_len = value; }));
+      } else if (stage.type === "parity_par2") {
+        box.appendChild(numField(t("pack.parity"), stage.redundancy_pct || 1, value => { stage.redundancy_pct = value; }));
+      }
+      return box;
+    }
+
+    function choiceField(label, options, current, onChange, disable) {
+      const wrap = el("label", "pack-field");
+      wrap.appendChild(el("span", "field-label", label));
+      const sel = document.createElement("select");
+      sel.className = "select";
+      for (const [value, text] of options) {
+        const opt = document.createElement("option");
+        opt.value = value;
+        opt.textContent = text;
+        opt.selected = value === current;
+        if (disable && disable(opt)) opt.disabled = true;
+        sel.appendChild(opt);
+      }
+      sel.addEventListener("change", () => onChange(sel.value));
+      wrap.appendChild(sel);
+      return wrap;
+    }
+
+    function textField(label, value, onChange, type) {
+      const wrap = el("label", "pack-field");
+      wrap.appendChild(el("span", "field-label", label));
+      const input = document.createElement("input");
+      input.className = "input";
+      input.type = type || "text";
+      if (type === "password") {
+        input.id = "packPassword";
+        input.autocomplete = "new-password";
+      }
+      input.value = value;
+      input.addEventListener("input", () => onChange(input.value));
+      input.addEventListener("change", () => onChange(input.value));
+      wrap.appendChild(input);
+      return wrap;
+    }
+
+    function numField(label, value, onChange) {
+      const wrap = el("label", "pack-field");
+      wrap.appendChild(el("span", "field-label", label));
+      const input = document.createElement("input");
+      input.className = "input";
+      input.type = "number";
+      input.value = String(value);
+      input.addEventListener("change", () => onChange(Number(input.value)));
+      wrap.appendChild(input);
+      return wrap;
+    }
+
+    function checkField(label, value, onChange) {
+      const wrap = el("label", "row pack-field");
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.checked = Boolean(value);
+      input.addEventListener("change", () => onChange(input.checked));
+      wrap.append(input, el("span", "", label));
+      return wrap;
+    }
+
+    function fillPackOutput(draft) {
+      const box = document.getElementById("packOutput");
+      if (!box) return;
+      box.replaceChildren();
+      const destRow = el("div", "row pack-dest");
+      const destField = textField(t("pack.dest"), ui.packDest, value => { ui.packDest = value; });
+      const destPick = el("button", "btn btn-secondary", t("btn.browse"));
+      destPick.type = "button";
+      destPick.id = "packPickDest";
+      destRow.append(destField, destPick);
+      box.appendChild(destRow);
+      box.appendChild(textField(t("pack.stem"), ui.packStem, value => { ui.packStem = value; }));
+      const policy = (draft && draft.conflict_policy) || "auto_suffix";
+      box.appendChild(choiceField(t("pack.conflict"), [
+        ["auto_suffix", t("pack.conflictSuffix")],
+        ["ask", t("pack.conflictAsk")],
+        ["recycle_and_replace", t("pack.conflictReplace")],
+      ], policy, value => { if (draft) { draft.conflict_policy = value; renderMain(); } }));
+      const pw = (draft && draft.password_policy) || { type: "none" };
+      const pwOptions = [
+        ["none", t("pack.pwNone")],
+        ["prompt_each_time", t("pack.pwPrompt")],
+        ["generate_and_save", t("pack.pwGenerate")],
+      ];
+      for (const entry of (ui.boot.vault || [])) pwOptions.push(["vault:" + entry.id, displayLabel(entry.label) || entry.id]);
+      const current = pw.type === "vault_entry" ? "vault:" + pw.id : (pw.type || "none");
+      box.appendChild(choiceField(t("pack.password"), pwOptions, current, value => {
+        if (!draft) return;
+        if (value === "generate_and_save") draft.password_policy = { type: "generate_and_save", length: 16 };
+        else if (value.startsWith("vault:")) draft.password_policy = { type: "vault_entry", id: value.slice(6) };
+        else draft.password_policy = { type: value };
+        renderMain();
+      }));
+      if (pw.type === "prompt_each_time") {
+        box.appendChild(textField(t("pack.pwPrompt"), ui.packPrompt, value => { ui.packPrompt = value; }, "password"));
+      }
+      const disguised = draft && (draft.stages || []).some(s => s.enabled && (s.type === "carrier_prepend" || s.type === "strip_pk" || s.type === "rename"));
+      const noPw = !pw || pw.type === "none";
+      if (disguised && noPw) box.appendChild(el("div", "pack-note", t("pack.disguiseNotice")));
+      const verify = el("label", "row pack-field");
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.checked = !draft || draft.verify_before_promote !== false;
+      chk.addEventListener("change", () => { if (draft) draft.verify_before_promote = chk.checked; });
+      verify.append(chk, el("span", "", t("pack.verifyToggle")));
+      box.appendChild(verify);
+    }
+
+    function fillPackCheck() {
+      const box = document.getElementById("packCheck");
+      if (!box) return;
+      box.replaceChildren();
+      const preview = ui.packPreview;
+      const diags = (preview && preview.diagnostics) || [];
+      if (!preview) box.appendChild(el("div", "text-mut", t("pack.checkEmpty")));
+      const errors = document.createElement("div");
+      errors.className = "stack-sm";
+      errors.id = "packDryErrors";
+      for (const diag of diags) errors.appendChild(diagRow(diag));
+      box.appendChild(errors);
+      if (!preview) return;
+      box.appendChild(el("div", "", t("pack.layers", { count: preview.layerCount || 0 })));
+      box.appendChild(el("div", "", t("pack.peak", { bytes: fmtBytes(preview.peakStagingBytes || 0) })));
+      box.appendChild(el("div", "", preview.freeBytes == null ? t("pack.freeUnknown") : t("pack.freeSpace", { bytes: fmtBytes(preview.freeBytes) })));
+      const locked = preview.locked || [];
+      box.appendChild(el("div", "", locked.length ? t("pack.locked", { count: locked.length }) : t("pack.lockedNone")));
+      for (const path of locked) box.appendChild(el("div", "mono text-sec break-all", path));
+      box.appendChild(el("div", "", t("pack.names", { count: preview.outputCount || 0 })));
+      for (const name of (preview.names || [])) {
+        const line = name.bytes != null ? t("pack.slice0", { name: name.name, bytes: fmtBytes(name.bytes) }) : (name.name || "");
+        box.appendChild(el("div", "mono break-all", line));
+      }
+    }
+
+    function diagRow(diag) {
+      const row = el("div", "pack-diag " + (diag.severity === "error" ? "is-error" : "is-warn"));
+      const vars = (diag.message && diag.message.vars) || {};
+      row.appendChild(el("span", "", t((diag.message && diag.message.key) || diag.code || "pack.failed", vars)));
+      if (diag.quickFix) {
+        const btn = el("button", "btn btn-secondary btn-xs", diag.quickFix === "set_level_store" ? t("pack.fixStore") : t("pack.fixSequential"));
+        btn.type = "button";
+        btn.addEventListener("click", ev => {
+          ev.stopPropagation();
+          applyQuickFix(diag);
+        });
+        row.appendChild(btn);
+      }
+      return row;
+    }
+
+    function applyQuickFix(diag) {
+      const draft = ui.packDraft;
+      if (!draft) return;
+      const stage = Number.isInteger(diag.stageIndex) ? draft.stages[diag.stageIndex] : null;
+      if (diag.quickFix === "set_level_store" && stage && stage.type === "compress") stage.level = "store";
+      if (diag.quickFix === "switch_to_sequential") {
+        const target = stage && stage.type === "rename" ? stage : draft.stages.find(s => s.type === "rename");
+        if (target) target.pattern = { pattern: "sequential", prefix: "part", pad: 4 };
+        else draft.stages.push({ type: "rename", enabled: true, pattern: { pattern: "sequential", prefix: "part", pad: 4 }, suffix: null });
+      }
+      ui.packPreview = null;
+      renderMain();
+      refreshPackPreview();
+    }
+
+    function fillPackDrawer() {
+      const drawer = document.getElementById("packDrawer");
+      if (!drawer) return;
+      const share = (ui.boot && ui.boot.packShare) || ui.packResult;
+      if (!share || (!share.text && !share.shareCard && !share.vaultSaveError && !share.secret)) {
+        drawer.classList.add("hidden");
+        drawer.replaceChildren();
+        return;
+      }
+      drawer.classList.remove("hidden");
+      drawer.replaceChildren();
+      drawer.appendChild(el("div", "settings-title", t("pack.done")));
+      if (share.vaultSaveError || share.secret) {
+        drawer.appendChild(el("div", "pack-note", t("pack.vaultSaveWarn")));
+        if (share.secret) drawer.appendChild(el("div", "mono break-all", share.secret));
+      }
+      const card = el("pre", "pack-card");
+      card.textContent = share.text || share.shareCard || "";
+      drawer.appendChild(card);
+      const row = el("div", "row");
+      const open = el("button", "btn btn-secondary btn-xs", t("btn.openFolder"));
+      const undo = el("button", "btn btn-secondary btn-xs", t("pack.undo"));
+      const copy = el("button", "btn btn-primary btn-xs", t("pack.copyCard"));
+      for (const btn of [open, undo, copy]) btn.type = "button";
+      open.addEventListener("click", () => api().open_path(share.outputDir || share.output_dir || ""));
+      undo.addEventListener("click", async () => {
+        const id = share.recordId || share.record_id;
+        if (!id) return;
+        const res = await api().undo_history(id);
+        if (res.state) await useState(res.state);
+        if (res.skipped) toast(t("history.partialUndo", { count: res.skipped }), "warn");
+        else if (res.ok) toast(t("toast.undone", { title: res.title || "" }), "success");
+      });
+      copy.addEventListener("click", async () => {
+        const res = await api().copy_share_card();
+        if (res && res.text && !res.copied) copyText(res.text);
+        else toast(t("toast.copied"));
+      });
+      row.append(open, undo, copy);
+      drawer.appendChild(row);
+    }
+
+    async function refreshPackPreview() {
+      if (!api() || !api().preview_pack) return;
+      const draft = ensurePackDraft();
+      if (!draft) return;
+      const res = await api().preview_pack(draft, ui.packDest, ui.packStem);
+      ui.packPreview = res;
+      const errors = ((res && res.diagnostics) || []).filter(d => d.severity === "error");
+      if (errors.length) ui.packInsp = "check";
+      if (ui.activeTab === "pack") renderMain();
+    }
+
+    async function runPack() {
+      const draft = ensurePackDraft();
+      if (!draft || !draft.id) { toast(t("pack.missingRecipe"), "error"); return; }
+      if (!(ui.boot.packSources || []).length) { toast(t("pack.needSources"), "warn"); return; }
+      if (api().preview_pack) {
+        const preview = await api().preview_pack(draft, ui.packDest, ui.packStem);
+        ui.packPreview = preview;
+        const errors = ((preview && preview.diagnostics) || []).filter(d => d.severity === "error");
+        if (errors.length) {
+          ui.packInsp = "check";
+          renderMain();
+          return "check";
+        }
+      }
+      const prompted = draft.password_policy?.type === "prompt_each_time" ? ui.packPrompt || "" : null;
+      const needsPassword = prompted !== null && (!prompted.trim() || prompted !== prompted.trim());
+      if (needsPassword) {
+        ui.packInsp = "output";
+        renderMain();
+        const field = document.getElementById("packPassword");
+        if (field) field.focus();
+        toast(t("pack.pwPrompt"), "warn");
+        return "output";
+      }
+      const res = await api().pack_jobs_async(draft, ui.packDest, ui.packStem, prompted);
+      if (res && res.status === "password") ui.packInsp = "output";
+      if (res && res.state) await useState(res.state);
+      if (res && res.status === "password") {
+        const field = document.getElementById("packPassword");
+        if (field) field.focus();
+        toast(t("pack.pwPrompt"), "warn");
+        return "output";
+      }
+      if (res && res.status === "vault_locked") {
+        toast(t("pack.vaultLocked"), "error");
+        return "check";
+      }
+      if (res && res.status === "missing_recipe") {
+        toast(t("pack.missingRecipe"), "error");
+        return "check";
+      }
+      if (res && res.status === "no_sources") toast(t("pack.needSources"), "warn");
+    }
+
+    function fillSettingsRecipes() {
+      const sel = document.querySelector('[data-set="default_recipe_id"]');
+      if (!sel) return;
+      const current = (ui.boot.settings && ui.boot.settings.default_recipe_id) || "";
+      const rar = document.querySelector('[data-set="rar_path"]');
+      const par2 = document.querySelector('[data-set="par2_path"]');
+      if (rar) rar.value = (ui.boot.settings && ui.boot.settings.rar_path) || "";
+      if (par2) par2.value = (ui.boot.settings && ui.boot.settings.par2_path) || "";
+      sel.replaceChildren();
+      for (const recipe of (ui.boot.recipes || [])) {
+        const opt = document.createElement("option");
+        opt.value = recipe.id;
+        opt.textContent = recipe.name || recipe.id;
+        opt.selected = recipe.id === current;
+        sel.appendChild(opt);
+      }
+    }
+
     function renderMain() {
       const el = document.getElementById("mainPane");
       if (ui.activeTab === "queue") el.innerHTML = renderQueue();
+      else if (ui.activeTab === "pack") el.innerHTML = renderPack();
       else if (ui.activeTab === "vault") el.innerHTML = renderVault();
       else if (ui.activeTab === "history") el.innerHTML = renderHistory();
       else el.innerHTML = renderSettings();
+      if (ui.activeTab === "pack") fillPack();
+      if (ui.activeTab === "settings") fillSettingsRecipes();
       bindMainEvents();
     }
 
@@ -1039,16 +2189,9 @@
         await useState(await api().remove_job(b.dataset.removeJob));
       }));
       document.querySelectorAll("[data-insp-tab]").forEach(b => b.addEventListener("click", () => { ui.inspectorTab = b.dataset.inspTab; renderMain(); }));
-      document.querySelectorAll("[data-extract-one]").forEach(b => b.addEventListener("click", async () => {
-        const res = noteUnzipStarted(await api().extract_jobs_async([b.dataset.extractOne], false));
-        if (res && res.state) await useState(res.state);
-      }));
-      document.querySelectorAll("[data-extract-to]").forEach(b => b.addEventListener("click", async () => {
-        const res = await api().extract_jobs_async([b.dataset.extractTo], true);
-        if (res && res.cancelled) return;
-        noteUnzipStarted(res);
-        if (res && res.state) await useState(res.state);
-      }));
+      mountMemberTree();
+      document.querySelectorAll("[data-extract-one]").forEach(b => b.addEventListener("click", () => extractOne(b.dataset.extractOne, false)));
+      document.querySelectorAll("[data-extract-to]").forEach(b => b.addEventListener("click", () => extractOne(b.dataset.extractTo, true)));
       document.querySelectorAll("[data-retry]").forEach(b => b.addEventListener("click", async () => {
         const res = await api().retry_job(b.dataset.retry);
         if (res && res.state) await useState(res.state);
@@ -1131,11 +2274,17 @@
 
       // History
       bind("btnClearHist", "click", async () => useState(await api().clear_history()));
+      document.querySelectorAll("[data-hist-filter]").forEach(b => b.addEventListener("click", () => {
+        ui.historyFilter = b.dataset.histFilter;
+        renderMain();
+      }));
       document.querySelectorAll("[data-undo]").forEach(b => b.addEventListener("click", async () => {
         const res = await api().undo_history(b.dataset.undo);
         await useState(res.state);
-        if (res.ok) toast(t("toast.undone", { title: res.title }));
+        if (res.skipped) toast(t("history.partialUndo", { count: res.skipped }), "warn");
+        else if (res.ok) toast(t("toast.undone", { title: res.title }));
         else if (res.reason === "sources_deleted") toast(t("toast.undoUnavailableDeleted"), "warn");
+        else if (res.reason === "overwrote_existing") toast(t("history.undoOverwrote"), "warn");
       }));
 
       // Settings
@@ -1160,12 +2309,133 @@
         const res = await api().pick_seven_zip();
         if (res.state) await useState(res.state);
       });
+      bind("btnPickRar", "click", async () => {
+        const res = await api().pick_rar();
+        if (res && res.state) await useState(res.state);
+      });
+      bind("btnFileAssoc", "click", async () => {
+        const action = ui.boot && ui.boot.fileAssociationsRegistered ? "unregister" : "register";
+        const res = await api().sync_file_associations(action);
+        if (res && res.state) await useState(res.state);
+        if (res && res.ok === false && res.error) toast(String(res.error), "error");
+      });
+      bind("btnContextMenu", "click", async () => {
+        const action = ui.boot && ui.boot.contextMenuRegistered ? "unregister" : "register";
+        const res = await api().sync_context_menu(action);
+        if (res && res.state) await useState(res.state);
+        if (res && res.ok === false && res.error) toast(String(res.error), "error");
+      });
+      bind("btnPickPar2", "click", async () => {
+        const res = await api().pick_par2();
+        if (res && res.state) await useState(res.state);
+      });
+      bind("packPickDest", "click", async () => {
+        const res = await api().pick_pack_dest();
+        if (res && res.path) {
+          ui.packDest = res.path;
+          renderMain();
+        }
+      });
+      bind("packAddFiles", "click", async () => {
+        const res = await api().add_pack_sources();
+        if (res && res.state) await useState(res.state);
+      });
+      bind("packAddFolder", "click", async () => {
+        const res = await api().add_pack_sources("folder");
+        if (res && res.state) await useState(res.state);
+      });
+      bind("packRemask", "click", async () => {
+        const res = await api().set_pack_re_mask(!ui.boot.packReMask);
+        if (res.state) await useState(res.state);
+      });
+      bind("packRecipeSelect", "change", e => {
+        ui.packRecipeId = e.target.value;
+        ui.packDraft = null;
+        ui.packPreview = null;
+        renderMain();
+      });
+      bind("packSave", "click", async () => {
+        const draft = ensurePackDraft();
+        if (!draft) return;
+        if (draft.builtin) { toast(t("pack.builtinLocked"), "warn"); return; }
+        const res = await api().save_recipe(draft);
+        if (res.state) await useState(res.state);
+      });
+      bind("packSaveAs", "click", async () => {
+        const draft = ensurePackDraft();
+        if (!draft) return;
+        const named = window.prompt(t("pack.saveAs"), draft.name || "");
+        if (named == null) return;
+        const name = named.trim();
+        if (!name) return;
+        const copy = JSON.parse(JSON.stringify(draft));
+        copy.id = freshRecipeId(name);
+        copy.name = Array.from(name).slice(0, 64).join("");
+        copy.builtin = false;
+        copy.pinned_slot = null;
+        copy.verify_before_promote = draft.verify_before_promote !== false;
+        copy.auto_copy_share_card = draft.auto_copy_share_card === true;
+        const res = await api().save_recipe(copy);
+        if (res && res.ok === false) {
+          toast(t(res.error === "missing_recipe" ? "pack.missingRecipe" : "pack.invalidRecipe"), "error");
+          return;
+        }
+        ui.packRecipeId = copy.id;
+        ui.packDraft = null;
+        if (res && res.state) await useState(res.state);
+      });
+      bind("packDuplicate", "click", async () => {
+        const draft = ensurePackDraft();
+        if (!draft) return;
+        const res = await api().duplicate_recipe(draft.id);
+        if (res && res.id) { ui.packRecipeId = res.id; ui.packDraft = null; }
+        if (res && res.state) await useState(res.state);
+      });
+      bind("packImport", "click", async () => {
+        const res = await api().import_recipe();
+        if (res && res.state) await useState(res.state);
+      });
+      bind("packExport", "click", async () => {
+        const draft = ensurePackDraft();
+        if (!draft) return;
+        await api().export_recipe(draft.id);
+      });
+      bind("packAddStageBtn", "click", () => {
+        const menu = document.getElementById("packAddMenu");
+        if (menu) menu.classList.toggle("hidden");
+      });
+      document.querySelectorAll("[data-pack-tab]").forEach(b => b.addEventListener("click", () => {
+        ui.packInsp = b.dataset.packTab;
+        renderMain();
+        if (ui.packInsp === "check") refreshPackPreview();
+      }));
+      bind("packClear", "click", async () => {
+        const res = await api().clear_pack_sources();
+        ui.packPreview = null;
+        if (res.state) await useState(res.state);
+      });
+      bind("packRefresh", "click", refreshPackPreview);
+      bind("packRun", "click", runPack);
+      bind("packCancel", "click", async () => { await api().cancel_pack(); });
     }
 
     // Drop overlay guard (auto-clears on drop capture, dragend, blur, click, Escape, or inactivity)
     let dragDepth = 0;
     let dropWatchTimer = null;
-    function showDropOverlay() {
+    function showDropOverlay(payload) {
+      if (payload && payload.mode) {
+        const modeKey = payload.mode === "pack" ? "drop.modePack" : payload.mode === "unveil" ? "drop.modeUnveil" : "drop.modeAuto";
+        const mode = t(modeKey);
+        const title = document.getElementById("dropOverlayTitle");
+        const sub = document.getElementById("dropOverlaySub");
+        if (title) title.textContent = t("drop.modeTitle", { mode });
+        if (sub) {
+          const recipe = payload.mode === "unveil" ? "" : (payload.recipeName || "");
+          sub.textContent = payload.shiftOverride
+            ? t("drop.shiftHint", { mode, recipe })
+            : (recipe ? t("drop.recipeHint", { recipe }) : t("drop.overlaySub"));
+        }
+      }
       const ov = document.getElementById("globalDropOverlay");
       if (ov) ov.classList.remove("hidden");
       clearTimeout(dropWatchTimer);
@@ -1182,7 +2452,44 @@
     // Backend push events
     window.__unveilEvent = async (event, payload) => {
       if (event === "show_drop_overlay") {
-        showDropOverlay();
+        showDropOverlay(payload);
+        return;
+      }
+      if (event === "focus_tab" && payload && payload.tab) {
+        ui.activeTab = payload.tab;
+        // A pack arrival can clear the Rust mini-orb flag without a state
+        // event (empty batch). Re-read boot state so renderChrome does not
+        // paint #appShell from a stale miniOrb: true.
+        if (api()) {
+          await refreshState();
+          return;
+        }
+        renderAll();
+        return;
+      }
+      if (event === "pack_progress") {
+        const bar = document.getElementById("packProgress");
+        if (bar) {
+          bar.classList.remove("hidden");
+          const pct = payload && typeof payload.percent === "number" ? payload.percent : null;
+          bar.textContent = !payload || payload.indeterminate || pct == null
+            ? t("pack.progress")
+            : `${t("pack.progress")} ${Math.round(pct)}%`;
+        }
+        return;
+      }
+      if (event === "pack_finished") {
+        ui.packResult = payload || null;
+        const diags = (payload && payload.diagnostics) || [];
+        if (diags.length) ui.packPreview = Object.assign({}, ui.packPreview || {}, { diagnostics: diags });
+        if (payload && (payload.vaultSaveError || diags.some(d => d.severity === "error"))) ui.packInsp = "check";
+        ui.activeTab = "pack";
+        if (payload && payload.state) await useState(payload.state);
+        else renderAll();
+        if (payload && payload.vaultSaveError) toast(t("pack.vaultSaveWarn"), "warn");
+        else if (payload && payload.status === "ok") toast(t("pack.done"), "success");
+        else if (payload && payload.status === "cancelled") toast(t("pack.cancelled"), "warn");
+        else if (payload && payload.status && payload.status !== "started") toast(t("pack.failed"), "error");
         return;
       }
       if (event === "hide_drop_overlay") {
@@ -1202,7 +2509,9 @@
       if (event === "state_changed") hideDropOverlay();
       await refreshState();
       if (event === "state_changed" && payload) {
-        toastDrop(payload.added || 0, payload.dupes || 0);
+        if (payload.mixed) toast(t("pack.mixedToast"), "warn");
+        else if (payload.packAdded) toast(t("pack.added", { count: payload.packAdded }), "success");
+        else toastDrop(payload.added || 0, payload.dupes || 0);
       } else if (event === "extraction_finished" && payload) {
         if (payload.followups) {
           ui.filter = "all";
@@ -1220,7 +2529,11 @@
     ["desktopNav", "mobileNav"].forEach(id => {
       document.getElementById(id).addEventListener("click", e => {
         const btn = e.target.closest("[data-nav]");
-        if (btn) { ui.activeTab = btn.dataset.nav; renderAll(); }
+        if (btn) {
+          ui.activeTab = btn.dataset.nav;
+          renderAll();
+          syncDropMode(btn.dataset.nav);
+        }
       });
     });
     document.getElementById("titleLangSelect").addEventListener("change", async e => {
@@ -1250,19 +2563,92 @@
         orbBusy = false;
       }
     }
+    async function resolveMixed(choice) {
+      const res = await api().resolve_mixed_drop(choice);
+      if (res && res.state) await useState(res.state);
+      ui.activeTab = choice === "pack" ? "pack" : "queue";
+      renderAll();
+    }
+    document.getElementById("mixedUnveil").addEventListener("click", () => resolveMixed("unveil"));
+    document.getElementById("mixedPack").addEventListener("click", () => resolveMixed("pack"));
     document.getElementById("btnToggleOrb").addEventListener("click", () => setMiniOrbMode(true));
     document.getElementById("orbExpandBtn").addEventListener("click", () => setMiniOrbMode(false));
+    function dropModeForTab(tab) {
+      return tab === "pack" ? "pack" : tab === "queue" ? "unveil" : "auto";
+    }
+    function syncDropMode(tab) {
+      const setMode = api() && api().set_drop_mode;
+      if (setMode) setMode(dropModeForTab(tab)).catch(() => {});
+    }
     document.getElementById("orbShell").addEventListener("dblclick", e => {
-      if (!e.target.closest("button")) setMiniOrbMode(false);
+      if (e.target.closest("button, #orbSub, #orbRecipeMenu")) return;
+      const mode = ORB_MODES.includes(ui.boot.settings.orb_drop_mode) ? ui.boot.settings.orb_drop_mode : "auto";
+      const tab = mode === "pack" ? "pack" : "queue";
+      setMiniOrbMode(false).then(() => {
+        ui.activeTab = tab;
+        renderAll();
+        syncDropMode(tab);
+      });
+    });
+    document.getElementById("orbModeBtn").addEventListener("click", async () => {
+      const current = ORB_MODES.includes(ui.boot.settings.orb_drop_mode) ? ui.boot.settings.orb_drop_mode : "auto";
+      const next = ORB_MODES[(ORB_MODES.indexOf(current) + 1) % ORB_MODES.length];
+      ui.orbRecipeMenu = false;
+      const res = await api().update_settings({ orb_drop_mode: next });
+      if (res && res.state) await useState(res.state);
+    });
+    document.getElementById("orbSub").addEventListener("click", () => {
+      const b = ui.boot;
+      if (!b || !b.miniOrb) return;
+      const mode = ORB_MODES.includes(b.settings.orb_drop_mode) ? b.settings.orb_drop_mode : "auto";
+      if (!recipeMenuOpen(mode, b.pendingMixedDrop, orbPackHold())) return;
+      ui.orbRecipeMenu = !ui.orbRecipeMenu;
+      renderOrb();
+    });
+    document.addEventListener("click", e => {
+      if (ui.orbRecipeMenu && !e.target.closest("#orbSub") && !e.target.closest("#orbRecipeMenu")) {
+        ui.orbRecipeMenu = false;
+        renderOrb();
+      }
     });
     document.getElementById("orbBrowseBtn").addEventListener("click", async () => {
+      const b = ui.boot;
+      const mode = ORB_MODES.includes(b.settings.orb_drop_mode) ? b.settings.orb_drop_mode : "auto";
+      if (b.pendingMixedDrop) { await resolveMixed("unveil"); return; }
+      if (mode === "pack") {
+        const res = await api().add_pack_sources();
+        if (res && res.state) await useState(res.state);
+        return;
+      }
       const res = await api().browse_files();
       if (res.cancelled) return;
       if (res.state) await useState(res.state);
       toastDrop((res.added_ids || []).length, res.duplicates || 0);
     });
-    document.getElementById("orbExtractBtn").addEventListener("click", async () => {
-      const ids = ui.boot.jobs.filter(j => j.status === "ready").map(j => j.id);
+    async function orbReviewPack(where) {
+      ui.activeTab = "pack";
+      ui.packInsp = where === "output" || where === "check"
+        ? where
+        : (orbPackHold() === "password" ? "output" : "check");
+      await setMiniOrbMode(false);
+      syncDropMode("pack");
+      if (ui.packInsp === "output") {
+        const field = document.getElementById("packPassword");
+        if (field) field.focus();
+      }
+    }
+    document.getElementById("orbRunBtn").addEventListener("click", async () => {
+      const b = ui.boot;
+      const mode = ORB_MODES.includes(b.settings.orb_drop_mode) ? b.settings.orb_drop_mode : "auto";
+      if (b.pendingMixedDrop) { await resolveMixed("pack"); return; }
+      if (mode === "pack") {
+        if (orbPackHold()) { await orbReviewPack(); return; }
+        const paused = await runPack();
+        if (paused) await orbReviewPack(paused);
+        return;
+      }
+      if (b.extracting) return;
+      const ids = b.jobs.filter(j => j.status === "ready").map(j => j.id);
       if (!ids.length) { toast(t("toast.noReady"), "warn"); return; }
       const res = noteUnzipStarted(await api().extract_jobs_async(ids, false));
       if (res && res.state) await useState(res.state);

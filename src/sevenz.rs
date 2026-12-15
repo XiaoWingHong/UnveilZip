@@ -1,22 +1,26 @@
 use crate::models::{
-    is_windows_device_name, ArchiveJob, ArchiveMember, EngineSettings, ExtractError,
-    ExtractProgress, RISKY_EXTENSIONS,
+    is_windows_device_name, member_is_selected, ArchiveJob, ArchiveMember, EngineSettings,
+    ExtractError, ExtractProgress, MemberSelector, RISKY_EXTENSIONS,
 };
 use crate::streams::{open_positional_stream, PositionalSplitStream};
 use crate::win32::{long_path, remove_tree, write_zone_identifier};
+use sevenz_turbo::encoder_options::{AesEncoderOptions, Lzma2Options};
 use sevenz_turbo::{
-    Archive, ArchiveEntry, ArchiveLimits, ArchiveReader, EncoderMethod, Error, Password,
+    Archive, ArchiveEntry, ArchiveLimits, ArchiveReader, ArchiveWriter, EncoderConfiguration,
+    EncoderMethod, Error, Password,
 };
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, Seek};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 mod sevenz_extract;
+
+pub(crate) use sevenz_extract::archive_entry_index;
 
 type SevenReader = ArchiveReader<sevenz_turbo::ReadAtCursor<PositionalSplitStream>>;
 
@@ -610,6 +614,7 @@ fn output_limit_error(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn extract_7z_builtin(
     job: &ArchiveJob,
     stage_dir: &Path,
@@ -617,6 +622,7 @@ pub fn extract_7z_builtin(
     settings: &EngineSettings,
     motw_raw: Option<&str>,
     cancel: &AtomicBool,
+    selected: Option<&[MemberSelector]>,
     on_progress: &mut dyn FnMut(&ExtractProgress),
 ) -> Result<(Vec<PathBuf>, usize, HashSet<PathBuf>), Builtin7zExtractFail> {
     sevenz_extract::extract_7z_builtin(
@@ -626,8 +632,110 @@ pub fn extract_7z_builtin(
         settings,
         motw_raw,
         cancel,
+        selected,
         on_progress,
     )
+}
+
+/// Read one native 7z entry into memory, stopping after `limit + 1` bytes.
+/// No temporary file is created. Earlier solid entries are discarded to a sink
+/// so the decoder stays aligned.
+pub fn read_7z_entry_capped(
+    job: &ArchiveJob,
+    entry_index: usize,
+    limit: u64,
+) -> Result<Option<Result<Vec<u8>, ()>>, ExtractError> {
+    let password = job
+        .matched_password
+        .as_deref()
+        .map(Password::from)
+        .unwrap_or_else(Password::empty);
+    let mut reader =
+        open_archive(job, password).map_err(|err| ExtractError::engine(err.to_string()))?;
+    let files_ptr = reader.archive().files.as_ptr();
+    let files_len = reader.archive().files.len();
+    let slot = std::cell::RefCell::new(None);
+    let walk = reader.for_each_entries(|entry, src| {
+        let index = archive_entry_index(files_ptr, files_len, entry);
+        if index == Some(entry_index) && !entry.is_anti_item {
+            let mut limited = Read::take(src, limit + 1);
+            let mut buf = Vec::new();
+            limited.read_to_end(&mut buf).map_err(Error::from)?;
+            *slot.borrow_mut() = Some(if (buf.len() as u64) > limit {
+                Err(())
+            } else {
+                Ok(buf)
+            });
+            return Ok(false);
+        }
+        std::io::copy(src, &mut std::io::sink()).map_err(Error::from)?;
+        Ok(true)
+    });
+    if let Err(err) = walk {
+        if slot.borrow().is_some() {
+            return Ok(slot.into_inner());
+        }
+        return Err(ExtractError::engine(err.to_string()));
+    }
+    Ok(slot.into_inner())
+}
+
+pub fn test_7z_builtin_job(job: &ArchiveJob, cancel: &AtomicBool) -> Result<bool, ExtractError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ExtractError::Cancelled);
+    }
+    let password = job
+        .matched_password
+        .as_deref()
+        .map(Password::from)
+        .unwrap_or_else(Password::empty);
+    let mut reader =
+        open_archive(job, password).map_err(|err| ExtractError::engine(err.to_string()))?;
+    let walk = reader.for_each_entries(|entry, src| {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        if entry.is_anti_item || entry.is_directory() {
+            std::io::copy(src, &mut std::io::sink()).map_err(Error::from)?;
+            return Ok(true);
+        }
+        let mut buf = [0u8; 65536];
+        let mut sink = std::io::sink();
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            sink.write_all(&buf[..n])?;
+        }
+        Ok(true)
+    });
+    match walk {
+        Ok(()) => Ok(true),
+        Err(Error::Cancelled) => Err(ExtractError::Cancelled),
+        Err(err) => Err(ExtractError::engine(err.to_string())),
+    }
+}
+
+/// A raw `7z -slt` path that may be written into `-i@members.txt`.
+///
+/// CR, LF, and NUL would split or extend the list file. A traversal segment,
+/// a rooted path, or a drive prefix is refused here so it never reaches 7z.
+pub fn external_member_list_line(raw: &str) -> Option<&str> {
+    if raw.is_empty() || raw.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+        return None;
+    }
+    if raw.split(['/', '\\']).any(|seg| seg == "..") {
+        return None;
+    }
+    let (rel, escaped, _) = sanitize_member_relpath(raw, true);
+    if escaped || rel.is_none() {
+        return None;
+    }
+    Some(raw)
 }
 
 fn new_7z_command(exe: &str) -> Command {
@@ -636,6 +744,47 @@ fn new_7z_command(exe: &str) -> Command {
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
+}
+
+/// The one argv builder for external 7z calls that need a password: a bare
+/// `-p` is the only password token, and the secret itself travels on the
+/// child's stdin via `feed_stdin_password`. No argv element may contain it.
+fn password_7z_command(exe: &str, args: &[&str]) -> Command {
+    let mut cmd = new_7z_command(exe);
+    let mut full: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+    full.push("-p".to_string());
+    cmd.args(&full).stdin(Stdio::piped());
+    cmd
+}
+
+fn feed_stdin_password(child: &mut Child, password: &str) {
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = writeln!(stdin, "{password}");
+    }
+}
+
+struct Captured7z {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+fn run_7z_captured(
+    exe: &str,
+    args: &[&str],
+    entry: &Path,
+    password: &str,
+) -> io::Result<Captured7z> {
+    let mut cmd = password_7z_command(exe, args);
+    cmd.arg(entry).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    feed_stdin_password(&mut child, password);
+    let out = child.wait_with_output()?;
+    Ok(Captured7z {
+        success: out.status.success(),
+        stdout: crate::vault::scrub_secret(&String::from_utf8_lossy(&out.stdout), Some(password)),
+        stderr: crate::vault::scrub_secret(&String::from_utf8_lossy(&out.stderr), Some(password)),
+    })
 }
 
 struct CanonicalStaging {
@@ -744,7 +893,9 @@ fn parse_7z_slt(stdout: &str, settings: &EngineSettings) -> Vec<ArchiveMember> {
     let mut cur_is_dir = false;
     let mut cur_encrypted = false;
     let mut cur_is_symlink = false;
+    let mut cur_anti = false;
     let mut has_block = false;
+    let mut next_index = 0usize;
 
     let flush = |members: &mut Vec<ArchiveMember>,
                  path: &mut String,
@@ -753,23 +904,30 @@ fn parse_7z_slt(stdout: &str, settings: &EngineSettings) -> Vec<ArchiveMember> {
                  is_dir: &mut bool,
                  encrypted: &mut bool,
                  is_symlink: &mut bool,
-                 has: &mut bool| {
+                 anti: &mut bool,
+                 has: &mut bool,
+                 next_index: &mut usize| {
         if *has && !path.is_empty() {
-            let (_, is_zip_slip, is_risky) = sanitize_member_relpath(path, settings.block_zip_slip);
-            members.push(ArchiveMember {
-                entry_index: members.len(),
-                raw_name_bytes: path.as_bytes().to_vec(),
-                display_name: path.clone(),
-                utf8_flag: true,
-                compressed_size: *packed,
-                uncompressed_size: *size,
-                is_dir: *is_dir,
-                is_encrypted: *encrypted,
-                is_aes: *encrypted,
-                is_zip_slip,
-                is_risky_ext: is_risky,
-                is_symlink: *is_symlink,
-            });
+            let index = *next_index;
+            *next_index += 1;
+            if !*anti {
+                let (_, is_zip_slip, is_risky) =
+                    sanitize_member_relpath(path, settings.block_zip_slip);
+                members.push(ArchiveMember {
+                    entry_index: index,
+                    raw_name_bytes: path.as_bytes().to_vec(),
+                    display_name: path.clone(),
+                    utf8_flag: true,
+                    compressed_size: *packed,
+                    uncompressed_size: *size,
+                    is_dir: *is_dir,
+                    is_encrypted: *encrypted,
+                    is_aes: *encrypted,
+                    is_zip_slip,
+                    is_risky_ext: is_risky,
+                    is_symlink: *is_symlink,
+                });
+            }
         }
         path.clear();
         *size = 0;
@@ -777,6 +935,7 @@ fn parse_7z_slt(stdout: &str, settings: &EngineSettings) -> Vec<ArchiveMember> {
         *is_dir = false;
         *encrypted = false;
         *is_symlink = false;
+        *anti = false;
         *has = false;
     };
 
@@ -797,7 +956,9 @@ fn parse_7z_slt(stdout: &str, settings: &EngineSettings) -> Vec<ArchiveMember> {
                 &mut cur_is_dir,
                 &mut cur_encrypted,
                 &mut cur_is_symlink,
+                &mut cur_anti,
                 &mut has_block,
+                &mut next_index,
             );
             continue;
         }
@@ -814,6 +975,7 @@ fn parse_7z_slt(stdout: &str, settings: &EngineSettings) -> Vec<ArchiveMember> {
                         cur_is_symlink = true;
                     }
                 }
+                "Anti" => cur_anti = v.trim() == "+",
                 "Attributes" if v.starts_with('D') => {
                     cur_is_dir = true;
                 }
@@ -829,18 +991,84 @@ fn parse_7z_slt(stdout: &str, settings: &EngineSettings) -> Vec<ArchiveMember> {
         &mut cur_is_dir,
         &mut cur_encrypted,
         &mut cur_is_symlink,
+        &mut cur_anti,
         &mut has_block,
+        &mut next_index,
     );
     members
 }
 
 pub fn test_7z_external(exe: &str, entry_path: &Path, password: &str) -> bool {
-    let pw_arg = format!("-p{password}");
-    let out = new_7z_command(exe)
-        .args(["t", "-y", "-bd", &pw_arg])
-        .arg(entry_path)
-        .output();
-    matches!(out, Ok(o) if o.status.success())
+    match run_7z_captured(exe, &["t", "-y", "-bd"], entry_path, password) {
+        Ok(out) => out.success,
+        Err(_) => false,
+    }
+}
+
+/// Integrity test for a UI job. Stages volumes, kills the child on cancel,
+/// and does not call `test_7z_external` (that helper blocks on `.output()`).
+pub fn test_7z_external_job(
+    exe: &str,
+    job: &ArchiveJob,
+    password: &str,
+    cancel: &AtomicBool,
+) -> Result<bool, ExtractError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ExtractError::Cancelled);
+    }
+    let staged = stage_canonical_volumes(job).map_err(|e| ExtractError::engine(e.to_string()))?;
+    let mut cmd = password_7z_command(exe, &["t", "-y", "-bd"]);
+    let mut child = cmd
+        .arg(&staged.entry_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| ExtractError::engine(e.to_string()))?;
+    feed_stdin_password(&mut child, password);
+    let _kill = assign_kill_job(&child);
+    let mut stderr = child.stderr.take();
+    let stderr_buf = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(err) = stderr.as_mut() {
+            let _ = std::io::copy(err, &mut buf);
+        }
+        buf
+    });
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            stop_child(&mut child);
+            let _ = child.wait();
+            drop(stderr_buf);
+            return Err(ExtractError::Cancelled);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => thread::sleep(Duration::from_millis(30)),
+            Err(err) => {
+                stop_child(&mut child);
+                drop(stderr_buf);
+                return Err(ExtractError::engine(err.to_string()));
+            }
+        }
+    };
+    let stderr_bytes = stderr_buf.join().unwrap_or_default();
+    let _ = crate::vault::scrub_secret(&String::from_utf8_lossy(&stderr_bytes), Some(password));
+    Ok(status.success())
+}
+
+fn selected_include_lines(job: &ArchiveJob, selected: &[MemberSelector]) -> (Vec<String>, usize) {
+    let mut lines = Vec::new();
+    let mut rejected = 0usize;
+    for member in &job.members {
+        if !member_is_selected(Some(selected), member.entry_index) {
+            continue;
+        }
+        match external_member_list_line(&member.display_name) {
+            Some(line) => lines.push(line.to_string()),
+            None => rejected += 1,
+        }
+    }
+    (lines, rejected)
 }
 
 pub type External7zInspect = (
@@ -859,19 +1087,18 @@ pub fn inspect_with_external_7z(
 ) -> Result<External7zInspect, String> {
     let staged = stage_canonical_volumes(job).map_err(|e| e.to_string())?;
     let list_run = |pw: &str| {
-        let pw_arg = format!("-p{pw}");
-        new_7z_command(exe)
-            .args(["l", "-slt", "-y", "-bd", &pw_arg])
-            .arg(&staged.entry_path)
-            .output()
+        run_7z_captured(
+            exe,
+            &["l", "-slt", "-y", "-bd", "-sccUTF-8"],
+            &staged.entry_path,
+            pw,
+        )
     };
 
     let out = list_run("").map_err(|e| e.to_string())?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
 
-    if out.status.success() {
-        let members = parse_7z_slt(&stdout, settings);
+    if out.success {
+        let members = parse_7z_slt(&out.stdout, settings);
         let any_enc = members.iter().any(|m| m.is_encrypted);
         if !any_enc {
             return Ok((members, false, false, None, None));
@@ -884,7 +1111,7 @@ pub fn inspect_with_external_7z(
         return Ok((members, false, true, None, None));
     }
 
-    let combined = format!("{stdout}\n{stderr}");
+    let combined = format!("{}\n{}", out.stdout, out.stderr);
     if is_password_error_msg(&combined) || combined.to_ascii_lowercase().contains("wrong password")
     {
         for (pw, label) in candidates {
@@ -892,8 +1119,8 @@ pub fn inspect_with_external_7z(
                 continue;
             }
             if let Ok(o2) = list_run(pw) {
-                if o2.status.success() && test_7z_external(exe, &staged.entry_path, pw) {
-                    let members = parse_7z_slt(&String::from_utf8_lossy(&o2.stdout), settings);
+                if o2.success && test_7z_external(exe, &staged.entry_path, pw) {
+                    let members = parse_7z_slt(&o2.stdout, settings);
                     return Ok((members, true, false, Some(pw.clone()), Some(label.clone())));
                 }
             }
@@ -901,7 +1128,8 @@ pub fn inspect_with_external_7z(
         return Ok((Vec::new(), true, true, None, None));
     }
 
-    Err(stderr
+    Err(out
+        .stderr
         .lines()
         .find(|l| !l.trim().is_empty())
         .unwrap_or("7-Zip inspection failed")
@@ -917,9 +1145,20 @@ pub fn extract_with_external_7z(
     settings: &EngineSettings,
     motw_raw: Option<&str>,
     cancel: &AtomicBool,
+    selected: Option<&[MemberSelector]>,
     on_progress: &mut dyn FnMut(&ExtractProgress),
 ) -> Result<(Vec<PathBuf>, usize), ExtractError> {
     let staged = stage_canonical_volumes(job).map_err(|e| ExtractError::engine(e.to_string()))?;
+    let (include_lines, rejected) = match selected {
+        Some(list) => {
+            let (lines, rejected) = selected_include_lines(job, list);
+            if lines.is_empty() {
+                return Ok((Vec::new(), rejected.max(list.len())));
+            }
+            (Some(lines), rejected)
+        }
+        None => (None, 0),
+    };
     // `-o` is nested inside a directory this call creates. A child that ignores
     // `-o` and writes one level up still lands in that directory. The guard
     // deletes only that tree. It does not remove files the user already had,
@@ -930,10 +1169,37 @@ pub fn extract_with_external_7z(
     let raw_out = owned_root.join("out");
     fs::create_dir_all(&raw_out).map_err(|e| ExtractError::engine(e.to_string()))?;
 
-    let pw_arg = format!("-p{}", password.unwrap_or(""));
+    let pw = password.unwrap_or("");
     let out_arg = format!("-o{}", raw_out.display());
-    let mut child = match new_7z_command(exe)
-        .args(["x", "-y", "-bd", "-snl", "-snh", &pw_arg, &out_arg])
+    let include_arg = if let Some(lines) = &include_lines {
+        let list_path = owned_root.join("members.txt");
+        let mut body = Vec::new();
+        for line in lines {
+            body.extend_from_slice(line.as_bytes());
+            body.push(b'\n');
+        }
+        fs::write(&list_path, body).map_err(|e| ExtractError::engine(e.to_string()))?;
+        Some(format!("-i@{}", list_path.display()))
+    } else {
+        None
+    };
+    let switch_args: Vec<&str> = if let Some(include) = include_arg.as_deref() {
+        vec![
+            "x",
+            "-y",
+            "-bd",
+            "-snl",
+            "-snh",
+            "-sccUTF-8",
+            "-spf2",
+            &out_arg,
+            include,
+        ]
+    } else {
+        vec!["x", "-y", "-bd", "-snl", "-snh", &out_arg]
+    };
+    let mut cmd = password_7z_command(exe, &switch_args);
+    let mut child = match cmd
         .arg(&staged.entry_path)
         .stderr(Stdio::piped())
         .stdout(Stdio::null())
@@ -942,6 +1208,7 @@ pub fn extract_with_external_7z(
         Ok(child) => child,
         Err(e) => return Err(ExtractError::engine(e.to_string())),
     };
+    feed_stdin_password(&mut child, pw);
     // A shimmed 7z.exe can survive kill() and keep the stage directory open.
     // The job object kills that tree when this guard drops.
     let _job = assign_kill_job(&child);
@@ -962,6 +1229,9 @@ pub fn extract_with_external_7z(
         written_bytes: 0,
         total_bytes: job.total_bytes,
         indeterminate: true,
+        stage_label: None,
+        stage_index: None,
+        stage_total: None,
     });
 
     let status = loop {
@@ -983,7 +1253,7 @@ pub fn extract_with_external_7z(
     let stderr_bytes = stderr_buf.join().unwrap_or_default();
 
     if !status.success() {
-        let msg = String::from_utf8_lossy(&stderr_bytes);
+        let msg = crate::vault::scrub_secret(&String::from_utf8_lossy(&stderr_bytes), password);
         return Err(ExtractError::engine(
             msg.lines()
                 .find(|l| !l.trim().is_empty())
@@ -1072,10 +1342,10 @@ pub fn extract_with_external_7z(
         }
     }
 
-    Ok((created, blocked))
+    Ok((created, blocked + rejected))
 }
 
-fn stop_child(child: &mut std::process::Child) {
+pub(crate) fn stop_child(child: &mut std::process::Child) {
     let _ = child.kill();
     let deadline = Instant::now() + Duration::from_millis(1500);
     loop {
@@ -1088,7 +1358,7 @@ fn stop_child(child: &mut std::process::Child) {
 }
 
 #[cfg(windows)]
-struct KillOnDropJob(*mut core::ffi::c_void);
+pub(crate) struct KillOnDropJob(*mut core::ffi::c_void);
 
 #[cfg(windows)]
 impl KillOnDropJob {
@@ -1208,13 +1478,139 @@ impl Drop for KillOnDropJob {
 }
 
 #[cfg(windows)]
-fn assign_kill_job(child: &std::process::Child) -> Option<KillOnDropJob> {
+pub(crate) fn assign_kill_job(child: &std::process::Child) -> Option<KillOnDropJob> {
     KillOnDropJob::assign(child)
 }
 
 #[cfg(not(windows))]
-fn assign_kill_job(_child: &std::process::Child) -> Option<()> {
+pub(crate) fn assign_kill_job(_child: &std::process::Child) -> Option<()> {
     None
+}
+
+pub const BUILTIN_7Z_SUPPORTS_MHE: bool = true;
+
+#[allow(dead_code)]
+pub fn pack_7z_builtin<W: Write + Seek>(
+    sink: W,
+    files: &[(String, &Path)],
+    store: bool,
+    password: Option<&str>,
+    encrypt_headers: bool,
+) -> Result<W, String> {
+    if encrypt_headers && password.is_none() {
+        return Err("header encryption requires an AES method".into());
+    }
+    let mut writer = ArchiveWriter::new(sink).map_err(|e| e.to_string())?;
+    writer.set_encrypt_header(encrypt_headers);
+    let mut methods: Vec<EncoderConfiguration> = Vec::new();
+    if let Some(password) = password {
+        methods.push(AesEncoderOptions::new(Password::from(password)).into());
+    }
+    if store {
+        methods.push(EncoderConfiguration::new(EncoderMethod::COPY));
+    } else {
+        methods.push(Lzma2Options::from_level(3).into());
+    }
+    writer.set_content_methods(methods);
+    for (name, path) in files {
+        let mut entry = ArchiveEntry::from_path(path, name.clone());
+        if let Ok(meta) = std::fs::metadata(path) {
+            entry.size = meta.len();
+        }
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        writer
+            .push_archive_entry(entry, Some(file))
+            .map_err(|e| e.to_string())?;
+    }
+    writer.finish().map_err(|e| e.to_string())
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn pack_7z_external(
+    exe: &str,
+    stage: &Path,
+    files: &[(String, &Path)],
+    out_path: &Path,
+    password: Option<&str>,
+    encrypt_headers: bool,
+    store: bool,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let list_path = stage.join("7z-list.txt");
+    let mut list = String::new();
+    for (_name, path) in files {
+        list.push_str(&path.to_string_lossy());
+        list.push('\n');
+    }
+    std::fs::write(&list_path, list).map_err(|e| e.to_string())?;
+    let mut args = vec![
+        "a".to_string(),
+        "-bd".to_string(),
+        "-y".to_string(),
+        "-scsUTF-8".to_string(),
+        "-t7z".to_string(),
+    ];
+    if store {
+        args.push("-mx=0".to_string());
+    }
+    if encrypt_headers {
+        args.push("-mhe=on".to_string());
+    }
+    if password.is_some() {
+        args.push("-p".to_string());
+    }
+    args.push(out_path.to_string_lossy().into_owned());
+    args.push(format!("-i@{}", list_path.display()));
+    args.push("--".to_string());
+    let mut cmd = new_7z_command(exe);
+    cmd.args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let _job = assign_kill_job(&child);
+    if let Some(password) = password {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = writeln!(stdin, "{password}");
+        }
+    }
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout {
+            let _ = io::copy(&mut pipe, &mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr {
+            let _ = io::copy(&mut pipe, &mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            stop_child(&mut child);
+            let _ = child.wait();
+            return Err("cancelled".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => thread::sleep(Duration::from_millis(30)),
+            Err(err) => return Err(err.to_string()),
+        }
+    };
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    let stdout = crate::vault::scrub_secret(&stdout, password);
+    let stderr = crate::vault::scrub_secret(&stderr, password);
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("7z failed\n{stdout}\n{stderr}"))
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -1243,6 +1639,7 @@ mod external_cleanup_tests {
             eocd_file_offset: None,
             eocd_cd_size: None,
             eocd_cd_offset: None,
+            eocd_zip64_offset: None,
             eocd_disk_number: 0,
             eocd_cd_start_disk: 0,
             seven_zip_expected_total: None,
@@ -1330,6 +1727,7 @@ mod external_cleanup_tests {
             &settings,
             None,
             &cancel,
+            None,
             &mut |_| {},
         );
         assert!(err.is_err());
@@ -1345,6 +1743,7 @@ mod external_cleanup_tests {
             &settings,
             None,
             &cancel,
+            None,
             &mut |_| {},
         );
         assert!(matches!(err, Err(ExtractError::Engine(_))));
@@ -1378,6 +1777,7 @@ mod external_cleanup_tests {
             &settings,
             None,
             &cancel,
+            None,
             &mut |progress| {
                 if progress.indeterminate {
                     saw_marquee = true;
@@ -1442,6 +1842,7 @@ exit 0\n"
             &settings,
             None,
             &cancel,
+            None,
             &mut |_| {
                 fs::write(&landed, b"keep").unwrap();
             },

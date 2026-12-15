@@ -1,12 +1,13 @@
 //! Demo 2 progress window. Windows only. The Linux tests drive `ShellJobRunner`
 //! through a scripted `ShellProgress`, not this HWND.
 
-use crate::cli::ShellExtractAction;
+use crate::cli::ShellAction;
 use crate::extractor::clean_output_stem;
 use crate::i18n::{render_msg, resolve_locale, t};
 use crate::models::{ui_msg, ExtractProgress, ProgressGate};
 use crate::shell_job::{
-    PasswordPrompt, ProgressPhase, ShellJobRunner, ShellProgress, UserDecision,
+    accept_new_password, completion_hold, progress_hold_step, PackOptions, PasswordPrompt,
+    ProgressHoldEvent, ProgressPhase, ShellJobRunner, ShellProgress, UserDecision,
 };
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -37,6 +38,7 @@ const ID_OPEN: usize = 4;
 const ID_CLOSE: usize = 5;
 const ID_REMEMBER: usize = 6;
 const TIMER_MARQUEE: usize = 1;
+const TIMER_TOAST_CLOSE: usize = 2;
 
 const COL_BG: u32 = 0x00fcf9f7;
 const COL_TEXT: u32 = 0x002a170f;
@@ -77,6 +79,7 @@ struct Controls {
     panel_title: HWND,
     panel_body: HWND,
     password: HWND,
+    confirm: HWND,
     remember: HWND,
     unlock: HWND,
     cancel: HWND,
@@ -117,6 +120,9 @@ struct WindowState {
     rate_from: Option<(Instant, u64)>,
     client_w: i32,
     awaiting_decision: bool,
+    hold_window_open: bool,
+    closed: bool,
+    pack_ui: bool,
 }
 
 struct WinUi {
@@ -153,7 +159,7 @@ impl ShellProgress for WinUi {
 }
 
 pub fn run_shell_window(
-    action: ShellExtractAction,
+    action: ShellAction,
     paths: Vec<PathBuf>,
     data_dir: PathBuf,
     picked_directory: Option<PathBuf>,
@@ -184,9 +190,11 @@ pub fn run_shell_window(
     let font_bold = create_ui_font(scale(13, dpi), 600);
     apply_font(&controls, font, font_bold);
     let edit_proc = subclass_password(controls.password);
+    let _ = subclass_password(controls.confirm);
+    let pack_ui = action.is_pack();
     let preparing = ProgressPhase::Preparing {
         archive: archive_label(&paths),
-        destination: preview_destination(action, &paths, picked_directory.as_deref()),
+        destination: preview_destination(&action, &paths, picked_directory.as_deref()),
     };
     STATE.with(|slot| {
         *slot.borrow_mut() = Some(WindowState {
@@ -206,6 +214,9 @@ pub fn run_shell_window(
             rate_from: None,
             client_w,
             awaiting_decision: false,
+            hold_window_open: false,
+            closed: false,
+            pack_ui,
         });
     });
     paint(&preparing);
@@ -228,6 +239,7 @@ pub fn run_shell_window(
             data_dir,
             picked_directory,
             spawn_gui: Box::new(spawn_gui),
+            pack: PackOptions::default(),
             cancel: Some(cancel),
         }
         .run(&mut ui);
@@ -291,6 +303,7 @@ fn layout_of(state: &WindowState) -> Layout {
         show_meta: false,
         show_panel: false,
         show_password: false,
+        show_confirm: false,
         show_remember: false,
         panel_title: String::new(),
         panel_body: String::new(),
@@ -358,15 +371,23 @@ fn layout_of(state: &WindowState) -> Layout {
             layout.bar = Bar::Percent(0);
             layout.show_panel = true;
             layout.show_password = true;
-            layout.show_remember = *show_remember;
-            layout.panel_title = t(locale, "dialog.shellEnterPw");
-            layout.panel_body = if *prompt == PasswordPrompt::Rejected {
-                t(locale, "msg.wrongPassword")
-            } else {
-                t(locale, "dialog.shellPwHint")
+            layout.show_confirm = *prompt == PasswordPrompt::CreateNew;
+            layout.show_remember = *show_remember && *prompt != PasswordPrompt::CreateNew;
+            layout.panel_title = match prompt {
+                PasswordPrompt::CreateNew => t(locale, "dialog.shellCreatePw"),
+                PasswordPrompt::UnlockVault => t(locale, "dialog.shellUnlockVault"),
+                PasswordPrompt::Needed | PasswordPrompt::Rejected => {
+                    t(locale, "dialog.shellEnterPw")
+                }
+            };
+            layout.panel_body = match prompt {
+                PasswordPrompt::Rejected => t(locale, "msg.wrongPassword"),
+                PasswordPrompt::CreateNew => t(locale, "dialog.shellConfirmPw"),
+                PasswordPrompt::UnlockVault => t(locale, "dialog.shellUnlockVault"),
+                PasswordPrompt::Needed => t(locale, "dialog.shellPwHint"),
             };
             layout.buttons = ButtonRow::Unlock;
-            layout.client_h = s(300);
+            layout.client_h = if layout.show_confirm { s(340) } else { s(300) };
         }
         ProgressPhase::NeedsSafetyConfirm {
             archive,
@@ -437,9 +458,30 @@ fn layout_of(state: &WindowState) -> Layout {
             };
             layout.client_h = s(268);
         }
-        ProgressPhase::Completed => {
+        ProgressPhase::Completed {
+            toast_message,
+            unsaved_secret,
+            ..
+        } => {
             layout.bar = Bar::Percent(100);
-            layout.buttons = ButtonRow::None;
+            layout.pct = "100%".to_string();
+            if let Some((message, secret)) = unsaved_secret {
+                layout.title = t(locale, "dialog.shellUnsaved");
+                layout.hero = render_msg(locale, message);
+                layout.file = secret.clone();
+                layout.show_panel = true;
+                layout.panel_title = t(locale, "dialog.shellUnsaved");
+                layout.panel_body = secret.clone();
+                layout.buttons = ButtonRow::Secret;
+                layout.client_h = s(240);
+            } else if let Some(message) = toast_message {
+                layout.title = t(locale, "dialog.shellPackDone");
+                layout.hero = render_msg(locale, message);
+                layout.buttons = ButtonRow::None;
+                layout.client_h = s(168);
+            } else {
+                layout.buttons = ButtonRow::None;
+            }
         }
     }
     layout
@@ -529,6 +571,7 @@ struct Layout {
     show_meta: bool,
     show_panel: bool,
     show_password: bool,
+    show_confirm: bool,
     show_remember: bool,
     panel_title: String,
     panel_body: String,
@@ -551,6 +594,7 @@ enum ButtonRow {
     Safety,
     Fail,
     FailOpen,
+    Secret,
 }
 
 enum Bar {
@@ -649,7 +693,13 @@ fn apply_layout(layout: &Layout) {
         y += s(16);
     }
     y += s(10);
-    let panel_h = if layout.show_password { s(118) } else { s(72) };
+    let panel_h = if layout.show_confirm {
+        s(150)
+    } else if layout.show_password {
+        s(118)
+    } else {
+        s(72)
+    };
     place(c.panel, pad, y, width, panel_h, layout.show_panel);
     place(
         c.panel_title,
@@ -674,6 +724,14 @@ fn apply_layout(layout: &Layout) {
         width - s(24),
         s(24),
         layout.show_password,
+    );
+    place(
+        c.confirm,
+        pad + s(12),
+        y + s(94),
+        width - s(24),
+        s(24),
+        layout.show_confirm,
     );
     place(
         c.remember,
@@ -714,18 +772,33 @@ fn place_buttons(layout: &Layout, y: i32) {
             .unwrap_or_else(|| "en_US".to_string())
     });
     let loc = locale_buttons.as_str();
+    let pack_ui = STATE.with(|slot| slot.borrow().as_ref().is_some_and(|state| state.pack_ui));
+    let primary = if pack_ui {
+        t(loc, "btn.pack")
+    } else {
+        t(loc, "btn.unlock")
+    };
+    let safety = if pack_ui {
+        t(loc, "btn.pack")
+    } else {
+        t(loc, "btn.extractAnyway")
+    };
     // Rightmost button is first. Widths are the natural size before fitting.
     let row: Vec<(HWND, String, i32, bool)> = match layout.buttons {
         ButtonRow::None => Vec::new(),
         ButtonRow::Cancel => vec![(c.cancel, t(loc, "btn.cancel"), s(96), false)],
         ButtonRow::Unlock => vec![
             (c.cancel, t(loc, "btn.cancel"), s(96), false),
-            (c.unlock, t(loc, "btn.unlock"), s(96), true),
+            (c.unlock, primary, s(96), true),
         ],
         ButtonRow::Safety => vec![
             (c.cancel, t(loc, "btn.cancel"), s(96), false),
-            (c.extract, t(loc, "btn.extractAnyway"), s(148), true),
+            (c.extract, safety, s(148), true),
             (c.open_gui, t(loc, "btn.openInUnveilZip"), s(148), false),
+        ],
+        ButtonRow::Secret => vec![
+            (c.close, t(loc, "btn.close"), s(96), false),
+            (c.unlock, t(loc, "btn.copy"), s(96), true),
         ],
         ButtonRow::Fail => vec![(c.close, t(loc, "btn.close"), s(96), true)],
         ButtonRow::FailOpen => vec![
@@ -815,6 +888,36 @@ fn on_command(id: usize) {
     if id == ID_REMEMBER {
         return;
     }
+    if id == ID_UNLOCK && secret_showing() {
+        let secret = STATE.with(|slot| {
+            slot.borrow().as_ref().and_then(|state| match &state.phase {
+                ProgressPhase::Completed {
+                    unsaved_secret: Some((_, secret)),
+                    ..
+                } => Some(secret.clone()),
+                _ => None,
+            })
+        });
+        if let Some(secret) = secret {
+            let hwnd = STATE.with(|slot| slot.borrow().as_ref().map(|state| state.hwnd));
+            if let Some(hwnd) = hwnd {
+                let _ = crate::win32::copy_text_to_clipboard(hwnd as isize, &secret);
+            }
+        }
+        return;
+    }
+    if id == ID_CLOSE && secret_showing() {
+        let hwnd = STATE.with(|slot| slot.borrow().as_ref().map(|state| state.hwnd));
+        if let Some(hwnd) = hwnd {
+            STATE.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    state.hold_window_open = false;
+                }
+            });
+            destroy_window(hwnd);
+        }
+        return;
+    }
     if id == ID_UNLOCK && !password_phase() {
         return;
     }
@@ -824,7 +927,20 @@ fn on_command(id: usize) {
     }
     let decision = match id {
         ID_UNLOCK => {
-            let (password, save) = read_password();
+            let (password, confirm, save, prompt) = read_password();
+            if prompt == Some(PasswordPrompt::CreateNew)
+                && !accept_new_password(&password, &confirm)
+            {
+                let hwnd = STATE.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .map(|state| (state.controls.panel_body, state.locale.clone()))
+                });
+                if let Some((body, locale)) = hwnd {
+                    set_text(body, &t(&locale, "dialog.shellPwRule"));
+                }
+                return;
+            }
             UserDecision::SubmitPassword {
                 password,
                 save_to_vault: save,
@@ -874,15 +990,35 @@ fn request_cancel() {
     }
 }
 
-fn read_password() -> (String, bool) {
+fn read_password() -> (String, String, bool, Option<PasswordPrompt>) {
     STATE.with(|slot| {
         let guard = slot.borrow();
         let Some(state) = guard.as_ref() else {
-            return (String::new(), false);
+            return (String::new(), String::new(), false, None);
         };
         let password = window_text(state.controls.password);
+        let confirm = window_text(state.controls.confirm);
         let save = is_checked(state.hwnd, ID_REMEMBER as i32);
-        (password, save)
+        let prompt = match &state.phase {
+            ProgressPhase::NeedsPassword { prompt, .. } => Some(*prompt),
+            _ => None,
+        };
+        (password, confirm, save, prompt)
+    })
+}
+
+fn secret_showing() -> bool {
+    STATE.with(|slot| {
+        slot.borrow().as_ref().is_some_and(|state| {
+            state.hold_window_open
+                && matches!(
+                    &state.phase,
+                    ProgressPhase::Completed {
+                        unsaved_secret: Some(_),
+                        ..
+                    }
+                )
+        })
     })
 }
 
@@ -907,7 +1043,67 @@ fn send_decision(decision: UserDecision) -> bool {
 fn close_window() {
     let hwnd = STATE.with(|slot| slot.borrow().as_ref().map(|state| state.hwnd));
     if let Some(hwnd) = hwnd {
+        destroy_window(hwnd);
+    }
+}
+
+fn destroy_window(hwnd: HWND) {
+    let already = STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(state) = guard.as_mut() else {
+            return true;
+        };
+        if state.closed {
+            return true;
+        }
+        state.closed = true;
+        state.hold_window_open = false;
+        false
+    });
+    if !already {
         unsafe { DestroyWindow(hwnd) };
+    }
+}
+
+fn drain_phases(hwnd: HWND) {
+    let phases = STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(state) = guard.as_mut() else {
+            return Vec::new();
+        };
+        let mut phases = Vec::new();
+        while let Ok(phase) = state.phase_rx.try_recv() {
+            phases.push(phase);
+        }
+        phases
+    });
+    for phase in phases {
+        let Some(action) = completion_hold(&phase) else {
+            paint(&phase);
+            continue;
+        };
+        if let Some(text) = &action.clipboard_text {
+            let _ = crate::win32::copy_text_to_clipboard(hwnd as isize, text);
+        }
+        paint(&phase);
+        if action.hold {
+            unsafe { KillTimer(hwnd, TIMER_MARQUEE) };
+        }
+        if let Some(ms) = action.toast_ms {
+            unsafe { SetTimer(hwnd, TIMER_TOAST_CLOSE, ms, None) };
+        }
+        let destroy = STATE.with(|slot| {
+            slot.borrow_mut().as_mut().map(|state| {
+                progress_hold_step(
+                    &mut state.hold_window_open,
+                    ProgressHoldEvent::Phase { hold: action.hold },
+                )
+            })
+        });
+        if destroy.unwrap_or(false) {
+            EXIT_CODE.store(0, Ordering::Relaxed);
+            destroy_window(hwnd);
+        }
     }
 }
 
@@ -919,33 +1115,40 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_APP_PHASE => {
-            let phases = STATE.with(|slot| {
-                let mut guard = slot.borrow_mut();
-                let Some(state) = guard.as_mut() else {
-                    return Vec::new();
-                };
-                let mut phases = Vec::new();
-                while let Ok(phase) = state.phase_rx.try_recv() {
-                    phases.push(phase);
-                }
-                phases
-            });
-            for phase in phases {
-                if matches!(phase, ProgressPhase::Completed) {
-                    EXIT_CODE.store(0, Ordering::Relaxed);
-                    DestroyWindow(hwnd);
-                    return 0;
-                }
-                paint(&phase);
-            }
+            drain_phases(hwnd);
             0
         }
         WM_APP_DONE => {
-            DestroyWindow(hwnd);
+            drain_phases(hwnd);
+            let destroy = STATE.with(|slot| {
+                slot.borrow_mut().as_mut().map(|state| {
+                    progress_hold_step(&mut state.hold_window_open, ProgressHoldEvent::AppDone)
+                })
+            });
+            if destroy.unwrap_or(false) {
+                destroy_window(hwnd);
+            }
             0
         }
         WM_TIMER => {
-            tick_marquee(hwnd);
+            match wparam {
+                TIMER_MARQUEE => tick_marquee(hwnd),
+                TIMER_TOAST_CLOSE => {
+                    unsafe { KillTimer(hwnd, TIMER_TOAST_CLOSE) };
+                    let destroy = STATE.with(|slot| {
+                        slot.borrow_mut().as_mut().map(|state| {
+                            progress_hold_step(
+                                &mut state.hold_window_open,
+                                ProgressHoldEvent::ToastTimer,
+                            )
+                        })
+                    });
+                    if destroy.unwrap_or(false) {
+                        destroy_window(hwnd);
+                    }
+                }
+                _ => {}
+            }
             0
         }
         WM_COMMAND => {
@@ -976,7 +1179,7 @@ fn on_close() {
             ProgressPhase::NeedsPassword { .. } | ProgressPhase::NeedsSafetyConfirm { .. } => {
                 CloseKind::Prompt
             }
-            ProgressPhase::Completed => CloseKind::Done,
+            ProgressPhase::Completed { .. } => CloseKind::Done,
             _ => CloseKind::Run,
         })
     });
@@ -1077,12 +1280,12 @@ unsafe extern "system" fn edit_proc(
     CallWindowProcW(prev, hwnd, msg, wparam, lparam)
 }
 
-fn spawn_gui(paths: &[PathBuf]) {
+fn spawn_gui(paths: &[PathBuf], tab: crate::cli::GuiTab) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
     let _ = std::process::Command::new(exe)
-        .args(crate::cli::gui_launch_args(paths))
+        .args(crate::cli::gui_launch_args_for(paths, tab))
         .spawn();
 }
 
@@ -1107,23 +1310,20 @@ fn archive_label(paths: &[PathBuf]) -> String {
         .unwrap_or_else(|| "archive".to_string())
 }
 
-fn preview_destination(
-    action: ShellExtractAction,
-    paths: &[PathBuf],
-    picked: Option<&Path>,
-) -> String {
+fn preview_destination(action: &ShellAction, paths: &[PathBuf], picked: Option<&Path>) -> String {
     let parent = paths
         .first()
         .and_then(|p| p.parent())
         .unwrap_or_else(|| Path::new("."));
     let folder = match action {
-        ShellExtractAction::ExtractHere => parent.to_path_buf(),
-        ShellExtractAction::ExtractToFolder => {
-            parent.join(clean_output_stem(&archive_label(paths)))
-        }
-        ShellExtractAction::ExtractFiles => picked
+        ShellAction::ExtractHere | ShellAction::PackDialog => parent.to_path_buf(),
+        ShellAction::ExtractToFolder => parent.join(clean_output_stem(&archive_label(paths))),
+        ShellAction::ExtractFiles => picked
             .map(Path::to_path_buf)
             .unwrap_or_else(|| parent.to_path_buf()),
+        ShellAction::PackDefault | ShellAction::PackRecipe(_) => {
+            crate::shell_job::shell_pack_target(paths).0
+        }
     };
     let mut text = folder.display().to_string();
     if !text.ends_with(['/', '\\']) {
@@ -1295,6 +1495,16 @@ fn create_controls(parent: HWND, _dpi: i32) -> Controls {
                 | (ES_PASSWORD | ES_AUTOHSCROLL) as WINDOW_STYLE,
             0,
         ),
+        confirm: child(
+            parent,
+            "EDIT",
+            WS_CHILD
+                | WS_CLIPSIBLINGS
+                | WS_TABSTOP
+                | WS_BORDER
+                | (ES_PASSWORD | ES_AUTOHSCROLL) as WINDOW_STYLE,
+            0,
+        ),
         remember: child(
             parent,
             "BUTTON",
@@ -1338,6 +1548,7 @@ fn order_controls(controls: &Controls) {
     raise(controls.panel_title);
     raise(controls.panel_body);
     raise(controls.password);
+    raise(controls.confirm);
     raise(controls.remember);
     raise(controls.unlock);
     raise(controls.cancel);
@@ -1371,6 +1582,7 @@ fn apply_font(controls: &Controls, font: *mut core::ffi::c_void, bold: *mut core
         controls.panel_title,
         controls.panel_body,
         controls.password,
+        controls.confirm,
         controls.remember,
         controls.unlock,
         controls.cancel,

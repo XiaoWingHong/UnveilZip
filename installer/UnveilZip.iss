@@ -50,27 +50,11 @@ Name: "{group}\{cm:UninstallProgram,UnveilZip}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\UnveilZip"; Filename: "{app}\UnveilZip.exe"; Tasks: desktopicon
 
 [Registry]
-; deletekey removes the legacy "Unveil with UnveilZip" command subkey before the submenu is written.
-Root: HKCU; Subkey: "Software\Classes\*\shell\UnveilZip"; ValueType: string; ValueName: "MUIVerb"; ValueData: "UnveilZip"; Flags: deletekey uninsdeletekey; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\*\shell\UnveilZip"; ValueType: string; ValueName: "SubCommands"; ValueData: ""; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\*\shell\UnveilZip"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\*\shell\UnveilZip"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\UnveilZip.exe"",0"; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\*\shell\UnveilZip\shell\1_here"; ValueType: string; ValueData: "Extract Here"; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\*\shell\UnveilZip\shell\1_here\command"; ValueType: string; ValueData: """{app}\UnveilZip.exe"" --action extract-here ""%1"""; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\*\shell\UnveilZip\shell\2_to"; ValueType: string; ValueData: "Extract to ""*\"""; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\*\shell\UnveilZip\shell\2_to\command"; ValueType: string; ValueData: """{app}\UnveilZip.exe"" --action extract-to-folder ""%1"""; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\*\shell\UnveilZip\shell\3_files"; ValueType: string; ValueData: "Extract files..."; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\*\shell\UnveilZip\shell\3_files\command"; ValueType: string; ValueData: """{app}\UnveilZip.exe"" --action extract-files ""%1"""; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\UnveilZip"; ValueType: string; ValueName: "MUIVerb"; ValueData: "UnveilZip"; Flags: deletekey uninsdeletekey; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\UnveilZip"; ValueType: string; ValueName: "SubCommands"; ValueData: ""; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\UnveilZip"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\UnveilZip"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\UnveilZip.exe"",0"; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\UnveilZip\shell\1_here"; ValueType: string; ValueData: "Extract Here"; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\UnveilZip\shell\1_here\command"; ValueType: string; ValueData: """{app}\UnveilZip.exe"" --action extract-here ""%1"""; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\UnveilZip\shell\2_to"; ValueType: string; ValueData: "Extract to ""*\"""; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\UnveilZip\shell\2_to\command"; ValueType: string; ValueData: """{app}\UnveilZip.exe"" --action extract-to-folder ""%1"""; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\UnveilZip\shell\3_files"; ValueType: string; ValueData: "Extract files..."; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\UnveilZip\shell\3_files\command"; ValueType: string; ValueData: """{app}\UnveilZip.exe"" --action extract-files ""%1"""; Tasks: contextmenu
+; Uninstall removes both cascade roots. Install does not write static English verbs,
+; so an upgrade cannot wipe pinned slots. The exe registers the live menu.
+Root: HKCU; Subkey: "Software\Classes\*\shell\UnveilZip"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\UnveilZip"; Flags: uninsdeletekey; Tasks: contextmenu
 
 [Run]
+Filename: "{app}\UnveilZip.exe"; Parameters: "--register-context-menu"; Flags: runhidden waituntilterminated; Tasks: contextmenu
 Filename: "{app}\UnveilZip.exe"; Description: "{cm:LaunchProgram,UnveilZip}"; Flags: nowait postinstall skipifsilent

@@ -431,13 +431,48 @@ impl Drop for CrossProcessLock {
     }
 }
 
+#[allow(dead_code)]
+pub fn replace_file_from_path(src_tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    let src = long_path_no_follow(src_tmp);
+    let dst = long_path_no_follow(dest);
+    if let Ok(meta) = std::fs::symlink_metadata(&dst) {
+        let kind = meta.file_type();
+        if kind.is_symlink() || kind.is_dir() || !kind.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to replace a non-regular destination",
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+        let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+        let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+        let rc = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), flags) };
+        if rc == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(&src, &dst)
+    }
+}
+
 pub fn replace_file_unique(
     dest: &Path,
     bytes: &[u8],
     unix_mode: Option<u32>,
 ) -> std::io::Result<()> {
     if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(long_path_no_follow(parent))?;
     }
     let file_name = dest
         .file_name()
@@ -449,18 +484,158 @@ pub fn replace_file_unique(
         crate::models::new_id("w")
     );
     let tmp = dest.with_file_name(tmp_name);
-    if let Err(err) = write_bytes(&tmp, bytes, unix_mode) {
-        let _ = std::fs::remove_file(&tmp);
+    let tmp_lp = long_path_no_follow(&tmp);
+    if let Err(err) = write_bytes(&tmp_lp, bytes, unix_mode) {
+        let _ = std::fs::remove_file(&tmp_lp);
         return Err(err);
     }
-    if std::fs::rename(&tmp, dest).is_err() {
-        let _ = std::fs::remove_file(dest);
-        if let Err(err) = std::fs::rename(&tmp, dest) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err);
-        }
+    if let Err(err) = replace_file_from_path(&tmp, dest) {
+        let _ = std::fs::remove_file(long_path_no_follow(&tmp));
+        return Err(err);
     }
     Ok(())
+}
+
+/// Canonical when the path exists. When it does not, canonicalize the parent
+/// and rejoin the file name so a pre-promotion key matches the later watcher key.
+#[allow(dead_code)]
+pub fn normalize_watch_key(path: &Path) -> String {
+    let resolved = if path.exists() {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        match std::fs::canonicalize(parent) {
+            Ok(parent) => parent.join(name),
+            Err(_) => path.to_path_buf(),
+        }
+    } else {
+        path.to_path_buf()
+    };
+    #[cfg(windows)]
+    {
+        let mut s = resolved.to_string_lossy().replace('/', r"\");
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            s = format!(r"\\{rest}");
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            s = rest.to_string();
+        }
+        s.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        resolved.to_string_lossy().into_owned()
+    }
+}
+
+#[allow(dead_code)]
+pub fn is_shift_pressed() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
+        unsafe { (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[allow(dead_code)]
+pub fn available_disk_bytes(path: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let mut cursor = path.to_path_buf();
+        loop {
+            if cursor.exists() {
+                break;
+            }
+            if !cursor.pop() {
+                return None;
+            }
+        }
+        let wide: Vec<u16> = long_path_no_follow(&cursor)
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let mut free = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            None
+        } else {
+            Some(free)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+#[allow(dead_code)]
+pub fn copy_text_to_clipboard(hwnd: isize, text: &str) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{GlobalFree, HWND};
+        use windows_sys::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        };
+        use windows_sys::Win32::System::Memory::{
+            GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+        };
+        const CF_UNICODETEXT: u32 = 13;
+        let mut wide: Vec<u16> = std::ffi::OsStr::new(text).encode_wide().collect();
+        wide.push(0);
+        let bytes = wide.len() * 2;
+        unsafe {
+            let owner = hwnd as HWND;
+            if OpenClipboard(owner) == 0 {
+                return false;
+            }
+            if EmptyClipboard() == 0 {
+                CloseClipboard();
+                return false;
+            }
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if hmem.is_null() {
+                CloseClipboard();
+                return false;
+            }
+            let locked = GlobalLock(hmem);
+            if locked.is_null() {
+                GlobalFree(hmem);
+                CloseClipboard();
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), locked as *mut u16, wide.len());
+            GlobalUnlock(hmem);
+            if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                GlobalFree(hmem);
+                CloseClipboard();
+                return false;
+            }
+            CloseClipboard();
+            true
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        false
+    }
 }
 
 fn write_bytes(path: &Path, bytes: &[u8], unix_mode: Option<u32>) -> std::io::Result<()> {

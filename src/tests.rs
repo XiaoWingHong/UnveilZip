@@ -2,15 +2,18 @@ use crate::bridge::{AppBridge, UiHost};
 use crate::detector::parse_7z_start_header;
 use crate::extractor::{
     apply_encoding_to_job, clean_output_stem, decode_bytes, detect_legacy_encoding,
-    dispose_job_sources, extract_job_single, inspect_job, DestinationPolicy,
+    dispose_job_sources, extract_job_single, hash_file, inspect_job, list_job_members,
+    preview_archive_member, test_archive_job, DestinationPolicy, MemberPreview, PREVIEW_LIMIT,
 };
 use crate::grouper::group_paths_into_jobs;
 use crate::i18n::{locale_from_lcid, normalize_locale, t, translations};
 use crate::models::ExtractError;
 use crate::models::{
     has_legacy_encoding, new_id, ArchiveJob, ArchiveMember, EngineSettings, FileProbe,
-    SourceDisposal, UiMessage,
+    MemberSelector, SourceDisposal, UiMessage,
 };
+use crate::packer::{edit_zip_file, ZipEdit};
+use crate::sevenz::external_member_list_line;
 use crate::sevenz::sanitize_member_relpath;
 use crate::vault::{extract_passwords_from_text, PasswordVault};
 use crate::win32::{long_path_no_follow, remove_regular_file_no_follow};
@@ -19,7 +22,7 @@ use rand::{RngCore, SeedableRng};
 use serde_json::Value;
 use sevenz_turbo::{ArchiveEntry, ArchiveWriter};
 use std::fs;
-use std::io::{Cursor, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -222,7 +225,7 @@ fn test_02_polyglot_jpeg_zip_detection_and_extract() {
     assert_eq!(job["status"], "ready");
 
     let out = tmp.join("out");
-    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out));
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out), None);
     assert_eq!(ok, 1);
     assert!(errs.is_empty());
     assert_eq!(
@@ -244,7 +247,7 @@ fn test_03_missing_pk_prefix_repair() {
     let st = bridge.get_bootstrap_state(false);
     assert_eq!(st["jobs"][0]["status"], "ready");
     let out = tmp.join("out");
-    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out));
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out), None);
     assert_eq!(ok, 1);
     assert!(errs.is_empty());
     assert_eq!(
@@ -290,7 +293,7 @@ fn test_04_scrambled_raw_4part_multifile_zip() {
     assert_eq!(st["jobs"][0]["status"], "ready");
 
     let out = tmp.join("out");
-    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out));
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out), None);
     assert_eq!(ok, 1, "errs={errs:?}");
     assert_eq!(fs::read(out.join("pack/a.bin")).unwrap(), b1);
     assert_eq!(fs::read(out.join("pack/b.bin")).unwrap(), b2);
@@ -328,7 +331,7 @@ fn test_05_scrambled_raw_4part_singlefile_zip_crc() {
     let st = bridge.get_bootstrap_state(false);
     assert_eq!(st["jobs"][0]["status"], "ready", "job={}", st["jobs"][0]);
     let out = tmp.join("out");
-    let (ok, _, _) = bridge.extract_jobs_sync(&ids, Some(&out));
+    let (ok, _, _) = bridge.extract_jobs_sync(&ids, Some(&out), None);
     assert_eq!(ok, 1);
     let extracted_dir = PathBuf::from(
         bridge.get_bootstrap_state(false)["jobs"][0]["outputDir"]
@@ -423,7 +426,7 @@ fn test_06_native_spanned_3disk_zip() {
     assert_eq!(st["jobs"][0]["status"], "ready");
 
     let out = tmp.join("out");
-    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out));
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out), None);
     assert_eq!(ok, 1, "errs={errs:?}");
     let dir = PathBuf::from(
         bridge.get_bootstrap_state(false)["jobs"][0]["outputDir"]
@@ -466,7 +469,7 @@ fn test_07_7z_start_header_and_raw_3part_split() {
     assert_eq!(st["jobs"][0]["status"], "ready");
 
     let out = tmp.join("out");
-    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out));
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out), None);
     assert_eq!(ok, 1, "errs={errs:?}");
     assert_eq!(fs::read(out.join("folder/hello.txt")).unwrap(), payload);
 }
@@ -505,7 +508,7 @@ fn test_08_nested_7z_containing_3_scrambled_zip_splits() {
     let (ids, _) = bridge.enqueue_paths(&[outer_7z], false);
     assert_eq!(ids.len(), 1);
     let out = tmp.join("out");
-    let (ok, followups, errs) = bridge.extract_jobs_sync(&ids, Some(&out));
+    let (ok, followups, errs) = bridge.extract_jobs_sync(&ids, Some(&out), None);
     assert_eq!(ok, 1, "errs={errs:?}");
     assert_eq!(followups, 0);
 
@@ -549,7 +552,7 @@ fn test_09_encrypted_nested_zip_unlock_followup() {
     let bridge = AppBridge::new(&tmp.join("data"));
     let (ids, _) = bridge.enqueue_paths(&[outer_path], false);
     let out = tmp.join("out");
-    let (ok, followups, errs) = bridge.extract_jobs_sync(&ids, Some(&out));
+    let (ok, followups, errs) = bridge.extract_jobs_sync(&ids, Some(&out), None);
     assert_eq!(ok, 1, "errs={errs:?}");
     assert_eq!(followups, 1);
 
@@ -564,7 +567,7 @@ fn test_09_encrypted_nested_zip_unlock_followup() {
     assert!(right);
     assert_eq!(st2["jobs"][0]["status"], "ready");
 
-    let (ok2, _, errs2) = bridge.extract_jobs_sync(&[child_id], Some(&out));
+    let (ok2, _, errs2) = bridge.extract_jobs_sync(&[child_id], Some(&out), None);
     assert_eq!(ok2, 1, "errs2={errs2:?}");
     assert_eq!(
         fs::read_to_string(out.join("cache/vault_note.txt")).unwrap(),
@@ -585,7 +588,7 @@ fn test_10_3level_nested_zip_and_depth_cap() {
     let bridge = AppBridge::new(&tmp.join("data1"));
     let (ids, _) = bridge.enqueue_paths(std::slice::from_ref(&p), false);
     let out1 = tmp.join("out1");
-    let (ok, follow, _) = bridge.extract_jobs_sync(&ids, Some(&out1));
+    let (ok, follow, _) = bridge.extract_jobs_sync(&ids, Some(&out1), None);
     assert_eq!(ok, 1);
     assert_eq!(follow, 0);
     assert_eq!(
@@ -600,7 +603,7 @@ fn test_10_3level_nested_zip_and_depth_cap() {
     bridge2.update_settings(&patch);
     let (ids2, _) = bridge2.enqueue_paths(&[p], false);
     let out2 = tmp.join("out2");
-    let (ok2, follow2, _) = bridge2.extract_jobs_sync(&ids2, Some(&out2));
+    let (ok2, follow2, _) = bridge2.extract_jobs_sync(&ids2, Some(&out2), None);
     assert_eq!(ok2, 1);
     assert_eq!(follow2, 1);
     let st2 = bridge2.get_bootstrap_state(false);
@@ -670,7 +673,7 @@ fn test_13_zip_slip_reserved_name_and_undo() {
 
     let bridge = AppBridge::new(&tmp.join("data"));
     let (ids, _) = bridge.enqueue_paths(&[arc], false);
-    bridge.extract_jobs_sync(&ids, Some(&out));
+    bridge.extract_jobs_sync(&ids, Some(&out), None);
     assert!(out.join("fresh/a.txt").exists());
 
     let st = bridge.get_bootstrap_state(false);
@@ -730,6 +733,72 @@ fn test_14_toggle_mini_orb_nonblocking() {
 }
 
 #[test]
+fn test_pack_batch_clears_mini_orb_before_emit() {
+    struct EmitProbeHost {
+        bridge: std::sync::OnceLock<Arc<AppBridge>>,
+        mini_orb_at_emit: AtomicBool,
+        state_emits: AtomicUsize,
+    }
+    impl UiHost for EmitProbeHost {
+        fn emit(&self, event: &str, _payload: Value) {
+            if event == "state_changed" {
+                self.state_emits.fetch_add(1, Ordering::SeqCst);
+                if let Some(b) = self.bridge.get() {
+                    let st = b.get_bootstrap_state(false);
+                    self.mini_orb_at_emit
+                        .store(st["miniOrb"].as_bool().unwrap_or(true), Ordering::SeqCst);
+                }
+            }
+        }
+        fn set_mini_orb(&self, _enabled: bool) {}
+        fn pick_files(&self, _title: &str) -> Vec<PathBuf> {
+            Vec::new()
+        }
+        fn pick_folder(&self, _title: &str) -> Option<PathBuf> {
+            None
+        }
+        fn pick_seven_zip_file(&self, _title: &str) -> Option<PathBuf> {
+            None
+        }
+    }
+
+    let tmp = TempDir::new("packorb");
+    let bridge = AppBridge::new(&tmp.join("data"));
+    let host = Arc::new(EmitProbeHost {
+        bridge: std::sync::OnceLock::new(),
+        mini_orb_at_emit: AtomicBool::new(true),
+        state_emits: AtomicUsize::new(0),
+    });
+    host.bridge.set(bridge.clone()).ok();
+    bridge.set_host(host.clone());
+
+    // Batch with files: the flag must be cleared in the same lock that
+    // records the sources, so the state_changed emit already sees miniOrb
+    // false.
+    assert_eq!(bridge.toggle_mini_orb(Some(true), false)["miniOrb"], true);
+    let file = tmp.join("notes.zip");
+    fs::write(&file, b"x").unwrap();
+    bridge.accept_shell_batch(std::slice::from_ref(&file), crate::cli::GuiTab::Pack);
+
+    let st = bridge.get_bootstrap_state(false);
+    assert_eq!(st["miniOrb"], false);
+    assert_eq!(host.state_emits.load(Ordering::SeqCst), 1);
+    assert!(!host.mini_orb_at_emit.load(Ordering::SeqCst));
+    let sources: Vec<String> = st["packSources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["path"].as_str().unwrap().to_string())
+        .collect();
+    assert!(sources.iter().any(|p| p == file.to_str().unwrap()));
+
+    // Empty batch: no files, but the flag must still be cleared.
+    assert_eq!(bridge.toggle_mini_orb(Some(true), false)["miniOrb"], true);
+    bridge.accept_shell_batch(&[], crate::cli::GuiTab::Pack);
+    assert_eq!(bridge.get_bootstrap_state(false)["miniOrb"], false);
+}
+
+#[test]
 fn test_15_zip_bomb_ratio_guard() {
     let tmp = TempDir::new("bomb");
     let zeros = vec![0u8; 2 * 1024 * 1024]; // 2 MiB zeros compresses to ~2 KiB (>500x ratio)
@@ -756,7 +825,7 @@ fn test_15_zip_bomb_ratio_guard() {
     let st = bridge.get_bootstrap_state(false);
     assert_eq!(st["jobs"][0]["status"], "warning");
     let out = tmp.join("out");
-    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out));
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out), None);
     assert_eq!(ok, 0);
     assert!(!errs.is_empty());
     assert!(errs[0].to_ascii_lowercase().contains("ratio"));
@@ -791,7 +860,7 @@ fn test_16_encrypted_7z_builtin_aes256() {
     let (good, st2) = bridge.try_job_password(&ids[0], "hk2026!", true);
     assert!(good, "failed to unlock 7z: {}", st2["jobs"][0]);
     let out = tmp.join("out");
-    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out));
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out), None);
     assert_eq!(ok, 1, "errs={errs:?}");
     assert_eq!(fs::read(out.join("secret_clip/memo.txt")).unwrap(), payload);
 }
@@ -836,7 +905,7 @@ fn test_16_solid_aes256_smallest_file_not_first() {
     assert_eq!(st2["jobs"][0]["status"], "ready");
 
     let out = tmp.join("out");
-    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out));
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out), None);
     assert_eq!(ok, 1, "errs={errs:?}");
     assert!(errs.is_empty(), "errs={errs:?}");
     assert_eq!(fs::read(out.join("solid_order/a.txt")).unwrap(), a);
@@ -889,7 +958,7 @@ fn test_16_solid_aes256_zero_salt_rejects_wrong_password() {
     assert_eq!(st2["jobs"][0]["status"], "ready");
 
     let out = tmp.join("out");
-    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out));
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out), None);
     assert_eq!(ok, 1, "errs={errs:?}");
     assert!(errs.is_empty(), "errs={errs:?}");
     assert_eq!(fs::read(out.join("solid_zero/a.txt")).unwrap(), a);
@@ -932,7 +1001,7 @@ fn test_17_nested_extract_preserves_passphrase_vault() {
 
     let (ids, _) = bridge.enqueue_paths(&[outer_path], false);
     let out = tmp.join("out");
-    let (ok, followups, errs) = bridge.extract_jobs_sync(&ids, Some(&out));
+    let (ok, followups, errs) = bridge.extract_jobs_sync(&ids, Some(&out), None);
     assert_eq!(ok, 1, "errs={errs:?}");
     assert_eq!(followups, 0);
     assert_eq!(
@@ -961,13 +1030,15 @@ fn test_18_ipc_single_instance_roundtrip() {
     let received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let rx = Arc::clone(&received);
 
-    let server = SingleInstanceIpc::start(lock.clone(), move |paths| {
+    let server = SingleInstanceIpc::start(lock.clone(), move |paths, mode| {
+        assert_eq!(mode, crate::cli::GuiTab::Unveil);
         rx.lock().unwrap().extend(paths);
     });
     assert!(lock.is_file());
     assert!(SingleInstanceIpc::try_forward(
         &lock,
-        &["/tmp/a.mp4".to_string(), "/tmp/b.jpg".to_string()]
+        &["/tmp/a.mp4".to_string(), "/tmp/b.jpg".to_string()],
+        crate::cli::GuiTab::Unveil
     ));
 
     // Wait past the 350ms batch coalesce window
@@ -1071,10 +1142,10 @@ fn test_20_extract_async_sets_extracting_before_return() {
     let bar_b = Arc::clone(&barrier);
     let other = std::thread::spawn(move || {
         bar_b.wait();
-        bridge_b.extract_jobs_async(ids_b, false)
+        bridge_b.extract_jobs_async(ids_b, false, None)
     });
     barrier.wait();
-    let first = bridge.extract_jobs_async(ids, false);
+    let first = bridge.extract_jobs_async(ids, false, None);
     let second = other.join().unwrap();
     let started = [
         first["started"].as_bool().unwrap(),
@@ -1192,7 +1263,7 @@ fn test_23_retry_job_reinspects_failed_extract() {
     fs::write(&path, &bomb).unwrap();
     let bridge = AppBridge::new(&data_dir);
     let (ids, _) = bridge.enqueue_paths(std::slice::from_ref(&path), false);
-    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&tmp.join("out")));
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&tmp.join("out")), None);
     assert_eq!(ok, 0);
     assert!(!errs.is_empty());
     let st = bridge.get_bootstrap_state(false);
@@ -1242,7 +1313,7 @@ fn test_25_undo_keeps_preexisting_folder_and_clears_job() {
     fs::write(&arc, zip_bytes).unwrap();
     let bridge = AppBridge::new(&tmp.join("data"));
     let (ids, _) = bridge.enqueue_paths(&[arc], false);
-    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&downloads));
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&downloads), None);
     assert_eq!(ok, 1, "errs={errs:?}");
     assert!(downloads.join("album/song.txt").exists());
     let st = bridge.get_bootstrap_state(false);
@@ -1359,19 +1430,19 @@ fn test_35_empty_aes_zip_with_only_zero_byte_member_extracts() {
     let st = bridge.get_bootstrap_state(false);
     assert_eq!(st["jobs"][0]["status"], "locked");
     let job_id = st["jobs"][0]["id"].as_str().unwrap().to_string();
-    let (_ok, _, _errs) = bridge.extract_jobs_sync(&ids, Some(&out));
+    let (_ok, _, _errs) = bridge.extract_jobs_sync(&ids, Some(&out), None);
     assert!(!out.join("locked/empty.txt").exists());
 
     let (wrong, _) = bridge.try_job_password(&job_id, "nope", false);
     assert!(!wrong);
-    let (ok_w, _, _) = bridge.extract_jobs_sync(std::slice::from_ref(&job_id), Some(&out));
+    let (ok_w, _, _) = bridge.extract_jobs_sync(std::slice::from_ref(&job_id), Some(&out), None);
     assert_eq!(ok_w, 0);
     assert!(!out.join("locked/empty.txt").exists());
 
     let (right, st2) = bridge.try_job_password(&job_id, "123", false);
     assert!(right);
     assert_eq!(st2["jobs"][0]["status"], "ready");
-    let (ok2, _, errs2) = bridge.extract_jobs_sync(&[job_id], Some(&out));
+    let (ok2, _, errs2) = bridge.extract_jobs_sync(&[job_id], Some(&out), None);
     assert_eq!(ok2, 1, "errs2={errs2:?}");
     let st3 = bridge.get_bootstrap_state(false);
     let out_dir = PathBuf::from(st3["jobs"][0]["outputDir"].as_str().unwrap());
@@ -1591,7 +1662,7 @@ fn test_34_nested_count_ignores_unpacked_failures_and_undo_clears_reports() {
     let bridge = AppBridge::new(&tmp.join("data"));
     let (ids, _) = bridge.enqueue_paths(&[path], false);
     let out = tmp.join("out");
-    let (ok, followups, errs) = bridge.extract_jobs_sync(&ids, Some(&out));
+    let (ok, followups, errs) = bridge.extract_jobs_sync(&ids, Some(&out), None);
     assert_eq!(ok, 1, "errs={errs:?}");
     assert_eq!(followups, 1);
     let st = bridge.get_bootstrap_state(false);
@@ -1676,6 +1747,7 @@ fn destination_flat_in_parent_subfolder_and_directory() {
         &mut vault,
         &settings,
         &DestinationPolicy::FlatInParent,
+        None,
         &cancel,
         |_| {},
     )
@@ -1691,6 +1763,7 @@ fn destination_flat_in_parent_subfolder_and_directory() {
         &mut vault,
         &settings,
         &DestinationPolicy::SubfolderInParent,
+        None,
         &cancel,
         |_| {},
     )
@@ -1710,6 +1783,7 @@ fn destination_flat_in_parent_subfolder_and_directory() {
         &mut vault,
         &settings,
         &DestinationPolicy::FlatInDirectory(picked.clone()),
+        None,
         &cancel,
         |_| {},
     )
@@ -1732,6 +1806,7 @@ fn extract_reports_per_entry_progress() {
         &mut vault,
         &settings,
         &DestinationPolicy::FlatInParent,
+        None,
         &cancel,
         |p| seen.push(p.clone()),
     )
@@ -1766,6 +1841,7 @@ fn extract_cancel_leaves_no_destination_files_or_stage_dirs() {
         &mut vault,
         &settings,
         &DestinationPolicy::FlatInParent,
+        None,
         &cancel,
         |_| cancel.store(true, Ordering::Relaxed),
     );
@@ -1791,6 +1867,7 @@ fn disposal_probe(path: PathBuf) -> FileProbe {
         eocd_file_offset: None,
         eocd_cd_size: None,
         eocd_cd_offset: None,
+        eocd_zip64_offset: None,
         eocd_disk_number: 0,
         eocd_cd_start_disk: 0,
         seven_zip_expected_total: None,
@@ -1832,6 +1909,7 @@ fn dispose_permanent(
         &created_paths,
         blocked,
         Some(app_data),
+        None,
     )
 }
 
@@ -1945,7 +2023,7 @@ fn test_36_delete_sources_permanently_single_split_and_flag_off() {
     let bridge = AppBridge::new(&data);
     let (ids, _) = bridge.enqueue_paths(std::slice::from_ref(&single), false);
     let out = tmp.join("out");
-    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out));
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out), None);
     assert_eq!(ok, 1, "{errs:?}");
     assert!(!single.exists());
     assert_eq!(
@@ -1975,7 +2053,7 @@ fn test_36_delete_sources_permanently_single_split_and_flag_off() {
     fs::write(&tail, &zip_bytes[mid..]).unwrap();
     let (ids, _) = bridge.enqueue_paths(&[head.clone(), tail.clone()], false);
     let split_out = tmp.join("split_out");
-    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&split_out));
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&split_out), None);
     assert_eq!(ok, 1, "{errs:?}");
     assert!(!head.exists());
     assert!(!tail.exists());
@@ -1988,7 +2066,7 @@ fn test_36_delete_sources_permanently_single_split_and_flag_off() {
     let bridge = AppBridge::new(&data_off);
     let (ids, _) = bridge.enqueue_paths(std::slice::from_ref(&kept), false);
     let off_out = tmp.join("off_out");
-    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&off_out));
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&off_out), None);
     assert_eq!(ok, 1, "{errs:?}");
     assert!(kept.exists());
     assert!(contains_file(&off_out, "note.txt"));
@@ -2016,7 +2094,7 @@ fn test_37_delete_sources_permanently_untouched_on_extract_failure() {
     let bridge = AppBridge::new(&data);
     let (ids, _) = bridge.enqueue_paths(std::slice::from_ref(&broken), false);
     let out = tmp.join("out");
-    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out));
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out), None);
     assert_eq!(ok, 0);
     assert!(!errs.is_empty());
     assert!(broken.exists());
@@ -2032,7 +2110,7 @@ fn test_37_delete_sources_permanently_untouched_on_extract_failure() {
     )
     .unwrap();
     let (ids, _) = bridge.enqueue_paths(std::slice::from_ref(&locked), false);
-    let (ok, _, _) = bridge.extract_jobs_sync(&ids, Some(&out));
+    let (ok, _, _) = bridge.extract_jobs_sync(&ids, Some(&out), None);
     assert_eq!(ok, 0);
     assert!(locked.exists());
     assert_eq!(
@@ -2346,6 +2424,7 @@ fn assert_keep_and_recycle_do_not_unlink(tmp: &TempDir, final_dir: &Path, create
         &job.created_paths,
         0,
         None,
+        None,
     );
     assert_eq!(outcome, crate::models::SourceDisposalOutcome::default());
     assert!(keep.exists(), "Keep leaves the source on disk");
@@ -2363,6 +2442,7 @@ fn assert_keep_and_recycle_do_not_unlink(tmp: &TempDir, final_dir: &Path, create
         final_dir,
         &job.created_paths,
         0,
+        None,
         None,
     );
     assert!(!outcome.any_deleted);
@@ -2396,7 +2476,7 @@ fn test_39_headless_cli_delete_source_is_ephemeral_and_explicit() {
     assert_eq!(st["jobs"][0]["status"], "ready");
     assert!(kept.exists());
     let kept_out = tmp.join("kept_out");
-    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&kept_out));
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&kept_out), None);
     assert_eq!(ok, 1, "{errs:?}");
     assert!(contains_file(&kept_out, "note.txt"));
     assert!(
@@ -2425,7 +2505,7 @@ fn test_39_headless_cli_delete_source_is_ephemeral_and_explicit() {
     assert_eq!(st["settings"]["recycle_sources"], true);
     assert_eq!(st["jobs"][0]["status"], "ready");
     assert!(recycled.exists());
-    let (ok, _, _) = bridge.extract_jobs_sync(&ids, Some(&tmp.join("recycle_out")));
+    let (ok, _, _) = bridge.extract_jobs_sync(&ids, Some(&tmp.join("recycle_out")), None);
     assert_eq!(ok, 1);
     assert_eq!(fs::read(&settings_path).unwrap(), recycle_before);
     assert_eq!(
@@ -2455,7 +2535,7 @@ fn test_39_headless_cli_delete_source_is_ephemeral_and_explicit() {
     );
     assert!(explicit.exists());
     let out = tmp.join("explicit_out");
-    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out));
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out), None);
     assert_eq!(ok, 1, "{errs:?}");
     assert!(!explicit.exists());
     assert!(contains_file(&out, "note.txt"));
@@ -2515,6 +2595,7 @@ fn test_7z_multiblock_extract_is_byte_exact() {
         &mut vault,
         &settings,
         &DestinationPolicy::FlatInDirectory(out),
+        None,
         &cancel,
         |_| {},
     )
@@ -2576,6 +2657,7 @@ fn test_7z_zip_slip_and_symlink_are_blocked() {
         &mut vault,
         &settings,
         &DestinationPolicy::FlatInDirectory(out.clone()),
+        None,
         &cancel,
         |_| {},
     )
@@ -2604,8 +2686,17 @@ fn test_7z_zip_bomb_stops_before_excess_bytes_are_kept() {
     let stage = tmp.join("stage");
     fs::create_dir_all(&stage).unwrap();
     let cancel = AtomicBool::new(false);
-    let err =
-        extract_7z_builtin(&job, &stage, None, &settings, None, &cancel, &mut |_| {}).unwrap_err();
+    let err = extract_7z_builtin(
+        &job,
+        &stage,
+        None,
+        &settings,
+        None,
+        &cancel,
+        None,
+        &mut |_| {},
+    )
+    .unwrap_err();
     let Builtin7zExtractFail::Engine(msg) = err else {
         panic!("expected engine abort, got {err:?}");
     };
@@ -2681,6 +2772,7 @@ fn test_7z_cancel_multiblock_and_solid_leaves_no_stage() {
             &mut vault,
             &settings,
             &DestinationPolicy::FlatInParent,
+            None,
             &cancel,
             |_| cancel.store(true, Ordering::Relaxed),
         );
@@ -2719,7 +2811,7 @@ fn test_7z_polyglot_offset_and_raw_split_extract() {
     assert_eq!(st["jobs"][0]["archiveFormat"], "7z");
     assert_eq!(st["jobs"][0]["backend"], "sevenz_builtin");
     let out = tmp.join("out");
-    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out.clone()));
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out.clone()), None);
     assert_eq!(ok, 1, "errs={errs:?}");
     assert_eq!(fs::read(out.join("folder/note.txt")).unwrap(), payload);
 
@@ -2733,7 +2825,7 @@ fn test_7z_polyglot_offset_and_raw_split_extract() {
     fs::write(&p2, &raw[c2..]).unwrap();
     let (ids, _) = bridge.enqueue_paths(&[p1.clone(), p2.clone(), p0.clone()], false);
     let out2 = tmp.join("out2");
-    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out2));
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out2), None);
     assert_eq!(ok, 1, "split errs={errs:?}");
     assert_eq!(fs::read(out2.join("folder/note.txt")).unwrap(), payload);
 }
@@ -2754,7 +2846,7 @@ fn test_7z_nested_archive_beside_plain_files_is_found() {
     let bridge = AppBridge::new(&tmp.join("data"));
     let (ids, _) = bridge.enqueue_paths(&[outer], false);
     let out = tmp.join("out");
-    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out));
+    let (ok, _, errs) = bridge.extract_jobs_sync(&ids, Some(&out), None);
     assert_eq!(ok, 1, "errs={errs:?}");
     assert_eq!(
         fs::read(out.join("bundle/notes.txt")).unwrap(),
@@ -2878,6 +2970,7 @@ fn test_7z_cancel_after_bytes_stops_multiblock_and_solid() {
             &mut vault,
             &settings,
             &DestinationPolicy::FlatInParent,
+            None,
             &cancel,
             |progress| {
                 if progress.written_bytes > 0 {
@@ -2929,8 +3022,17 @@ fn test_7z_multiblock_zip_bomb_does_not_write_later_blocks() {
     let stage = tmp.join("stage");
     fs::create_dir_all(&stage).unwrap();
     let cancel = AtomicBool::new(false);
-    let err =
-        extract_7z_builtin(&job, &stage, None, &settings, None, &cancel, &mut |_| {}).unwrap_err();
+    let err = extract_7z_builtin(
+        &job,
+        &stage,
+        None,
+        &settings,
+        None,
+        &cancel,
+        None,
+        &mut |_| {},
+    )
+    .unwrap_err();
     let Builtin7zExtractFail::Engine(msg) = err else {
         panic!("expected ratio abort, got {err:?}");
     };
@@ -3008,6 +3110,7 @@ fn test_7z_nested_past_scan_window_and_duplicate_path_are_unpacked() {
             &mut vault,
             &settings,
             &DestinationPolicy::FlatInDirectory(out.clone()),
+            None,
             &cancel,
             |_| {},
         )
@@ -4105,6 +4208,7 @@ fn extraction_containment_bom_blank_name() {
                 &mut vault,
                 &settings,
                 &DestinationPolicy::FlatInDirectory(dest.clone()),
+                None,
                 &cancel,
                 |_| {},
             );
@@ -4153,6 +4257,7 @@ fn extract_named(
         &mut vault,
         &settings,
         &DestinationPolicy::FlatInDirectory(dest.to_path_buf()),
+        None,
         &cancel,
         |_| {},
     )
@@ -4383,6 +4488,7 @@ exit 0\n",
         &settings,
         None,
         &cancel,
+        None,
         &mut |_| {},
     );
     println!(
@@ -4439,6 +4545,101 @@ exit 0\n",
     );
 }
 
+#[cfg(unix)]
+fn recording_7z_stand_in(tmp: &TempDir, tag: &str) -> (PathBuf, PathBuf) {
+    let rec = tmp.join(&format!("{tag}_record"));
+    fs::create_dir_all(&rec).unwrap();
+    let shim = tmp.join(&format!("{tag}_sevenzip_stand_in"));
+    let rec_q = rec.display();
+    fs::write(
+        &shim,
+        format!(
+            "#!/bin/sh\n\
+printf '%s\\n' \"$@\" >> '{rec_q}/argv.txt'\n\
+cat >> '{rec_q}/stdin.txt' 2>/dev/null\n\
+case \"$1\" in\n\
+  l) printf '%s\\n' '----------' 'Path = payload.txt' 'Size = 4' 'Packed Size = 4' 'Encrypted = +' 'Folder = -' '' ;;\n\
+esac\n\
+exit 0\n"
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mut mode = fs::metadata(&shim).unwrap().permissions();
+    mode.set_mode(0o755);
+    fs::set_permissions(&shim, mode).unwrap();
+    (shim, rec)
+}
+
+#[cfg(unix)]
+#[test]
+fn external_7z_test_passes_password_on_stdin_not_argv() {
+    let tmp = TempDir::new("pwargv");
+    let (shim, rec) = recording_7z_stand_in(&tmp, "test");
+    let secret = "Sup3rSecret!pw";
+    let src = tmp.join("arc.bin");
+    fs::write(&src, b"data").unwrap();
+    assert!(crate::sevenz::test_7z_external(
+        shim.to_str().unwrap(),
+        &src,
+        secret
+    ));
+    let argv = fs::read_to_string(rec.join("argv.txt")).unwrap();
+    assert!(
+        !argv.contains(secret),
+        "the secret leaked into argv: {argv}"
+    );
+    assert!(
+        argv.lines().any(|line| line == "-p"),
+        "bare -p was not passed: {argv}"
+    );
+    let stdin = fs::read_to_string(rec.join("stdin.txt")).unwrap();
+    assert!(
+        stdin.contains(secret),
+        "the password never reached stdin: {stdin}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn encrypted_verify_passes_password_on_stdin_not_argv() {
+    let tmp = TempDir::new("pwverify");
+    let (shim, rec) = recording_7z_stand_in(&tmp, "verify");
+    let secret = "Sup3rSecret!pw";
+    let src = tmp.join("arc.rar");
+    fs::write(&src, b"data").unwrap();
+    let mut job = bare_job(bare_member("x"));
+    job.parts = vec![disposal_probe(src)];
+    job.archive_format = Some("rar".into());
+    job.total_bytes = 4;
+    let settings = EngineSettings::default();
+    let (members, _hdr_enc, locked, pw, label) = crate::sevenz::inspect_with_external_7z(
+        shim.to_str().unwrap(),
+        &job,
+        &[(secret.to_string(), "vault".to_string())],
+        &settings,
+    )
+    .expect("stand-in inspection should succeed");
+    assert!(!locked);
+    assert_eq!(pw.as_deref(), Some(secret));
+    assert_eq!(label.as_deref(), Some("vault"));
+    assert_eq!(members.len(), 1);
+    let argv = fs::read_to_string(rec.join("argv.txt")).unwrap();
+    assert!(
+        !argv.contains(secret),
+        "the secret leaked into argv: {argv}"
+    );
+    assert!(
+        argv.lines().any(|line| line == "-p"),
+        "bare -p was not passed: {argv}"
+    );
+    let stdin = fs::read_to_string(rec.join("stdin.txt")).unwrap();
+    assert!(
+        stdin.contains(secret),
+        "the password never reached stdin: {stdin}"
+    );
+}
+
 #[test]
 fn extraction_containment_abort_and_delete() {
     let tmp = TempDir::new("abortord");
@@ -4462,6 +4663,7 @@ fn extraction_containment_abort_and_delete() {
         &mut vault,
         &settings,
         &DestinationPolicy::FlatInDirectory(dest.clone()),
+        None,
         &cancel,
         |_| {},
     );
@@ -4479,6 +4681,7 @@ fn extraction_containment_abort_and_delete() {
         &[],
         0,
         Some(&app),
+        None,
     );
     assert!(!outcome.any_deleted);
     assert!(
@@ -4504,6 +4707,7 @@ fn extraction_containment_abort_and_delete() {
         &mut vault,
         &settings,
         &DestinationPolicy::FlatInDirectory(dest.clone()),
+        None,
         &cancel,
         |_| {},
     );
@@ -4520,6 +4724,7 @@ fn extraction_containment_abort_and_delete() {
         &[],
         0,
         Some(&app),
+        None,
     );
     assert!(!outcome.any_deleted && ratio_zip.exists());
 
@@ -4538,6 +4743,7 @@ fn extraction_containment_abort_and_delete() {
         &mut vault,
         &settings,
         &DestinationPolicy::FlatInDirectory(dest.clone()),
+        None,
         &cancel,
         |_| cancel.store(true, Ordering::Relaxed),
     );
@@ -4556,6 +4762,7 @@ fn extraction_containment_abort_and_delete() {
         &[],
         0,
         Some(&app),
+        None,
     );
     assert!(!outcome.any_deleted && cancel_zip.exists());
 
@@ -4574,6 +4781,7 @@ fn extraction_containment_abort_and_delete() {
         &mut vault,
         &settings,
         &DestinationPolicy::FlatInDirectory(dest.clone()),
+        None,
         &cancel,
         |_| {},
     );
@@ -4597,6 +4805,7 @@ fn extraction_containment_abort_and_delete() {
         &mut vault,
         &settings,
         &DestinationPolicy::FlatInDirectory(dest.clone()),
+        None,
         &cancel,
         |_| {},
     )
@@ -4613,6 +4822,7 @@ fn extraction_containment_abort_and_delete() {
         &created,
         blocked,
         Some(&app),
+        None,
     );
     assert!(outcome.any_deleted && !ok_zip.exists(), "{outcome:?}");
     assert_eq!(fs::read(dest.join("note.txt")).unwrap(), b"hello");
@@ -4700,6 +4910,7 @@ fn extraction_containment_nested_cancel() {
         &mut vault,
         &settings,
         &DestinationPolicy::FlatInDirectory(dest.clone()),
+        None,
         &cancel,
         |progress| {
             if progress.current_entry.contains("secret.txt") {
@@ -4721,4 +4932,6052 @@ fn extraction_containment_nested_cancel() {
         job.status, "extracting",
         "nested cancel left the job extracting"
     );
+}
+
+fn ready_jobs(dir: &Path) -> Vec<crate::models::ArchiveJob> {
+    let paths = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect::<Vec<_>>();
+    let (jobs, dupes) = group_paths_into_jobs(&paths, &EngineSettings::default(), 0, None);
+    assert!(dupes.is_empty(), "distinct paths collapsed: {dupes:?}");
+    jobs.into_iter().filter(|j| j.status != "skipped").collect()
+}
+
+fn stored_zip(name: &str, payload: &[u8], comment: &str) -> Vec<u8> {
+    let mut cur = Cursor::new(Vec::new());
+    {
+        let mut zw = ZipWriter::new(&mut cur);
+        zw.start_file(
+            name,
+            SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+        )
+        .unwrap();
+        zw.write_all(payload).unwrap();
+        if !comment.is_empty() {
+            zw.set_comment(comment.to_string()).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+    cur.into_inner()
+}
+
+fn png_carrier(len: usize) -> Vec<u8> {
+    let mut out = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    if len < 32 {
+        out.extend_from_slice(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0, 0, 0, 0]);
+        return out;
+    }
+    let data_len = len - 32;
+    out.extend_from_slice(&(data_len as u32).to_be_bytes());
+    out.extend_from_slice(b"tEXt");
+    out.extend(std::iter::repeat_n(b'A', data_len));
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0, 0, 0, 0]);
+    out
+}
+
+fn zip64_fixture() -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"PK\x03\x04");
+    out.extend_from_slice(&45u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&crc32fast::hash(b"x").to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.push(b'a');
+    out.push(b'x');
+    assert_eq!(out.len(), 32);
+    let cd_at = out.len();
+    out.extend_from_slice(b"PK\x01\x02");
+    out.extend_from_slice(&45u16.to_le_bytes());
+    out.extend_from_slice(&45u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&crc32fast::hash(b"x").to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&12u16.to_le_bytes());
+    out.extend_from_slice(&[0; 10]); // comment length, disk, internal and external attributes
+    out.extend_from_slice(&u32::MAX.to_le_bytes()); // local header offset in ZIP64 extra
+    out.push(b'a');
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&8u16.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    let zip64_at = out.len() as u64;
+    out.extend_from_slice(b"PK\x06\x06");
+    out.extend_from_slice(&44u64.to_le_bytes());
+    out.extend_from_slice(&45u16.to_le_bytes());
+    out.extend_from_slice(&45u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&1u64.to_le_bytes());
+    out.extend_from_slice(&1u64.to_le_bytes());
+    out.extend_from_slice(&(zip64_at - cd_at as u64).to_le_bytes());
+    out.extend_from_slice(&(cd_at as u64).to_le_bytes());
+    assert_eq!(out.len(), zip64_at as usize + 56);
+    out.extend_from_slice(b"PK\x06\x07");
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&zip64_at.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn assert_one_ready(dir: &Path, format: &str) {
+    let jobs = ready_jobs(dir);
+    assert_eq!(jobs.len(), 1, "jobs={jobs:?}");
+    assert_eq!(jobs[0].status, "ready", "{jobs:?}");
+    assert_eq!(jobs[0].archive_format.as_deref(), Some(format));
+}
+
+#[test]
+fn legacy_settings_and_orb_clamp() {
+    let raw = r#"{"language":"en_US","theme":"light","output_mode":"sibling_smart","fixed_output_dir":"","default_encoding":"auto","auto_extract_safe":false,"extract_nested":true,"max_nested_depth":5,"cleanup_intermediate_nested":true,"recycle_sources":false,"delete_sources_permanently":false,"max_polyglot_scan_mb":8,"block_zip_slip":true,"warn_executables":true,"preserve_motw":true,"max_compression_ratio":100.0,"max_total_uncompressed_bytes":1,"min_ratio_check_bytes":1,"vault_lock_mode":"dpapi_silent","watch_enabled":false,"watch_dir":"","watch_debounce_sec":3.0,"seven_zip_path":""}"#;
+    let mut settings: EngineSettings = serde_json::from_str(raw).unwrap();
+    assert_eq!(settings.default_recipe_id, "standard-zip");
+    assert_eq!(settings.orb_drop_mode, "auto");
+    settings.orb_drop_mode = "sideways".into();
+    settings.normalize();
+    assert_eq!(settings.orb_drop_mode, "auto");
+}
+
+#[test]
+fn vault_resolve_and_add_checked_rollback() {
+    use crate::vault::VaultResolveError;
+    let tmp = TempDir::new("vault");
+    let path = tmp.join("vault.json");
+    fs::create_dir(&path).unwrap();
+    let mut vault = PasswordVault::open(&path);
+    assert!(vault.add_checked("secret", "label", vec![], false).is_err());
+    assert!(vault.entries.is_empty());
+    vault.is_locked = true;
+    assert!(vault.add_checked("secret", "label", vec![], false).is_err());
+    assert_eq!(
+        vault.resolve_entry("missing"),
+        Err(VaultResolveError::Locked)
+    );
+    vault.is_locked = false;
+    let mut snap = vault.read_only_snapshot();
+    assert!(snap.add_checked("secret", "label", vec![], false).is_err());
+    let mut open = PasswordVault::open(&tmp.join("missing-vault.json"));
+    let id = open.add_checked("secret", "label", vec![], false).unwrap();
+    assert_eq!(open.resolve_entry(&id).unwrap(), "secret");
+    assert_eq!(open.resolve_entry("nope"), Err(VaultResolveError::Missing));
+    open.entries.push(crate::models::VaultEntry {
+        entry_id: "empty".into(),
+        label: "e".into(),
+        secret: String::new(),
+        tags: vec![],
+        pinned: false,
+        hit_count: 0,
+        last_used_utc: String::new(),
+    });
+    assert_eq!(open.resolve_entry("empty"), Err(VaultResolveError::Empty));
+    let scrubbed = crate::vault::scrub_secret("pass secret failed", Some("secret"));
+    assert_eq!(scrubbed, "pass [REDACTED] failed");
+    assert!(!scrubbed.contains("secret"));
+}
+
+#[test]
+fn pack_undo_three_steps() {
+    use crate::history::{perform_undo_io, HistoryStore, UndoRefuse};
+    let tmp = TempDir::new("undo");
+    let file = tmp.join("out.bin");
+    fs::write(&file, b"abcdef").unwrap();
+    let digest = crate::models::FileDigest {
+        path: file.to_string_lossy().into_owned(),
+        size: 6,
+        sha256: crate::packer::sha256_hex(b"abcdef"),
+    };
+    let hist = tmp.join("history.json");
+    let mut store = HistoryStore::open(&hist);
+    let rec = store.append_pack(
+        "standard-zip",
+        "pack",
+        &tmp.path.to_string_lossy(),
+        vec![],
+        vec![digest.path.clone()],
+        vec![digest.clone()],
+        false,
+    );
+    let empty = store.append_pack(
+        "standard-zip",
+        "empty",
+        &tmp.path.to_string_lossy(),
+        vec![],
+        vec![digest.path.clone()],
+        vec![],
+        false,
+    );
+    assert_eq!(
+        store.prepare_undo(&empty.record_id),
+        Err(UndoRefuse::EmptyDigests)
+    );
+    assert!(file.exists());
+    let snap = store.prepare_undo(&rec.record_id).unwrap();
+    let io = perform_undo_io(&snap);
+    let (ok, removed, skipped, got) = store.finish_undo(&rec.record_id, &io);
+    assert!(ok);
+    assert_eq!(removed, 1);
+    assert_eq!(skipped, 0);
+    assert_eq!(got.unwrap().status, "undone");
+    assert!(!file.exists());
+
+    let kept = tmp.join("kept.bin");
+    let changed = tmp.join("changed.bin");
+    fs::write(&kept, b"kept!!").unwrap();
+    fs::write(&changed, b"changed").unwrap();
+    let mut store = HistoryStore::open(&tmp.join("history2.json"));
+    let rec = store.append_pack(
+        "standard-zip",
+        "partial",
+        &tmp.path.to_string_lossy(),
+        vec![],
+        vec![
+            kept.to_string_lossy().into_owned(),
+            changed.to_string_lossy().into_owned(),
+        ],
+        vec![
+            crate::models::FileDigest {
+                path: kept.to_string_lossy().into_owned(),
+                size: 6,
+                sha256: crate::packer::sha256_hex(b"kept!!"),
+            },
+            crate::models::FileDigest {
+                path: changed.to_string_lossy().into_owned(),
+                size: 7,
+                sha256: crate::packer::sha256_hex(b"changed"),
+            },
+        ],
+        false,
+    );
+    fs::write(&changed, b"mutated").unwrap();
+    let snap = store.prepare_undo(&rec.record_id).unwrap();
+    let io = perform_undo_io(&snap);
+    let (_ok, _removed, skipped, got) = store.finish_undo(&rec.record_id, &io);
+    assert_eq!(skipped, 1);
+    assert_eq!(got.unwrap().status, "partial_undo");
+    assert!(!kept.exists());
+    assert_eq!(fs::read(&changed).unwrap(), b"mutated");
+
+    #[cfg(unix)]
+    {
+        let link = tmp.join("link.bin");
+        fs::write(tmp.join("target.bin"), b"target!").unwrap();
+        std::os::unix::fs::symlink(tmp.join("target.bin"), &link).unwrap();
+        let mut store = HistoryStore::open(&tmp.join("history3.json"));
+        let rec = store.append_pack(
+            "standard-zip",
+            "link",
+            &tmp.path.to_string_lossy(),
+            vec![],
+            vec![link.to_string_lossy().into_owned()],
+            vec![crate::models::FileDigest {
+                path: link.to_string_lossy().into_owned(),
+                size: 7,
+                sha256: crate::packer::sha256_hex(b"target!"),
+            }],
+            false,
+        );
+        let snap = store.prepare_undo(&rec.record_id).unwrap();
+        let io = perform_undo_io(&snap);
+        assert!(io.refused_symlink);
+        assert!(link.exists());
+        let (ok, _, _, _) = store.finish_undo(&rec.record_id, &io);
+        assert!(!ok);
+    }
+
+    let mut store = HistoryStore::open(&tmp.join("history4.json"));
+    let rec = store.append_pack(
+        "standard-zip",
+        "over",
+        &tmp.path.to_string_lossy(),
+        vec![],
+        vec![],
+        vec![digest],
+        true,
+    );
+    assert_eq!(
+        store.prepare_undo(&rec.record_id),
+        Err(UndoRefuse::OverwroteExisting)
+    );
+}
+
+#[test]
+fn watch_key_matches_before_file_exists() {
+    use crate::watcher::register_watch_ignores;
+    use crate::win32::normalize_watch_key;
+    let tmp = TempDir::new("watch");
+    let parent = tmp.join("dest");
+    fs::create_dir(&parent).unwrap();
+    let file = parent.join("soon.bin");
+    let before = normalize_watch_key(&file);
+    fs::write(&file, b"abc").unwrap();
+    let after = normalize_watch_key(&file);
+    assert_eq!(before, after);
+    register_watch_ignores(&tmp.path, &[(file.clone(), 3)]);
+    let raw = fs::read_to_string(tmp.join("watch-ignore.json")).unwrap();
+    let parsed: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+    assert!(
+        parsed
+            .iter()
+            .any(|entry| entry.get("key").and_then(|key| key.as_str()) == Some(after.as_str())),
+        "{raw}"
+    );
+}
+
+#[test]
+fn recipe_import_strips_paths_and_rename_rejects_devices() {
+    use crate::pack_verify::{validate_recipe, DiagSeverity, ValidateCtx};
+    use crate::recipes::*;
+    assert!(require_recipe_id(None).is_err());
+    assert!(!crate::recipes::output_name_ok("CON.001"));
+    let presets = builtin_presets();
+    let carrier = presets
+        .iter()
+        .find(|r| r.id == "encrypted-7z-carrier")
+        .unwrap();
+    match &carrier.stages[1] {
+        RecipeStage::CarrierPrepend { carrier_path, .. } => assert!(carrier_path.is_empty()),
+        other => panic!("{other:?}"),
+    }
+    let mut owned = carrier.clone();
+    if let RecipeStage::CarrierPrepend { carrier_path, .. } = &mut owned.stages[1] {
+        *carrier_path = "/tmp/secret.png".into();
+    }
+    owned.password_policy = PasswordPolicy::VaultEntry { id: "pw1".into() };
+    let portable = export_portable(&owned);
+    assert!(portable.carrier_required);
+    assert!(matches!(
+        portable.password_policy,
+        PasswordPolicy::PromptEachTime
+    ));
+    match &portable.stages[1] {
+        RecipeStage::CarrierPrepend { carrier_path, .. } => assert!(carrier_path.is_empty()),
+        other => panic!("{other:?}"),
+    }
+    let imported = import_portable(portable, &[]).unwrap();
+    assert!(!imported.builtin);
+    assert!(imported.pinned_slot.is_none());
+    let bad = Recipe {
+        stages: vec![RecipeStage::Rename {
+            enabled: true,
+            pattern: RenamePattern::Sequential {
+                prefix: "CON.".into(),
+                pad: 1,
+            },
+            suffix: Some("zip".into()),
+        }],
+        ..builtin_presets().remove(0)
+    };
+    let diags = validate_recipe(&bad, &ValidateCtx::bare(&EngineSettings::default()));
+    assert!(diags
+        .iter()
+        .any(|d| d.code == "pack.deviceName" && d.severity == DiagSeverity::Error));
+}
+
+#[test]
+fn fail_closed_recipe_rules() {
+    use crate::pack_verify::{has_error, validate_recipe, ValidateCtx};
+    use crate::recipes::*;
+    let settings = EngineSettings::default();
+    let base = builtin_presets().remove(0);
+    let rar = Recipe {
+        stages: vec![
+            RecipeStage::Compress {
+                enabled: true,
+                format: PackFormat::Rar,
+                level: CompressionLevel::Store,
+                encrypt_headers: false,
+                exclude_globs: vec![],
+                strip_metadata: false,
+                rar_recovery_pct: None,
+            },
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawBytes { bytes: 65_536 },
+            },
+        ],
+        ..base.clone()
+    };
+    let diags = validate_recipe(&rar, &ValidateCtx::bare(&settings));
+    assert!(diags.iter().any(|d| d.code == "pack.rawSplitRar"));
+    assert!(diags.iter().any(|d| d.code == "pack.missingRar"));
+    let headers = Recipe {
+        password_policy: PasswordPolicy::None,
+        stages: vec![RecipeStage::Compress {
+            enabled: true,
+            format: PackFormat::SevenZ,
+            level: CompressionLevel::Normal,
+            encrypt_headers: true,
+            exclude_globs: vec![],
+            strip_metadata: false,
+            rar_recovery_pct: None,
+        }],
+        ..base.clone()
+    };
+    let diags = validate_recipe(&headers, &ValidateCtx::bare(&settings));
+    assert!(diags.iter().any(|d| d.code == "pack.headersNeedPassword"));
+    let mut locked = PasswordVault::open(&std::env::temp_dir().join("no-vault-lock.json"));
+    locked.is_locked = true;
+    let gen = Recipe {
+        password_policy: PasswordPolicy::GenerateAndSave { length: 16 },
+        ..base.clone()
+    };
+    let ctx = ValidateCtx {
+        vault: Some(&locked),
+        ..ValidateCtx::bare(&settings)
+    };
+    let diags = validate_recipe(&gen, &ctx);
+    assert!(diags.iter().any(|d| d.code == "pack.vaultLocked"));
+    let entry = Recipe {
+        password_policy: PasswordPolicy::VaultEntry { id: "x".into() },
+        ..base
+    };
+    let diags = validate_recipe(&entry, &ctx);
+    assert!(diags.iter().any(|d| d.code == "pack.vaultLocked"));
+    let par = Recipe {
+        id: "par".into(),
+        stages: vec![RecipeStage::ParityPar2 {
+            enabled: true,
+            redundancy_pct: 5,
+        }],
+        ..builtin_presets().remove(0)
+    };
+    let diags = validate_recipe(&par, &ValidateCtx::bare(&settings));
+    assert!(has_error(&diags));
+    assert!(diags.iter().any(|d| d.code == "pack.missingPar2"));
+    let remask = builtin_presets().remove(0);
+    let ctx = ValidateCtx {
+        start_mode: crate::pack_verify::StartMode::ReMaskOnly,
+        payload_format: Some(PackFormat::Rar),
+        ..ValidateCtx::bare(&settings)
+    };
+    let diags = validate_recipe(&remask, &ctx);
+    assert!(diags.iter().any(|d| d.code == "pack.remaskPayload"));
+}
+
+#[test]
+fn sevenz_header_encryption_hides_names() {
+    use crate::pack_streams::{PackSink, SinkSplit};
+    use crate::sevenz::{pack_7z_builtin, BUILTIN_7Z_SUPPORTS_MHE};
+    let tmp = TempDir::new("mhe");
+    let src = tmp.join("payload.bin");
+    fs::write(&src, b"hello header encryption").unwrap();
+    let hidden_dir = tmp.join("hidden");
+    let sink = PackSink::create(&hidden_dir, 0, 0, SinkSplit::Single).unwrap();
+    let sink = pack_7z_builtin(
+        sink,
+        &[("secret-name.txt".into(), src.as_path())],
+        true,
+        Some("pw-secret"),
+        true,
+    )
+    .unwrap();
+    let hidden = sink.finish().unwrap();
+    let name16: Vec<u8> = "secret-name.txt"
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let bytes = fs::read(&hidden.parts[0]).unwrap();
+    assert!(!bytes.windows(name16.len()).any(|w| w == name16));
+    #[allow(clippy::assertions_on_constants)]
+    {
+        assert!(
+            BUILTIN_7Z_SUPPORTS_MHE,
+            "set_encrypt_header(true) hid the name, so the builtin flag must stay on"
+        );
+    }
+    let plain_dir = tmp.join("plain");
+    let sink = PackSink::create(&plain_dir, 0, 0, SinkSplit::Single).unwrap();
+    let sink = pack_7z_builtin(
+        sink,
+        &[("secret-name.txt".into(), src.as_path())],
+        true,
+        Some("pw-secret"),
+        false,
+    )
+    .unwrap();
+    let plain = sink.finish().unwrap();
+    let names = seven_member_names(&plain.parts[0], "pw-secret", 0);
+    assert_eq!(names, vec!["secret-name.txt".to_string()]);
+}
+
+#[test]
+fn utf8_bit_11_only_for_non_ascii() {
+    let tmp = TempDir::new("utf");
+    let ascii = tmp.join("a.txt");
+    let uni = tmp.join("你.txt");
+    fs::write(&ascii, b"a").unwrap();
+    fs::write(&uni, "你".as_bytes()).unwrap();
+    let bytes = {
+        let mut cur = Cursor::new(Vec::new());
+        let mut zw = ZipWriter::new(&mut cur);
+        for path in [&ascii, &uni] {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            zw.start_file(
+                name,
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+            )
+            .unwrap();
+            zw.write_all(&fs::read(path).unwrap()).unwrap();
+        }
+        zw.finish().unwrap();
+        cur.into_inner()
+    };
+    let ascii_at = bytes.windows(5).position(|w| w == b"a.txt").unwrap();
+    let uni_at = bytes
+        .windows("你.txt".len())
+        .position(|w| w == "你.txt".as_bytes())
+        .unwrap();
+    let ascii_flags = u16::from_le_bytes([bytes[ascii_at - 24], bytes[ascii_at - 23]]);
+    let uni_flags = u16::from_le_bytes([bytes[uni_at - 24], bytes[uni_at - 23]]);
+    assert_eq!(ascii_flags & 0x800, 0);
+    assert_eq!(uni_flags & 0x800, 0x800);
+}
+
+#[test]
+fn pack_sink_seek_lru_and_strip_pk() {
+    use crate::pack_streams::{PackSink, SinkSplit};
+    use std::io::{Seek, SeekFrom, Write};
+    let tmp = TempDir::new("sink");
+    let mut sink = PackSink::create(&tmp.join("one"), 0, 0, SinkSplit::Single).unwrap();
+    sink.seek(SeekFrom::Start(32)).unwrap();
+    sink.write_all(b"ABCD").unwrap();
+    sink.seek(SeekFrom::Start(32)).unwrap();
+    sink.write_all(b"WXYZ").unwrap();
+    let finished = sink.finish().unwrap();
+    let bytes = fs::read(&finished.parts[0]).unwrap();
+    assert_eq!(&bytes[..32], &[0u8; 32]);
+    assert_eq!(&bytes[32..36], b"WXYZ");
+    assert!(finished.did_seek_backward);
+
+    let mut sink = PackSink::create(&tmp.join("bad"), 0, 2, SinkSplit::Single).unwrap();
+    sink.write_all(b"NO\x03\x04").unwrap();
+    assert!(sink.finish().is_err());
+
+    let mut sink = PackSink::create(&tmp.join("okpk"), 0, 2, SinkSplit::Single).unwrap();
+    sink.write_all(b"PK\x03\x04rest").unwrap();
+    assert!(sink.finish().is_ok());
+
+    let dir = tmp.join("lru");
+    let mut sink = PackSink::create(&dir, 0, 0, SinkSplit::UniformPayload(65_536)).unwrap();
+    let chunk = vec![1u8; 65_536];
+    for _ in 0..20 {
+        sink.write_all(&chunk).unwrap();
+    }
+    let finished = sink.finish().unwrap();
+    assert!(finished.peak_open <= 4, "peak {}", finished.peak_open);
+    assert!(finished.parts.len() >= 20);
+}
+
+#[test]
+fn zip64_strip_and_carrier_probe_as_zip() {
+    use crate::detector::probe_file;
+    let tmp = TempDir::new("zip64");
+    let raw = zip64_fixture();
+    let stripped = tmp.join("stripped.bin");
+    fs::write(&stripped, &raw[2..]).unwrap();
+    let settings = EngineSettings::default();
+    let probe = probe_file(&stripped, &settings).unwrap();
+    assert_eq!(probe.detected_format.as_deref(), Some("zip"));
+    assert!(probe.missing_pk_prefix);
+    assert!(probe.eocd_zip64_offset.is_some());
+    fs::write(tmp.join("only-stripped.bin"), &raw[2..]).unwrap();
+    let jobs = ready_jobs(&tmp.path);
+    let zip_jobs: Vec<_> = jobs
+        .iter()
+        .filter(|j| j.archive_format.as_deref() == Some("zip"))
+        .collect();
+    assert!(zip_jobs.iter().any(|j| j.status == "ready"), "{jobs:?}");
+
+    let carrier = tmp.join("carrier");
+    fs::create_dir(&carrier).unwrap();
+    let mut wrapped = png_carrier(100);
+    wrapped.extend_from_slice(&raw);
+    fs::write(carrier.join("wrapped.bin"), &wrapped).unwrap();
+    let probe = probe_file(&carrier.join("wrapped.bin"), &settings).unwrap();
+    assert_eq!(probe.detected_format.as_deref(), Some("zip"), "{probe:?}");
+    assert!(probe.is_polyglot);
+    assert_one_ready(&carrier, "zip");
+}
+
+#[test]
+fn uniform_payload_groups_ready_including_trailer_boundary() {
+    use crate::pack_streams::stream_uniform;
+    let tmp = TempDir::new("uniform");
+    let comment = "c".repeat(8);
+    let mut payload = vec![7u8; 70_000];
+    let mut zip = stored_zip("a.bin", &payload, &comment);
+    let rem = zip.len() % 65_536;
+    let target = 10usize;
+    let add = if rem == 0 {
+        target
+    } else if rem < target {
+        target - rem
+    } else {
+        65_536 - rem + target
+    };
+    payload.extend(std::iter::repeat_n(7, add));
+    zip = stored_zip("a.bin", &payload, &comment);
+    assert!(
+        (1..(22 + comment.len())).contains(&(zip.len() % 65_536)),
+        "len {}",
+        zip.len()
+    );
+    let src = tmp.join("in.zip");
+    fs::write(&src, &zip).unwrap();
+    let png = tmp.join("c.png");
+    fs::write(&png, png_carrier(80)).unwrap();
+    let out = tmp.join("parts");
+    let finished = stream_uniform(&out, &src, Some(&png), 65_536, 0).unwrap();
+    if finished.parts.len() >= 2 {
+        assert_eq!(fs::metadata(&finished.parts[0]).unwrap().len(), 80 + 65_536);
+        for part in &finished.parts[1..finished.parts.len() - 1] {
+            assert_eq!(fs::metadata(part).unwrap().len(), 65_536);
+        }
+    }
+    assert_one_ready(&out, "zip");
+}
+
+#[test]
+fn ten_slice_zip_and_7z_group_ready() {
+    use crate::pack_streams::{stream_uniform, PackSink, SinkSplit};
+    use crate::sevenz::pack_7z_builtin;
+    let tmp = TempDir::new("ten");
+    let payload = vec![3u8; 65536 * 9];
+    let zip = stored_zip("big.bin", &payload, "");
+    let src = tmp.join("big.zip");
+    fs::write(&src, &zip).unwrap();
+    let zip_out = tmp.join("zip-parts");
+    stream_uniform(&zip_out, &src, None, 65_536, 0).unwrap();
+    assert_one_ready(&zip_out, "zip");
+
+    let blob = tmp.join("blob.bin");
+    fs::write(&blob, vec![4u8; 65536 * 9]).unwrap();
+    let sink = PackSink::create(&tmp.join("7z-one"), 0, 0, SinkSplit::Single).unwrap();
+    let sink = pack_7z_builtin(
+        sink,
+        &[("blob.bin".into(), blob.as_path())],
+        true,
+        None,
+        false,
+    )
+    .unwrap();
+    let one = sink.finish().unwrap();
+    let seven_out = tmp.join("7z-parts");
+    stream_uniform(&seven_out, &one.parts[0], None, 65_536, 0).unwrap();
+    assert_one_ready(&seven_out, "7z");
+}
+
+#[test]
+fn raw_part_count_carrier_keeps_uniform_middles() {
+    use crate::pack_streams::{part_size_for_count, stream_uniform};
+    let tmp = TempDir::new("count");
+    let zip = stored_zip("a.bin", &vec![9u8; 200_000], "");
+    let src = tmp.join("a.zip");
+    fs::write(&src, &zip).unwrap();
+    let png = tmp.join("c.png");
+    fs::write(&png, png_carrier(50_000)).unwrap();
+    let part = part_size_for_count(zip.len() as u64, 3);
+    let out = tmp.join("parts");
+    let finished = stream_uniform(&out, &src, Some(&png), part, 0).unwrap();
+    assert!(finished.parts.len() >= 2);
+    assert_eq!(
+        fs::metadata(&finished.parts[0]).unwrap().len(),
+        50_000 + part
+    );
+    for mid in &finished.parts[1..finished.parts.len() - 1] {
+        assert_eq!(fs::metadata(mid).unwrap().len(), part);
+    }
+    assert_one_ready(&out, "zip");
+}
+
+#[test]
+fn identical_middle_slices_stay_distinct() {
+    use crate::pack_streams::stream_uniform;
+    let tmp = TempDir::new("dup");
+    let zip = stored_zip("z.bin", &vec![0u8; 200_000], "");
+    let src = tmp.join("z.zip");
+    fs::write(&src, &zip).unwrap();
+    let out = tmp.join("parts");
+    let finished = stream_uniform(&out, &src, None, 65_536, 0).unwrap();
+    assert!(finished.parts.len() >= 4, "{}", finished.parts.len());
+    let jobs = ready_jobs(&out);
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    assert_eq!(jobs[0].status, "ready");
+    assert_eq!(jobs[0].parts.len(), finished.parts.len());
+    let twice = group_paths_into_jobs(
+        &[finished.parts[0].clone(), finished.parts[0].clone()],
+        &EngineSettings::default(),
+        0,
+        None,
+    );
+    assert_eq!(twice.1.len(), 1);
+}
+
+#[test]
+fn outer_store_split_keeps_embedded_7z_slice() {
+    use crate::pack_streams::{stream_uniform, PackSink, SinkSplit};
+    use crate::sevenz::pack_7z_builtin;
+    let tmp = TempDir::new("embed");
+    let inner_src = tmp.join("note.txt");
+    fs::write(&inner_src, b"inner").unwrap();
+    let sink = PackSink::create(&tmp.join("inner"), 0, 0, SinkSplit::Single).unwrap();
+    let sink = pack_7z_builtin(
+        sink,
+        &[("note.txt".into(), inner_src.as_path())],
+        true,
+        None,
+        false,
+    )
+    .unwrap();
+    let inner = sink.finish().unwrap();
+    let inner_bytes = fs::read(&inner.parts[0]).unwrap();
+    let mut payload = vec![1u8; 70_000];
+    payload.extend_from_slice(&inner_bytes);
+    let zip = stored_zip("wrap.bin", &payload, "");
+    let src = tmp.join("outer.zip");
+    fs::write(&src, &zip).unwrap();
+    let out = tmp.join("parts");
+    stream_uniform(&out, &src, None, 65_536, 0).unwrap();
+    assert_one_ready(&out, "zip");
+}
+
+#[test]
+fn header_encrypted_rar_volumes_group() {
+    use crate::detector::RAR5_SIG;
+    let tmp = TempDir::new("rar5");
+    for n in 1..=3 {
+        let mut bytes = RAR5_SIG.to_vec();
+        bytes.extend_from_slice(&[0, 0, 0, 0, 1, 4]);
+        bytes.extend_from_slice(&[0; 16]);
+        fs::write(tmp.join(&format!("clip.part{n}.rar")), bytes).unwrap();
+    }
+    let jobs = ready_jobs(&tmp.path);
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    assert_eq!(jobs[0].kind, "rar_volume");
+    assert_eq!(jobs[0].status, "ready");
+    assert_eq!(jobs[0].parts.len(), 3);
+}
+
+#[test]
+fn carrier_walkers_and_sniff_latch() {
+    use crate::detector::{carrier_scan_start, probe_file, ExtractSniff};
+    let tmp = TempDir::new("walk");
+    let jpeg = tmp.join("a.jpg");
+    fs::write(&jpeg, [0xFF, 0xD8, 0xFF, 0xFF, 0xD9, 0x00]).unwrap();
+    let (_k, at) = carrier_scan_start(&jpeg, 1024).unwrap();
+    assert_eq!(at, 5);
+    let tem = tmp.join("b.jpg");
+    fs::write(&tem, [0xFF, 0xD8, 0xFF, 0x01, 0xFF, 0xD9]).unwrap();
+    assert_eq!(carrier_scan_start(&tem, 1024).unwrap().1, 6);
+    let webp = tmp.join("c.webp");
+    let mut w = b"RIFF".to_vec();
+    w.extend_from_slice(&20u32.to_le_bytes());
+    w.extend_from_slice(b"WEBP");
+    w.extend(std::iter::repeat_n(0, 16));
+    fs::write(&webp, &w).unwrap();
+    assert_eq!(carrier_scan_start(&webp, 1024).unwrap().1, 28);
+    let gif = tmp.join("d.gif");
+    let mut g = b"GIF89a".to_vec();
+    g.extend_from_slice(&[1, 0, 1, 0, 0, 0, 0]);
+    g.push(0x3B);
+    fs::write(&gif, &g).unwrap();
+    assert_eq!(carrier_scan_start(&gif, 1024).unwrap().1, g.len() as u64);
+    let mp4 = tmp.join("e.mp4");
+    let mut m = vec![0, 0, 0, 0];
+    m.extend_from_slice(b"ftyp");
+    m.extend_from_slice(&[0; 8]);
+    fs::write(&mp4, &m).unwrap();
+    assert!(carrier_scan_start(&mp4, 1024).is_none());
+
+    let mut sniff = ExtractSniff::new(1024, 32);
+    sniff.push(b"RIFF\x14\x00\x00\x00");
+    assert!(!sniff.is_candidate());
+    sniff.push(b"WEBP");
+    sniff.push(b"PK\x03\x04");
+    assert!(sniff.is_candidate());
+    let mut sniff = ExtractSniff::new(1024, 16);
+    sniff.push(&[0xFF, 0xD8, 0xFF, b'P', b'K', 0x03, 0x04, 0, 0, 0, 0]);
+    assert!(sniff.is_candidate());
+    let _ = probe_file;
+}
+
+#[test]
+fn verify_layer_password_headers_and_par2() {
+    use crate::pack_verify::{verify_layer, LayerExpect};
+    let tmp = TempDir::new("verify");
+    let zip = stored_zip("a.txt", b"hello", "");
+    fs::write(tmp.join("a.zip"), &zip).unwrap();
+    fs::write(tmp.join("a.zip.par2"), b"PAR2").unwrap();
+    let settings = EngineSettings::default();
+    let diags = verify_layer(
+        &tmp.path,
+        &[],
+        &settings,
+        &LayerExpect {
+            password: None,
+            password_required: true,
+            encrypt_headers: false,
+            sequential_names: true,
+        },
+    );
+    assert!(diags.iter().any(|d| d.code == "pack.verifyPassword"));
+}
+
+#[test]
+fn property_uniform_splits_group_ready() {
+    use crate::pack_streams::stream_uniform;
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
+    let tmp = TempDir::new("prop");
+    let mut rng = StdRng::seed_from_u64(0x5A17);
+    for i in 0..8 {
+        let mut carrier_len = 20 + (rng.next_u32() as usize % 180);
+        if (21..32).contains(&carrier_len) {
+            carrier_len = 32;
+        }
+        let comment_len = 1 + (rng.next_u32() as usize % 40);
+        let extra = rng.next_u32() as usize % 50_000;
+        let comment = "k".repeat(comment_len);
+        let payload = vec![5u8; 70_000 + extra];
+        let zip = stored_zip("f.bin", &payload, &comment);
+        let src = tmp.join(&format!("in{i}.zip"));
+        fs::write(&src, &zip).unwrap();
+        let png = tmp.join(&format!("c{i}.png"));
+        fs::write(&png, png_carrier(carrier_len)).unwrap();
+        let out = tmp.join(&format!("out{i}"));
+        let finished = stream_uniform(&out, &src, Some(&png), 65_536, 0).unwrap();
+        if finished.parts.len() >= 2 {
+            assert_eq!(
+                fs::metadata(&finished.parts[0]).unwrap().len(),
+                carrier_len as u64 + 65_536
+            );
+        }
+        assert_one_ready(&out, "zip");
+    }
+}
+
+#[test]
+fn execute_pack_stages_and_cleans_up() {
+    use crate::pack_verify::StartMode;
+    use crate::packer::{execute_pack, PackRequest};
+    use crate::recipes::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    let tmp = TempDir::new("exec");
+    let src = tmp.join("note.txt");
+    fs::write(&src, b"packed").unwrap();
+    let data = tmp.join("data");
+    fs::create_dir(&data).unwrap();
+    let dest = tmp.join("dest");
+    fs::create_dir(&dest).unwrap();
+    let recipe = builtin_presets().remove(0);
+    let settings = EngineSettings::default();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let out = execute_pack(PackRequest {
+        recipe_id: Some(&recipe.id),
+        recipe: &recipe,
+        sources: &[src],
+        dest_dir: &dest,
+        base_stem: "clip",
+        password: None,
+        settings: &settings,
+        data_dir: &data,
+        vault: None,
+        start_mode: StartMode::FullPipeline,
+        payload_format: None,
+        cancel,
+    })
+    .unwrap();
+    assert_eq!(out.created.len(), 1);
+    assert!(out.created[0].exists());
+    assert!(fs::read(&out.created[0]).unwrap().starts_with(b"PK"));
+    let leftover = fs::read_dir(&dest)
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().contains("unveilzip_stage"));
+    assert!(!leftover);
+    let parent_left = fs::read_dir(dest.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".unveilzip_stage")
+        });
+    assert!(!parent_left);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_execute(
+    tmp: &TempDir,
+    recipe: &crate::recipes::Recipe,
+    sources: &[PathBuf],
+    dest: &Path,
+    stem: &str,
+    password: Option<String>,
+    mode: crate::pack_verify::StartMode,
+    payload: Option<crate::recipes::PackFormat>,
+    vault: Option<&PasswordVault>,
+) -> Result<crate::packer::PackOutcome, crate::packer::PackError> {
+    use crate::packer::{execute_pack, PackRequest};
+    let settings = EngineSettings::default();
+    let data = tmp.join("data");
+    let _ = fs::create_dir(&data);
+    execute_pack(PackRequest {
+        recipe_id: Some(recipe.id.as_str()),
+        recipe,
+        sources,
+        dest_dir: dest,
+        base_stem: stem,
+        password,
+        settings: &settings,
+        data_dir: &data,
+        vault,
+        start_mode: mode,
+        payload_format: payload,
+        cancel: Arc::new(AtomicBool::new(false)),
+    })
+}
+
+fn zip_of(name: &str, payload: &[u8]) -> Vec<u8> {
+    stored_zip(name, payload, "")
+}
+
+#[test]
+fn blocking_pack_layouts_round_trip() {
+    use crate::detector::{carrier_scan_start, probe_file, SEVEN_Z_SIG};
+    use crate::pack_streams::{part_size_for_count, stream_uniform};
+    use crate::pack_verify::{has_error, validate_recipe, DiagSeverity, StartMode, ValidateCtx};
+    use crate::packer::PackError;
+    use crate::recipes::*;
+    use crate::sevenz::pack_7z_builtin;
+
+    assert!(!output_name_ok(".."));
+    assert!(!output_name_ok("."));
+    assert!(!output_name_ok("trail.txt."));
+    assert!(!output_name_ok("trail.txt "));
+    assert!(!output_name_ok("CON.001"));
+    assert!(!rename_token_ok("."));
+    assert!(!rename_token_ok(".."));
+
+    let tmp = TempDir::new("block");
+    let settings = EngineSettings::default();
+    let preset = builtin_presets().remove(0);
+
+    let src = tmp.join("note.bin");
+    fs::write(&src, vec![3u8; 600_000]).unwrap();
+    let enc = Recipe {
+        id: "enc-split".into(),
+        password_policy: PasswordPolicy::PromptEachTime,
+        stages: vec![
+            RecipeStage::Compress {
+                enabled: true,
+                format: PackFormat::Zip,
+                level: CompressionLevel::Store,
+                encrypt_headers: false,
+                exclude_globs: vec![],
+                strip_metadata: true,
+                rar_recovery_pct: None,
+            },
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawBytes { bytes: 65_536 },
+            },
+        ],
+        ..preset.clone()
+    };
+    let dest = tmp.join("enc-dest");
+    fs::create_dir(&dest).unwrap();
+    let out = run_execute(
+        &tmp,
+        &enc,
+        std::slice::from_ref(&src),
+        &dest,
+        "clip",
+        Some("s3cret-pass".into()),
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        out.created.len() >= 10,
+        "encrypted sequential split produced {}",
+        out.created.len()
+    );
+    assert!(out
+        .created
+        .iter()
+        .all(|p| p.file_name().unwrap().to_string_lossy().contains("clip")));
+    let jobs = ready_jobs(&dest);
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    assert_eq!(jobs[0].status, "ready", "{jobs:?}");
+    assert_eq!(jobs[0].archive_format.as_deref(), Some("zip"));
+
+    let scrambled = tmp.join("scrambled");
+    fs::create_dir(&scrambled).unwrap();
+    let blobs: Vec<Vec<u8>> = out
+        .created
+        .iter()
+        .map(|path| fs::read(path).unwrap())
+        .collect();
+    for (i, blob) in blobs.iter().enumerate() {
+        fs::write(
+            scrambled.join(format!("part_{:04}", blobs.len() - 1 - i)),
+            blob,
+        )
+        .unwrap();
+    }
+    let jobs = ready_jobs(&scrambled);
+    assert!(
+        jobs.iter().all(|j| j.status != "ready"),
+        "scrambled sequential names were accepted: {jobs:?}"
+    );
+
+    let random_dir = tmp.join("random-names");
+    fs::create_dir(&random_dir).unwrap();
+    for (i, path) in out.created.iter().enumerate() {
+        fs::copy(path, random_dir.join(format!("f{i:02x}a9c3e1"))).unwrap();
+    }
+    let jobs = ready_jobs(&random_dir);
+    assert!(
+        jobs.iter().all(|j| j.status == "needs_order"),
+        "random names became ready: {jobs:?}"
+    );
+
+    let png = tmp.join("cover.png");
+    fs::write(&png, png_carrier(50_000)).unwrap();
+    let payload = tmp.join("payload.zip");
+    fs::write(&payload, zip_of("a.bin", &vec![9u8; 200_000])).unwrap();
+    for (tag, stages) in [
+        (
+            "carrier-then-split",
+            vec![
+                RecipeStage::Compress {
+                    enabled: true,
+                    format: PackFormat::Zip,
+                    level: CompressionLevel::Store,
+                    encrypt_headers: false,
+                    exclude_globs: vec![],
+                    strip_metadata: true,
+                    rar_recovery_pct: None,
+                },
+                RecipeStage::CarrierPrepend {
+                    enabled: true,
+                    carrier_path: png.display().to_string(),
+                },
+                RecipeStage::Split {
+                    enabled: true,
+                    mode: SplitMode::RawBytes { bytes: 65_536 },
+                },
+            ],
+        ),
+        (
+            "split-then-carrier",
+            vec![
+                RecipeStage::Compress {
+                    enabled: true,
+                    format: PackFormat::Zip,
+                    level: CompressionLevel::Store,
+                    encrypt_headers: false,
+                    exclude_globs: vec![],
+                    strip_metadata: true,
+                    rar_recovery_pct: None,
+                },
+                RecipeStage::Split {
+                    enabled: true,
+                    mode: SplitMode::RawBytes { bytes: 65_536 },
+                },
+                RecipeStage::CarrierPrepend {
+                    enabled: true,
+                    carrier_path: png.display().to_string(),
+                },
+            ],
+        ),
+    ] {
+        let recipe = Recipe {
+            id: "remask-split".into(),
+            stages,
+            ..preset.clone()
+        };
+        let out_dir = tmp.join(tag);
+        fs::create_dir(&out_dir).unwrap();
+        let packed = run_execute(
+            &tmp,
+            &recipe,
+            std::slice::from_ref(&payload),
+            &out_dir,
+            "clip",
+            None,
+            StartMode::ReMaskOnly,
+            Some(PackFormat::Zip),
+            None,
+        )
+        .unwrap_or_else(|err| panic!("{tag} {err:?}"));
+        assert!(packed.created.len() >= 3, "{tag} {:?}", packed.created);
+        let mut sizes: Vec<u64> = packed
+            .created
+            .iter()
+            .map(|p| fs::metadata(p).unwrap().len())
+            .collect();
+        assert_eq!(sizes[0], 50_000 + 65_536, "{tag} {sizes:?}");
+        for mid in &sizes[1..sizes.len() - 1] {
+            assert_eq!(*mid, 65_536, "{tag} {sizes:?}");
+        }
+        sizes.sort();
+        assert!(sizes.iter().filter(|n| **n == 65_536).count() >= 1);
+        assert_one_ready(&out_dir, "zip");
+    }
+
+    let counted = Recipe {
+        id: "raw-count".into(),
+        stages: vec![
+            RecipeStage::Compress {
+                enabled: true,
+                format: PackFormat::Zip,
+                level: CompressionLevel::Store,
+                encrypt_headers: false,
+                exclude_globs: vec![],
+                strip_metadata: true,
+                rar_recovery_pct: None,
+            },
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawPartCount { count: 3 },
+            },
+        ],
+        ..preset.clone()
+    };
+    let count_src = tmp.join("count.bin");
+    fs::write(&count_src, vec![4u8; 200_000]).unwrap();
+    let count_dest = tmp.join("count-dest");
+    fs::create_dir(&count_dest).unwrap();
+    let counted_out = run_execute(
+        &tmp,
+        &counted,
+        std::slice::from_ref(&count_src),
+        &count_dest,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .unwrap();
+    let sizes: Vec<_> = counted_out
+        .created
+        .iter()
+        .map(|p| fs::metadata(p).unwrap().len())
+        .collect();
+    let archive_size: u64 = sizes.iter().sum();
+    let part = part_size_for_count(archive_size, 3);
+    assert_eq!(sizes, [part, part, archive_size - 2 * part]);
+    assert_one_ready(&count_dest, "zip");
+
+    let dot = Recipe {
+        id: "dot-dot".into(),
+        stages: vec![
+            RecipeStage::Compress {
+                enabled: true,
+                format: PackFormat::Zip,
+                level: CompressionLevel::Store,
+                encrypt_headers: false,
+                exclude_globs: vec![],
+                strip_metadata: true,
+                rar_recovery_pct: None,
+            },
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::RandomHex { bytes: 0 },
+                suffix: Some(".".into()),
+            },
+        ],
+        ..preset.clone()
+    };
+    let diags = validate_recipe(&dot, &ValidateCtx::bare(&settings));
+    assert!(has_error(&diags), "{diags:?}");
+    let dot_dest = tmp.join("dot-dest");
+    fs::create_dir(&dot_dest).unwrap();
+    assert!(run_execute(
+        &tmp,
+        &dot,
+        std::slice::from_ref(&src),
+        &dot_dest,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .is_err());
+    assert!(fs::read_dir(&dot_dest).unwrap().next().is_none());
+
+    let seven = Recipe {
+        id: "plain-7z".into(),
+        password_policy: PasswordPolicy::PromptEachTime,
+        stages: vec![RecipeStage::Compress {
+            enabled: true,
+            format: PackFormat::SevenZ,
+            level: CompressionLevel::Store,
+            encrypt_headers: true,
+            exclude_globs: vec![],
+            strip_metadata: true,
+            rar_recovery_pct: None,
+        }],
+        ..preset.clone()
+    };
+    for missing in [None, Some(String::new())] {
+        let seven_name = format!("seven-{}", missing.is_none());
+        let seven_dest = tmp.join(&seven_name);
+        fs::create_dir(&seven_dest).unwrap();
+        let err = run_execute(
+            &tmp,
+            &seven,
+            std::slice::from_ref(&src),
+            &seven_dest,
+            "clip",
+            missing,
+            StartMode::FullPipeline,
+            None,
+            None,
+        );
+        assert!(err.is_err(), "{err:?}");
+        assert!(fs::read_dir(&seven_dest).unwrap().next().is_none());
+    }
+    let cursor_dir = tmp.join("no-aes");
+    fs::create_dir(&cursor_dir).unwrap();
+    let bare = crate::pack_streams::PackSink::create(
+        &cursor_dir,
+        0,
+        0,
+        crate::pack_streams::SinkSplit::Single,
+    )
+    .unwrap();
+    assert!(pack_7z_builtin(bare, &[("a.txt".into(), src.as_path())], true, None, true).is_err());
+
+    let evil = Recipe {
+        id: "../CON".into(),
+        ..preset.clone()
+    };
+    assert!(validate_recipe(&evil, &ValidateCtx::bare(&settings))
+        .iter()
+        .any(|d| d.severity == DiagSeverity::Error));
+    let missing_id = Recipe {
+        id: String::new(),
+        ..preset.clone()
+    };
+    assert!(run_execute(
+        &tmp,
+        &missing_id,
+        std::slice::from_ref(&src),
+        &dest,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .is_err());
+    let slipped = Recipe {
+        id: "standard-zip".into(),
+        ..preset.clone()
+    };
+    let data = tmp.join("data");
+    let slip_dest = tmp.join("slip");
+    fs::create_dir(&slip_dest).unwrap();
+    let slipped_err = crate::packer::execute_pack(crate::packer::PackRequest {
+        recipe_id: Some("../evil"),
+        recipe: &slipped,
+        sources: std::slice::from_ref(&src),
+        dest_dir: &slip_dest,
+        base_stem: "clip",
+        password: None,
+        settings: &settings,
+        data_dir: &data,
+        vault: None,
+        start_mode: StartMode::FullPipeline,
+        payload_format: None,
+        cancel: Arc::new(AtomicBool::new(false)),
+    });
+    assert!(matches!(
+        slipped_err,
+        Err(PackError::InvalidRecipe | PackError::MissingRecipe)
+    ));
+
+    let vault = PasswordVault::open(&tmp.join("vault.json"));
+    assert!(!vault.is_locked);
+    let generated = Recipe {
+        id: "gen-zip".into(),
+        password_policy: PasswordPolicy::GenerateAndSave { length: 16 },
+        ..preset.clone()
+    };
+    let gen_dest = tmp.join("gen");
+    fs::create_dir(&gen_dest).unwrap();
+    let gen = run_execute(
+        &tmp,
+        &generated,
+        &[tmp.join("note.bin")],
+        &gen_dest,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        Some(&vault),
+    )
+    .unwrap();
+    let secret = gen.password.expect("generated secret dropped");
+    assert_eq!(secret.len(), 16);
+
+    let head = tmp.join("z64-head");
+    let mut head_bytes = vec![0u8; 64];
+    head_bytes[..4].copy_from_slice(b"PK\x03\x04");
+    fs::write(&head, &head_bytes).unwrap();
+    let mut tail = Vec::new();
+    tail.extend_from_slice(b"PK\x06\x06");
+    tail.extend_from_slice(&44u64.to_le_bytes());
+    tail.extend_from_slice(&45u16.to_le_bytes());
+    tail.extend_from_slice(&45u16.to_le_bytes());
+    tail.extend_from_slice(&0u32.to_le_bytes());
+    tail.extend_from_slice(&0u32.to_le_bytes());
+    tail.extend_from_slice(&1u64.to_le_bytes());
+    tail.extend_from_slice(&1u64.to_le_bytes());
+    tail.extend_from_slice(&u64::MAX.to_le_bytes());
+    tail.extend_from_slice(&1u64.to_le_bytes());
+    tail.extend_from_slice(b"PK\x06\x07");
+    tail.extend_from_slice(&0u32.to_le_bytes());
+    tail.extend_from_slice(&0u64.to_le_bytes());
+    tail.extend_from_slice(&1u32.to_le_bytes());
+    tail.extend_from_slice(b"PK\x05\x06");
+    tail.extend_from_slice(&0u16.to_le_bytes());
+    tail.extend_from_slice(&0u16.to_le_bytes());
+    tail.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    tail.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    tail.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    tail.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    tail.extend_from_slice(&0u16.to_le_bytes());
+    assert_eq!(tail.len(), 98);
+    let tail_path = tmp.join("z64-tail");
+    fs::write(&tail_path, &tail).unwrap();
+    let tail_probe = probe_file(&tail_path, &settings).unwrap();
+    assert_eq!(tail_probe.eocd_cd_size, Some(u64::MAX));
+    assert_eq!(tail_probe.eocd_cd_offset, Some(1));
+    let grouped = std::panic::catch_unwind(|| {
+        group_paths_into_jobs(&[head.clone(), tail_path.clone()], &settings, 0, None)
+    });
+    assert!(grouped.is_ok(), "cand_total overflowed");
+
+    let mut mp4 = Vec::new();
+    mp4.extend_from_slice(&24u32.to_be_bytes());
+    mp4.extend_from_slice(b"ftyp");
+    mp4.extend_from_slice(&[0; 16]);
+    mp4.extend_from_slice(&0u32.to_be_bytes());
+    mp4.extend_from_slice(b"mdat");
+    let mp4_path = tmp.join("second-box.mp4");
+    fs::write(&mp4_path, &mp4).unwrap();
+    assert!(carrier_scan_start(&mp4_path, 1024).is_none());
+    let carrier_recipe = Recipe {
+        id: "mp4-carrier".into(),
+        stages: vec![
+            RecipeStage::Compress {
+                enabled: true,
+                format: PackFormat::Zip,
+                level: CompressionLevel::Store,
+                encrypt_headers: false,
+                exclude_globs: vec![],
+                strip_metadata: true,
+                rar_recovery_pct: None,
+            },
+            RecipeStage::CarrierPrepend {
+                enabled: true,
+                carrier_path: mp4_path.display().to_string(),
+            },
+        ],
+        ..preset.clone()
+    };
+    let diags = validate_recipe(&carrier_recipe, &ValidateCtx::bare(&settings));
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "pack.carrierUnbounded" && d.severity == DiagSeverity::Error),
+        "{diags:?}"
+    );
+
+    let inner_src = tmp.join("inner-note.txt");
+    fs::write(&inner_src, b"inside").unwrap();
+    let inner_sink = crate::pack_streams::PackSink::create(
+        &tmp.join("inner-7z"),
+        0,
+        0,
+        crate::pack_streams::SinkSplit::Single,
+    )
+    .unwrap();
+    let inner_sink = pack_7z_builtin(
+        inner_sink,
+        &[("note.txt".into(), inner_src.as_path())],
+        true,
+        None,
+        false,
+    )
+    .unwrap();
+    let inner_file = inner_sink.finish().unwrap();
+    let inner_bytes = fs::read(&inner_file.parts[0]).unwrap();
+    let marker = inner_bytes[..32].to_vec();
+    let mut pad = 128usize;
+    let mut aligned = Vec::new();
+    for _ in 0..6 {
+        let payload = vec![1u8; pad];
+        let zip = {
+            let mut cur = Cursor::new(Vec::new());
+            let mut zw = ZipWriter::new(&mut cur);
+            zw.start_file(
+                "pad.bin",
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+            )
+            .unwrap();
+            zw.write_all(&payload).unwrap();
+            zw.start_file(
+                "inner.7z",
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+            )
+            .unwrap();
+            zw.write_all(&inner_bytes).unwrap();
+            zw.start_file(
+                "tail.bin",
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+            )
+            .unwrap();
+            zw.write_all(&vec![7u8; 80_000]).unwrap();
+            zw.finish().unwrap();
+            cur.into_inner()
+        };
+        let off = zip.windows(marker.len()).position(|w| w == marker).unwrap();
+        if off > 0 && off % 65_536 == 0 {
+            aligned = zip;
+            break;
+        }
+        let delta = (65_536 - (off % 65_536)) % 65_536;
+        pad += delta.max(1);
+    }
+    assert!(
+        !aligned.is_empty(),
+        "could not land inner 7z on a slice boundary"
+    );
+    let zip_src = tmp.join("outer-zip.bin");
+    fs::write(&zip_src, &aligned).unwrap();
+    let zip_parts = tmp.join("zip-7z-parts");
+    stream_uniform(&zip_parts, &zip_src, None, 65_536, 0).unwrap();
+    let middle = fs::read_dir(&zip_parts)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name().unwrap() != "part_0000" && fs::read(p).unwrap().starts_with(SEVEN_Z_SIG)
+        })
+        .expect("middle slice did not start with 7z");
+    let probe = probe_file(&middle, &settings).unwrap();
+    assert_eq!(probe.detected_format.as_deref(), Some("7z"));
+    assert!(!probe.is_polyglot);
+    assert_eq!(probe.size, 65_536);
+    assert!(!probe.has_zip_eocd);
+    assert_one_ready(&zip_parts, "zip");
+
+    let big_inner_src = tmp.join("big-inner.bin");
+    fs::write(&big_inner_src, vec![5u8; 70_000]).unwrap();
+    let big_sink = crate::pack_streams::PackSink::create(
+        &tmp.join("big-inner"),
+        0,
+        0,
+        crate::pack_streams::SinkSplit::Single,
+    )
+    .unwrap();
+    let big_sink = pack_7z_builtin(
+        big_sink,
+        &[("blob.bin".into(), big_inner_src.as_path())],
+        true,
+        None,
+        false,
+    )
+    .unwrap();
+    let big_inner = fs::read(&big_sink.finish().unwrap().parts[0]).unwrap();
+    let big_marker = big_inner[..32].to_vec();
+    let mut pad = 1024usize;
+    let mut outer_bytes = Vec::new();
+    for _ in 0..8 {
+        let pad_name = format!("pad-{pad}.bin");
+        let pad_path = tmp.join(&pad_name);
+        fs::write(&pad_path, vec![2u8; pad]).unwrap();
+        let inner_path = tmp.join("stored-inner.7z");
+        fs::write(&inner_path, &big_inner).unwrap();
+        let cursor = Cursor::new(Vec::new());
+        let cursor = pack_7z_builtin(
+            cursor,
+            &[
+                ("pad.bin".into(), pad_path.as_path()),
+                ("inner.7z".into(), inner_path.as_path()),
+            ],
+            true,
+            None,
+            false,
+        )
+        .unwrap();
+        let bytes = cursor.into_inner();
+        let off = bytes
+            .windows(big_marker.len())
+            .position(|w| w == big_marker)
+            .unwrap();
+        if off > 0 && off % 65_536 == 0 {
+            outer_bytes = bytes;
+            break;
+        }
+        let delta = (65_536 - (off % 65_536)) % 65_536;
+        pad += delta.max(1);
+    }
+    assert!(
+        !outer_bytes.is_empty(),
+        "could not align outer 7z inner header"
+    );
+    let outer_path = tmp.join("outer.7z");
+    fs::write(&outer_path, &outer_bytes).unwrap();
+    let seven_parts = tmp.join("7z-false-head");
+    let finished = stream_uniform(&seven_parts, &outer_path, None, 65_536, 0).unwrap();
+    let false_head = finished
+        .parts
+        .iter()
+        .skip(1)
+        .find(|p| fs::read(p).unwrap().starts_with(SEVEN_Z_SIG))
+        .expect("no middle 7z head")
+        .clone();
+    let mut ordered_paths = vec![false_head];
+    for path in &finished.parts {
+        if path != &ordered_paths[0] {
+            ordered_paths.push(path.clone());
+        }
+    }
+    let (jobs, _) = group_paths_into_jobs(&ordered_paths, &settings, 0, None);
+    let live: Vec<_> = jobs.into_iter().filter(|j| j.status != "skipped").collect();
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert_eq!(live[0].status, "ready", "{live:?}");
+    assert_eq!(live[0].archive_format.as_deref(), Some("7z"));
+    assert_eq!(live[0].parts.len(), finished.parts.len());
+}
+
+#[test]
+fn oversized_sequential_zip_groups_ready_random_does_not() {
+    use crate::pack_streams::stream_uniform;
+    let tmp = TempDir::new("oversize");
+    let zip_path = tmp.join("big.zip");
+    {
+        let file = fs::File::create(&zip_path).unwrap();
+        let mut zw = ZipWriter::new(file);
+        zw.start_file(
+            "big.bin",
+            SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+        )
+        .unwrap();
+        let chunk = vec![9u8; 1024 * 1024];
+        for _ in 0..129 {
+            zw.write_all(&chunk).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+    let parts = tmp.join("parts");
+    stream_uniform(&parts, &zip_path, None, 65_536, 0).unwrap();
+    assert!(fs::metadata(&zip_path).unwrap().len() > 128 * 1024 * 1024);
+    assert_one_ready(&parts, "zip");
+    let renamed = tmp.join("renamed");
+    fs::create_dir(&renamed).unwrap();
+    for (i, ent) in fs::read_dir(&parts).unwrap().flatten().enumerate() {
+        fs::rename(ent.path(), renamed.join(format!("{i:032x}"))).unwrap();
+    }
+    let jobs = ready_jobs(&renamed);
+    assert!(jobs.iter().all(|j| j.status == "needs_order"), "{jobs:?}");
+}
+
+#[test]
+fn promotion_containment_and_verify_order() {
+    use crate::pack_verify::{verify_layer, LayerExpect, StartMode, ValidateCtx};
+    use crate::recipes::*;
+    let tmp = TempDir::new("promote");
+    let settings = EngineSettings::default();
+    let preset = builtin_presets().remove(0);
+    let src = tmp.join("note.txt");
+    fs::write(&src, b"packed-once").unwrap();
+
+    let dest = tmp.join("suffix");
+    fs::create_dir(&dest).unwrap();
+    fs::write(dest.join("clip (0).zip"), b"leave-me").unwrap();
+    let first = run_execute(
+        &tmp,
+        &preset,
+        std::slice::from_ref(&src),
+        &dest,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        first.created[0].file_name().unwrap().to_str(),
+        Some("clip.zip")
+    );
+    let second = run_execute(
+        &tmp,
+        &preset,
+        std::slice::from_ref(&src),
+        &dest,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        second.created[0].file_name().unwrap().to_str(),
+        Some("clip (2).zip")
+    );
+    assert_eq!(fs::read(dest.join("clip (0).zip")).unwrap(), b"leave-me");
+    let third = run_execute(
+        &tmp,
+        &preset,
+        std::slice::from_ref(&src),
+        &dest,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        third.created[0].file_name().unwrap().to_str(),
+        Some("clip (3).zip")
+    );
+
+    let recycle = Recipe {
+        id: "recycle-zip".into(),
+        conflict_policy: ConflictPolicy::RecycleAndReplace,
+        ..preset.clone()
+    };
+    let recycle_dest = tmp.join("recycle");
+    fs::create_dir(&recycle_dest).unwrap();
+    fs::write(recycle_dest.join("clip.zip"), b"original").unwrap();
+    let recycled = run_execute(
+        &tmp,
+        &recycle,
+        std::slice::from_ref(&src),
+        &recycle_dest,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    );
+    // Linux has no recycle bin, so a failed recycle must leave the original.
+    // Windows SHFileOperationW can move the file, and the new archive replaces it.
+    #[cfg(windows)]
+    {
+        let outcome = recycled.expect("recycle replaces clip.zip");
+        assert_eq!(
+            outcome.created[0].file_name().unwrap().to_str(),
+            Some("clip.zip")
+        );
+        assert_ne!(fs::read(&outcome.created[0]).unwrap(), b"original");
+    }
+    #[cfg(not(windows))]
+    {
+        assert!(recycled.is_err());
+        assert_eq!(
+            fs::read(recycle_dest.join("clip.zip")).unwrap(),
+            b"original"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let base = tmp.join("base");
+        fs::create_dir_all(base.join("existing_sub")).unwrap();
+        let link = tmp.join("dest_link");
+        std::os::unix::fs::symlink(&base, &link).unwrap();
+        let linked = link.join("existing_sub");
+        assert!(run_execute(
+            &tmp,
+            &preset,
+            std::slice::from_ref(&src),
+            &linked,
+            "clip",
+            None,
+            StartMode::FullPipeline,
+            None,
+            None,
+        )
+        .is_err());
+        assert!(!base.join("existing_sub").join("clip.zip").exists());
+    }
+
+    let zip = stored_zip("a.txt", b"hello", "");
+    let one = tmp.join("one");
+    fs::create_dir(&one).unwrap();
+    fs::write(one.join("a.zip"), &zip).unwrap();
+    let diags = verify_layer(
+        &one,
+        &[one.join("not-the-archive.zip")],
+        &settings,
+        &LayerExpect {
+            password: None,
+            password_required: false,
+            encrypt_headers: false,
+            sequential_names: true,
+        },
+    );
+    assert!(
+        diags.iter().any(|d| d.code == "pack.verifyOrder"),
+        "{diags:?}"
+    );
+
+    let disabled = Recipe {
+        stages: vec![
+            RecipeStage::Compress {
+                enabled: true,
+                format: PackFormat::Zip,
+                level: CompressionLevel::Store,
+                encrypt_headers: false,
+                exclude_globs: vec![],
+                strip_metadata: true,
+                rar_recovery_pct: None,
+            },
+            RecipeStage::Split {
+                enabled: false,
+                mode: SplitMode::RawBytes { bytes: 1 },
+            },
+            RecipeStage::StripPk { enabled: true },
+        ],
+        ..preset.clone()
+    };
+    let diags = crate::pack_verify::validate_recipe(&disabled, &ValidateCtx::bare(&settings));
+    assert!(
+        diags.iter().all(|d| d.code != "pack.stripPkSplit"),
+        "{diags:?}"
+    );
+
+    let portable = PortableRecipe {
+        schema_version: 1,
+        id: "imp-carrier".into(),
+        name: "Imported".into(),
+        bundle_mode: BundleMode::SingleBundle,
+        conflict_policy: ConflictPolicy::AutoSuffix,
+        password_policy: PasswordPolicy::None,
+        verify_before_promote: true,
+        auto_copy_share_card: false,
+        stages: vec![RecipeStage::CarrierPrepend {
+            enabled: true,
+            carrier_path: "/tmp/secret.png".into(),
+        }],
+        carrier_required: false,
+    };
+    assert!(import_portable(portable, &[]).is_err());
+
+    let flag = Arc::new(AtomicBool::new(true));
+    let mut sink = crate::pack_streams::PackSink::create(
+        &tmp.join("cancel-sink"),
+        0,
+        0,
+        crate::pack_streams::SinkSplit::Single,
+    )
+    .unwrap();
+    sink.set_cancel(flag);
+    assert!(std::io::Write::write_all(&mut sink, b"nope").is_err());
+}
+
+#[test]
+fn execute_pack_requires_recipe_id() {
+    use crate::pack_verify::StartMode;
+    use crate::packer::{execute_pack, PackError, PackRequest};
+    use crate::recipes::builtin_presets;
+    let tmp = TempDir::new("recipe-id");
+    let src = tmp.join("note.txt");
+    fs::write(&src, b"packed").unwrap();
+    let data = tmp.join("data");
+    fs::create_dir(&data).unwrap();
+    let dest = tmp.join("dest");
+    fs::create_dir(&dest).unwrap();
+    let recipe = builtin_presets().remove(0);
+    let settings = EngineSettings::default();
+    let run = |recipe_id: Option<&str>| {
+        execute_pack(PackRequest {
+            recipe_id,
+            recipe: &recipe,
+            sources: std::slice::from_ref(&src),
+            dest_dir: &dest,
+            base_stem: "clip",
+            password: None,
+            settings: &settings,
+            data_dir: &data,
+            vault: None,
+            start_mode: StartMode::FullPipeline,
+            payload_format: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        })
+    };
+    assert!(matches!(run(None), Err(PackError::MissingRecipe)));
+    assert!(matches!(run(Some("")), Err(PackError::MissingRecipe)));
+    assert!(matches!(
+        run(Some("Not-A-Slug")),
+        Err(PackError::MissingRecipe)
+    ));
+    assert!(matches!(
+        run(Some("other-zip")),
+        Err(PackError::InvalidRecipe)
+    ));
+    assert!(fs::read_dir(&dest).unwrap().next().is_none());
+}
+
+#[test]
+fn quick_suffix_keeps_jpg_and_remask_rename_leaves_source() {
+    use crate::pack_verify::StartMode;
+    use crate::recipes::*;
+    let tmp = TempDir::new("suffix-remask");
+    let preset = builtin_presets()
+        .into_iter()
+        .find(|recipe| recipe.id == "quick-suffix")
+        .unwrap();
+    let src = tmp.join("note.txt");
+    fs::write(&src, b"suffix-me").unwrap();
+    let dest = tmp.join("jpg");
+    fs::create_dir(&dest).unwrap();
+    let out = run_execute(
+        &tmp,
+        &preset,
+        std::slice::from_ref(&src),
+        &dest,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(out.created.len(), 1);
+    assert_eq!(
+        out.created[0].extension().and_then(|ext| ext.to_str()),
+        Some("jpg")
+    );
+    assert!(fs::read(&out.created[0]).unwrap().starts_with(b"PK"));
+
+    let zip = stored_zip("a.txt", b"hello-remask", "");
+    let source = tmp.join("note.zip");
+    fs::write(&source, &zip).unwrap();
+    let source_name = source.file_name().unwrap().to_os_string();
+    let remask = Recipe {
+        id: "remask-rename".into(),
+        stages: vec![RecipeStage::Rename {
+            enabled: true,
+            pattern: RenamePattern::KeepStem,
+            suffix: Some("jpg".into()),
+        }],
+        ..preset.clone()
+    };
+    let remask_dest = tmp.join("remask");
+    fs::create_dir(&remask_dest).unwrap();
+    let renamed = run_execute(
+        &tmp,
+        &remask,
+        std::slice::from_ref(&source),
+        &remask_dest,
+        "clip",
+        None,
+        StartMode::ReMaskOnly,
+        Some(PackFormat::Zip),
+        None,
+    )
+    .unwrap();
+    assert_eq!(fs::read(&source).unwrap(), zip);
+    assert_eq!(source.file_name().unwrap(), source_name.as_os_str());
+    assert!(renamed.created.iter().all(|path| path != &source));
+    assert_eq!(
+        renamed
+            .created
+            .first()
+            .and_then(|path| path.extension())
+            .and_then(|ext| ext.to_str()),
+        Some("jpg")
+    );
+}
+
+#[test]
+fn par2_suffix_split_does_not_promote_needs_order() {
+    use crate::pack_verify::StartMode;
+    use crate::packer::PackError;
+    use crate::recipes::*;
+    let tmp = TempDir::new("par2-suffix");
+    let preset = builtin_presets().remove(0);
+    let src = tmp.join("blob.bin");
+    fs::write(&src, vec![7u8; 150 * 1024]).unwrap();
+    let sequential = Recipe {
+        id: "par2-seq".into(),
+        password_policy: PasswordPolicy::PromptEachTime,
+        stages: vec![
+            RecipeStage::Compress {
+                enabled: true,
+                format: PackFormat::Zip,
+                level: CompressionLevel::Store,
+                encrypt_headers: false,
+                exclude_globs: vec![],
+                strip_metadata: true,
+                rar_recovery_pct: None,
+            },
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawBytes { bytes: 65_536 },
+            },
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::KeepStem,
+                suffix: Some("par2".into()),
+            },
+        ],
+        ..preset.clone()
+    };
+    let dest = tmp.join("seq");
+    fs::create_dir(&dest).unwrap();
+    let out = run_execute(
+        &tmp,
+        &sequential,
+        std::slice::from_ref(&src),
+        &dest,
+        "clip",
+        Some("s3cret-pass".into()),
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .unwrap_or_else(|err| panic!("sequential .par2 split was rejected: {err:?}"));
+    assert!(out.created.len() >= 3, "{:?}", out.created);
+    assert!(out.created.iter().all(|path| {
+        path.extension().and_then(|ext| ext.to_str()) == Some("par2")
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.contains("part_"))
+    }));
+    let jobs = ready_jobs(&dest);
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    assert_ne!(jobs[0].status, "needs_order", "{jobs:?}");
+    assert_eq!(jobs[0].status, "ready", "{jobs:?}");
+
+    let random = Recipe {
+        id: "par2-rand".into(),
+        stages: vec![
+            RecipeStage::Compress {
+                enabled: true,
+                format: PackFormat::Zip,
+                level: CompressionLevel::Store,
+                encrypt_headers: false,
+                exclude_globs: vec![],
+                strip_metadata: true,
+                rar_recovery_pct: None,
+            },
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawBytes { bytes: 65_536 },
+            },
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::RandomHex { bytes: 8 },
+                suffix: Some("par2".into()),
+            },
+        ],
+        ..sequential
+    };
+    let random_dest = tmp.join("rand");
+    fs::create_dir(&random_dest).unwrap();
+    let random_out = run_execute(
+        &tmp,
+        &random,
+        std::slice::from_ref(&src),
+        &random_dest,
+        "clip",
+        Some("s3cret-pass".into()),
+        StartMode::FullPipeline,
+        None,
+        None,
+    );
+    assert!(
+        matches!(&random_out, Err(PackError::Diagnostics(_))),
+        "random .par2 rename returned {random_out:?}"
+    );
+    assert!(fs::read_dir(&random_dest).unwrap().next().is_none());
+}
+
+#[test]
+fn encrypted_jpg_sequential_names_group_ready() {
+    use crate::grouper::split_trailing_number;
+    use crate::pack_verify::StartMode;
+    use crate::recipes::*;
+    let parsed = split_trailing_number("clip.part_0000.par2").unwrap();
+    assert_eq!(parsed.1, 0);
+    assert_eq!(parsed.2, ".par2");
+    assert_eq!(split_trailing_number("clip.part_0009.jpg").unwrap().1, 9);
+    let tmp = TempDir::new("jpg-seq");
+    let preset = builtin_presets().remove(0);
+    let src = tmp.join("blob.bin");
+    fs::write(&src, vec![4u8; 600_000]).unwrap();
+    let recipe = Recipe {
+        id: "enc-split".into(),
+        password_policy: PasswordPolicy::PromptEachTime,
+        stages: vec![
+            RecipeStage::Compress {
+                enabled: true,
+                format: PackFormat::Zip,
+                level: CompressionLevel::Store,
+                encrypt_headers: false,
+                exclude_globs: vec![],
+                strip_metadata: true,
+                rar_recovery_pct: None,
+            },
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawBytes { bytes: 65_536 },
+            },
+        ],
+        ..preset
+    };
+    let packed_dir = tmp.join("packed");
+    fs::create_dir(&packed_dir).unwrap();
+    let out = run_execute(
+        &tmp,
+        &recipe,
+        std::slice::from_ref(&src),
+        &packed_dir,
+        "clip",
+        Some("s3cret-pass".into()),
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(out.created.len() >= 10, "{}", out.created.len());
+    let jpg = tmp.join("jpg");
+    fs::create_dir(&jpg).unwrap();
+    let par2 = tmp.join("par2names");
+    fs::create_dir(&par2).unwrap();
+    let random = tmp.join("random");
+    fs::create_dir(&random).unwrap();
+    for (i, path) in out.created.iter().enumerate() {
+        fs::copy(path, jpg.join(format!("clip.part_{i:04}.jpg"))).unwrap();
+        fs::copy(path, par2.join(format!("clip.part_{i:04}.par2"))).unwrap();
+        fs::copy(path, random.join(format!("f{i:02x}a9c3e1"))).unwrap();
+    }
+    let jobs = ready_jobs(&jpg);
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    assert_eq!(jobs[0].status, "ready", "{jobs:?}");
+    assert!(jobs[0].parts.len() >= 10);
+    let jobs = ready_jobs(&par2);
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    assert_eq!(jobs[0].status, "ready", "{jobs:?}");
+    let jobs = ready_jobs(&random);
+    assert!(
+        jobs.iter().all(|job| job.status == "needs_order"),
+        "{jobs:?}"
+    );
+}
+
+#[test]
+fn sequential_rename_does_not_clobber_slices() {
+    use crate::pack_verify::StartMode;
+    use crate::recipes::*;
+    let tmp = TempDir::new("two-phase");
+    let preset = builtin_presets().remove(0);
+    let src = tmp.join("blob.bin");
+    fs::write(&src, vec![5u8; 100_000]).unwrap();
+    let recipe = Recipe {
+        id: "seq-rename".into(),
+        stages: vec![
+            RecipeStage::Compress {
+                enabled: true,
+                format: PackFormat::Zip,
+                level: CompressionLevel::Store,
+                encrypt_headers: false,
+                exclude_globs: vec![],
+                strip_metadata: true,
+                rar_recovery_pct: None,
+            },
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawBytes { bytes: 65_536 },
+            },
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::Sequential {
+                    prefix: "part_".into(),
+                    pad: 4,
+                },
+                suffix: Some(String::new()),
+            },
+        ],
+        ..preset
+    };
+    let dest = tmp.join("out");
+    fs::create_dir(&dest).unwrap();
+    let out = run_execute(
+        &tmp,
+        &recipe,
+        std::slice::from_ref(&src),
+        &dest,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(out.created.len(), 2, "{:?}", out.created);
+    let sizes: Vec<u64> = out
+        .created
+        .iter()
+        .map(|path| fs::metadata(path).unwrap().len())
+        .collect();
+    assert_ne!(sizes[0], sizes[1], "{sizes:?}");
+    assert!(out.created.iter().all(|path| path.exists()));
+}
+
+#[test]
+fn swapped_deflate_middle_is_not_wrong_order() {
+    use crate::pack_streams::stream_uniform;
+    let tmp = TempDir::new("deflate-swap");
+    let zip_path = tmp.join("in.zip");
+    {
+        let file = fs::File::create(&zip_path).unwrap();
+        let mut zw = ZipWriter::new(file);
+        zw.start_file(
+            "blob.bin",
+            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+        )
+        .unwrap();
+        let mut payload = vec![0u8; 300_000];
+        rand::rngs::StdRng::seed_from_u64(0x0D1A).fill_bytes(&mut payload);
+        zw.write_all(&payload).unwrap();
+        zw.finish().unwrap();
+    }
+    let parts_dir = tmp.join("parts");
+    let finished = stream_uniform(&parts_dir, &zip_path, None, 65_536, 0).unwrap();
+    assert!(finished.parts.len() >= 4, "{}", finished.parts.len());
+    let orig: Vec<Vec<u8>> = finished
+        .parts
+        .iter()
+        .map(|path| fs::read(path).unwrap())
+        .collect();
+    fs::write(&finished.parts[1], &orig[2]).unwrap();
+    fs::write(&finished.parts[2], &orig[1]).unwrap();
+    let jobs = ready_jobs(&parts_dir);
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    assert_eq!(jobs[0].status, "ready", "{jobs:?}");
+    assert_eq!(jobs[0].order_confidence, "high");
+    let got: Vec<Vec<u8>> = jobs[0]
+        .parts
+        .iter()
+        .map(|part| fs::read(&part.path).unwrap())
+        .collect();
+    assert_eq!(got, orig);
+}
+
+#[test]
+fn zip64_max_local_offset_does_not_panic() {
+    let tmp = TempDir::new("zip64-off");
+    let name = b"a";
+    let mut extra = Vec::new();
+    extra.extend_from_slice(&1u16.to_le_bytes());
+    extra.extend_from_slice(&8u16.to_le_bytes());
+    extra.extend_from_slice(&u64::MAX.to_le_bytes());
+    let mut cd = vec![0u8; 46];
+    cd[0..4].copy_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+    cd[20..24].copy_from_slice(&1u32.to_le_bytes());
+    cd[24..28].copy_from_slice(&1u32.to_le_bytes());
+    cd[28..30].copy_from_slice(&(name.len() as u16).to_le_bytes());
+    cd[30..32].copy_from_slice(&(extra.len() as u16).to_le_bytes());
+    cd[34..36].copy_from_slice(&1u16.to_le_bytes());
+    cd[42..46].copy_from_slice(&u32::MAX.to_le_bytes());
+    cd.extend_from_slice(name);
+    cd.extend_from_slice(&extra);
+    let mut tail = cd.clone();
+    let mut eocd = vec![0u8; 22];
+    eocd[0..4].copy_from_slice(b"PK\x05\x06");
+    eocd[4..6].copy_from_slice(&2u16.to_le_bytes());
+    eocd[6..8].copy_from_slice(&2u16.to_le_bytes());
+    eocd[8..10].copy_from_slice(&1u16.to_le_bytes());
+    eocd[10..12].copy_from_slice(&1u16.to_le_bytes());
+    eocd[12..16].copy_from_slice(&(cd.len() as u32).to_le_bytes());
+    tail.extend_from_slice(&eocd);
+    let head = tmp.join("span-head");
+    let mut head_bytes = b"PK\x07\x08".to_vec();
+    head_bytes.extend_from_slice(&[0; 32]);
+    fs::write(&head, head_bytes).unwrap();
+    let middle = tmp.join("span-mid");
+    fs::write(&middle, vec![b'm'; 64]).unwrap();
+    let tail_path = tmp.join("span-tail");
+    fs::write(&tail_path, &tail).unwrap();
+    let grouped = std::panic::catch_unwind(|| {
+        group_paths_into_jobs(
+            &[head, middle, tail_path],
+            &EngineSettings::default(),
+            0,
+            None,
+        )
+    });
+    assert!(grouped.is_ok(), "zip64 local offset overflowed");
+}
+
+#[test]
+fn par2_help_places_basename_before_inputs() {
+    use crate::ext_archivers::par2_basename_before_files;
+    let help = "par2 c(reate) [options] <par2 file> [files] : Create PAR2 files";
+    assert!(par2_basename_before_files(help));
+    assert!(!par2_basename_before_files(
+        "create [options] [files] <par2 file>"
+    ));
+    assert!(par2_basename_before_files(""));
+}
+
+#[cfg(unix)]
+#[test]
+fn pack_stage_refuses_symlink_ancestor() {
+    use crate::pack_verify::StartMode;
+    use crate::recipes::builtin_presets;
+    let tmp = TempDir::new("stage-link");
+    let real = tmp.join("real");
+    fs::create_dir(&real).unwrap();
+    let link = tmp.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let dest = link.join("existing_sub");
+    fs::create_dir(&dest).unwrap();
+    let src = tmp.join("note.txt");
+    fs::write(&src, b"do-not-follow").unwrap();
+    let recipe = builtin_presets().remove(0);
+    let err = run_execute(
+        &tmp,
+        &recipe,
+        std::slice::from_ref(&src),
+        &dest,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    );
+    assert!(err.is_err(), "{err:?}");
+    let staged = fs::read_dir(&real).unwrap().any(|ent| {
+        ent.ok()
+            .map(|ent| {
+                ent.file_name()
+                    .to_string_lossy()
+                    .starts_with(".unveilzip_stage")
+            })
+            .unwrap_or(false)
+    });
+    assert!(!staged, "stage directory was created through the symlink");
+    let roots = tmp.join("data").join("staging-roots.json");
+    if roots.exists() {
+        let text = fs::read_to_string(&roots).unwrap();
+        assert!(
+            !text.contains("link"),
+            "staging root recorded the symlink path: {text}"
+        );
+    }
+}
+
+fn assert_source_left_alone(
+    recipe: &crate::recipes::Recipe,
+    mode: crate::pack_verify::StartMode,
+    payload: Option<crate::recipes::PackFormat>,
+    password: Option<String>,
+    ext: &str,
+) {
+    let tmp = TempDir::new(&recipe.id);
+    let original = stored_zip("a.txt", b"leave-me", "");
+    let source = tmp.join("note.zip");
+    fs::write(&source, &original).unwrap();
+    let source_name = source.file_name().unwrap().to_os_string();
+    let dest = tmp.join("dest");
+    fs::create_dir(&dest).unwrap();
+    let out = run_execute(
+        &tmp,
+        recipe,
+        std::slice::from_ref(&source),
+        &dest,
+        "clip",
+        password,
+        mode,
+        payload,
+        None,
+    )
+    .unwrap_or_else(|err| panic!("{} failed: {err:?}", recipe.id));
+    assert_eq!(
+        fs::read(&source).unwrap(),
+        original,
+        "{} changed source bytes",
+        recipe.id
+    );
+    assert_eq!(
+        source.file_name().unwrap(),
+        source_name.as_os_str(),
+        "{} renamed the source",
+        recipe.id
+    );
+    assert_eq!(out.created.len(), 1, "{}: {:?}", recipe.id, out.created);
+    assert!(out.created[0].starts_with(&dest));
+    assert_ne!(out.created[0], source);
+    let output = fs::read(&out.created[0]).unwrap();
+    if let [crate::recipes::RecipeStage::RandomZipComment { byte_len, .. }] =
+        recipe.stages.as_slice()
+    {
+        let mut expected = original;
+        expected.truncate(expected.len() - 2);
+        expected.extend_from_slice(&byte_len.to_le_bytes());
+        let zip = zip::ZipArchive::new(Cursor::new(&output)).unwrap();
+        assert_eq!(zip.comment().len(), usize::from(*byte_len));
+        expected.extend_from_slice(zip.comment());
+        assert_eq!(output, expected);
+    } else {
+        assert_eq!(output, original);
+    }
+    assert_eq!(
+        out.created[0].extension().and_then(|e| e.to_str()),
+        Some(ext)
+    );
+}
+
+#[test]
+fn remask_empty_carrier_rename_leaves_source() {
+    use crate::pack_verify::StartMode;
+    use crate::recipes::*;
+    let preset = builtin_presets().remove(0);
+    let recipe = Recipe {
+        id: "remask-empty-carrier".into(),
+        stages: vec![
+            RecipeStage::CarrierPrepend {
+                enabled: true,
+                carrier_path: String::new(),
+            },
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::KeepStem,
+                suffix: Some("jpg".into()),
+            },
+        ],
+        ..preset
+    };
+    assert_source_left_alone(
+        &recipe,
+        StartMode::ReMaskOnly,
+        Some(PackFormat::Zip),
+        None,
+        "jpg",
+    );
+}
+
+#[test]
+fn remask_zip_comment_leaves_source() {
+    use crate::pack_verify::StartMode;
+    use crate::recipes::*;
+    let preset = builtin_presets().remove(0);
+    let recipe = Recipe {
+        id: "remask-zip-comment".into(),
+        stages: vec![RecipeStage::RandomZipComment {
+            enabled: true,
+            byte_len: 16,
+        }],
+        ..preset
+    };
+    assert_source_left_alone(
+        &recipe,
+        StartMode::ReMaskOnly,
+        Some(PackFormat::Zip),
+        None,
+        "zip",
+    );
+}
+
+#[test]
+fn rename_only_pipeline_leaves_source() {
+    use crate::pack_verify::StartMode;
+    use crate::recipes::*;
+    let preset = builtin_presets().remove(0);
+    let recipe = Recipe {
+        id: "rename-only".into(),
+        stages: vec![RecipeStage::Rename {
+            enabled: true,
+            pattern: RenamePattern::KeepStem,
+            suffix: Some("jpg".into()),
+        }],
+        ..preset
+    };
+    assert_source_left_alone(&recipe, StartMode::FullPipeline, None, None, "jpg");
+}
+
+#[test]
+fn remask_encrypted_7z_carrier_leaves_source() {
+    use crate::pack_verify::StartMode;
+    use crate::recipes::builtin_presets;
+    let recipe = builtin_presets()
+        .into_iter()
+        .find(|recipe| recipe.id == "encrypted-7z-carrier")
+        .unwrap();
+    let tmp = TempDir::new("encrypted-7z-carrier");
+    let original = stored_zip("a.txt", b"leave-me", "");
+    let source = tmp.join("note.zip");
+    fs::write(&source, &original).unwrap();
+    let source_name = source.file_name().unwrap().to_os_string();
+    let dest = tmp.join("dest");
+    fs::create_dir(&dest).unwrap();
+    // ReMask skips the 7z stage, so verification rejects the unencrypted source.
+    // That error must still leave the caller's file in place.
+    let err = run_execute(
+        &tmp,
+        &recipe,
+        std::slice::from_ref(&source),
+        &dest,
+        "clip",
+        Some("s3cret-pass".into()),
+        StartMode::ReMaskOnly,
+        Some(crate::recipes::PackFormat::SevenZ),
+        None,
+    );
+    assert!(err.is_err(), "{err:?}");
+    assert_eq!(fs::read(&source).unwrap(), original);
+    assert_eq!(source.file_name().unwrap(), source_name.as_os_str());
+    assert!(fs::read_dir(&dest).unwrap().next().is_none());
+}
+
+#[test]
+fn zip64_max_offset_add_does_not_panic() {
+    use crate::detector::probe_file;
+    use crate::grouper::zip_cd_end_matches;
+    let hit = std::panic::catch_unwind(|| {
+        (
+            zip_cd_end_matches(1, 0, u64::MAX, 0, 0),
+            zip_cd_end_matches(u64::MAX, 1, 1, 0, 0),
+            zip_cd_end_matches(0, 0, 1, u64::MAX, 2),
+        )
+    });
+    let (plain, cd_max, anchor_max) = hit.expect("cd_end + archive_offset overflowed");
+    assert!(!plain && !cd_max && !anchor_max);
+    assert!(zip_cd_end_matches(30, 20, 0, 50, 0));
+    assert!(zip_cd_end_matches(40, 10, 15, 65, 0));
+    assert!(zip_cd_end_matches(50, 2, 0, 50, 2));
+
+    let tmp = TempDir::new("zip64-max-off");
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"PK\x03\x04");
+    bytes.extend_from_slice(&[0u8; 28]);
+    let zip64_at = bytes.len() as u64;
+    bytes.extend_from_slice(b"PK\x06\x06");
+    bytes.extend_from_slice(&44u64.to_le_bytes());
+    bytes.extend_from_slice(&45u16.to_le_bytes());
+    bytes.extend_from_slice(&45u16.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&1u64.to_le_bytes());
+    bytes.extend_from_slice(&1u64.to_le_bytes());
+    bytes.extend_from_slice(&1u64.to_le_bytes());
+    bytes.extend_from_slice(&u64::MAX.to_le_bytes());
+    assert_eq!(bytes.len(), zip64_at as usize + 56);
+    bytes.extend_from_slice(b"PK\x06\x07");
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&zip64_at.to_le_bytes());
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(b"PK\x05\x06");
+    bytes.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    bytes.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    bytes.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    bytes.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    bytes.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    bytes.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    let path = tmp.join("max-offset.zip");
+    fs::write(&path, &bytes).unwrap();
+    let settings = EngineSettings::default();
+    let probe = probe_file(&path, &settings).unwrap();
+    assert_eq!(probe.detected_format.as_deref(), Some("zip"));
+    assert!(probe.has_zip_eocd);
+    assert_eq!(probe.eocd_disk_number, 0);
+    assert_eq!(probe.eocd_cd_offset, Some(u64::MAX));
+    let grouped = std::panic::catch_unwind(|| {
+        group_paths_into_jobs(std::slice::from_ref(&path), &settings, 0, None)
+    });
+    assert!(grouped.is_ok(), "cd_end + archive_offset overflowed");
+}
+
+#[cfg(unix)]
+#[test]
+fn second_autosuffix_pack_retargets_parity_sidecar() {
+    use crate::pack_verify::StartMode;
+    use crate::packer::{execute_pack, PackRequest};
+    use crate::recipes::*;
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new("par-suffix");
+    let script = tmp.join("par2");
+    fs::write(
+        &script,
+        "#!/bin/sh\n\
+if [ \"$1\" != \"create\" ]; then\n\
+  printf '%s\\n' 'create [options] <par2 file> [files]'\n\
+  exit 0\n\
+fi\n\
+base=\n\
+for arg in \"$@\"; do\n\
+  case \"$arg\" in\n\
+    *.par2) base=$arg ;;\n\
+  esac\n\
+done\n\
+if [ -z \"$base\" ]; then\n\
+  echo 'no par2 base' >&2\n\
+  exit 1\n\
+fi\n\
+printf 'PAR2' > \"$base\"\n\
+printf 'VOL' > \"${base%.par2}.vol000+01.par2\"\n\
+exit 0\n",
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script, perms).unwrap();
+    let preset = builtin_presets().remove(0);
+    let recipe = Recipe {
+        id: "par-suffix".into(),
+        stages: vec![
+            RecipeStage::Compress {
+                enabled: true,
+                format: PackFormat::Zip,
+                level: CompressionLevel::Store,
+                encrypt_headers: false,
+                exclude_globs: vec![],
+                strip_metadata: true,
+                rar_recovery_pct: None,
+            },
+            RecipeStage::ParityPar2 {
+                enabled: true,
+                redundancy_pct: 5,
+            },
+        ],
+        ..preset
+    };
+    let src = tmp.join("note.txt");
+    fs::write(&src, b"packed").unwrap();
+    let dest = tmp.join("dest");
+    fs::create_dir(&dest).unwrap();
+    let data = tmp.join("data");
+    fs::create_dir(&data).unwrap();
+    let settings = EngineSettings {
+        par2_path: script.display().to_string(),
+        ..EngineSettings::default()
+    };
+    let pack = |stem: &str| {
+        execute_pack(PackRequest {
+            recipe_id: Some(recipe.id.as_str()),
+            recipe: &recipe,
+            sources: std::slice::from_ref(&src),
+            dest_dir: &dest,
+            base_stem: stem,
+            password: None,
+            settings: &settings,
+            data_dir: &data,
+            vault: None,
+            start_mode: StartMode::FullPipeline,
+            payload_format: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        })
+    };
+    pack("clip").unwrap_or_else(|err| panic!("first parity pack failed: {err:?}"));
+    pack("clip").unwrap_or_else(|err| panic!("second parity pack failed: {err:?}"));
+    for name in [
+        "clip.zip",
+        "clip.par2",
+        "clip.vol000+01.par2",
+        "clip (2).zip",
+        "clip (2).par2",
+        "clip (2).vol000+01.par2",
+    ] {
+        assert!(dest.join(name).is_file(), "missing {name}");
+    }
+    assert!(!dest.join("unveil-parity.par2").exists());
+}
+
+#[test]
+fn navigation_allows_only_exact_unveilzip_origins() {
+    assert!(crate::navigation_allowed("unveilzip://localhost/"));
+    assert!(crate::navigation_allowed(
+        "unveilzip://localhost/index.html"
+    ));
+    assert!(crate::navigation_allowed(
+        "http://unveilzip.localhost/styles.css"
+    ));
+    assert!(crate::navigation_allowed("https://unveilzip.localhost/"));
+    assert!(!crate::navigation_allowed("http://unveilzip.evil.com/"));
+    assert!(!crate::navigation_allowed(
+        "https://unveilzip.localhost.evil/"
+    ));
+    assert!(!crate::navigation_allowed("http://example.com/"));
+    assert!(crate::UNVEIL_CSP.contains("default-src 'self' unveilzip:"));
+    assert!(crate::UNVEIL_CSP.contains("connect-src 'none'"));
+    assert!(crate::UNVEIL_CSP.contains("frame-ancestors 'none'"));
+}
+
+#[cfg(unix)]
+#[test]
+fn pack_bridge_locked_vault_and_missing_recipe_write_nothing() {
+    let tmp = TempDir::new("pack_bridge");
+    let data = tmp.join("data");
+    let dest = tmp.join("out");
+    fs::create_dir_all(&dest).unwrap();
+    let src = tmp.join("note.txt");
+    fs::write(&src, b"hello pack").unwrap();
+    {
+        let bridge = AppBridge::new(&data);
+        bridge
+            .dispatch(
+                "set_vault_passphrase",
+                vec![Value::String("lock-me".into()), Value::Bool(false)],
+            )
+            .unwrap();
+    }
+    let bridge = AppBridge::new(&data);
+    assert_eq!(
+        bridge.get_bootstrap_state(false)["vaultLocked"],
+        Value::Bool(true)
+    );
+    bridge
+        .dispatch(
+            "add_pack_sources",
+            vec![Value::Array(vec![Value::String(
+                src.to_string_lossy().into_owned(),
+            )])],
+        )
+        .unwrap();
+
+    let missing = bridge
+        .dispatch(
+            "pack_jobs_async",
+            vec![
+                Value::String(String::new()),
+                Value::String(dest.to_string_lossy().into_owned()),
+                Value::String("clip".into()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(missing["status"], "missing_recipe");
+    let unknown = bridge
+        .dispatch(
+            "pack_jobs_async",
+            vec![
+                Value::String("not-a-real-recipe".into()),
+                Value::String(dest.to_string_lossy().into_owned()),
+                Value::String("clip".into()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(unknown["status"], "missing_recipe");
+    assert_ne!(
+        bridge
+            .dispatch(
+                "pack_jobs_async",
+                vec![
+                    Value::String("".into()),
+                    Value::String(dest.to_string_lossy().into_owned()),
+                    Value::String("clip".into()),
+                ],
+            )
+            .unwrap()["status"],
+        "started",
+        "a missing recipe id fell back to a pack"
+    );
+
+    let store_stage = serde_json::json!({
+        "type": "compress",
+        "enabled": true,
+        "format": "zip",
+        "level": "store",
+        "encrypt_headers": false,
+        "exclude_globs": [],
+        "strip_metadata": false,
+        "rar_recovery_pct": null
+    });
+    let save = |id: &str, policy: serde_json::Value| {
+        bridge
+            .dispatch(
+                "save_recipe",
+                vec![serde_json::json!({
+                    "schema_version": 1,
+                    "id": id,
+                    "name": id,
+                    "builtin": false,
+                    "pinned_slot": null,
+                    "bundle_mode": "single_bundle",
+                    "conflict_policy": "auto_suffix",
+                    "password_policy": policy,
+                    "verify_before_promote": true,
+                    "auto_copy_share_card": false,
+                    "stages": [store_stage.clone()]
+                })],
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        save(
+            "gen-locked",
+            serde_json::json!({"type": "generate_and_save", "length": 16})
+        )["ok"],
+        Value::Bool(true)
+    );
+    assert_eq!(
+        save(
+            "vault-locked",
+            serde_json::json!({"type": "vault_entry", "id": "missing"})
+        )["ok"],
+        Value::Bool(true)
+    );
+    assert_eq!(
+        save(
+            "ask-locked",
+            serde_json::json!({"type": "prompt_each_time"})
+        )["ok"],
+        Value::Bool(true)
+    );
+    let pack_id = |id: &str, password: Option<&str>| {
+        let mut args = vec![
+            Value::String(id.into()),
+            Value::String(dest.to_string_lossy().into_owned()),
+            Value::String("clip".into()),
+        ];
+        if let Some(password) = password {
+            args.push(Value::String(password.into()));
+        }
+        bridge.dispatch("pack_jobs_async", args).unwrap()
+    };
+    assert_eq!(pack_id("gen-locked", None)["status"], "vault_locked");
+    assert_eq!(pack_id("vault-locked", None)["status"], "vault_locked");
+    assert_eq!(pack_id("ask-locked", Some(""))["status"], "password");
+    assert!(
+        dest.read_dir().unwrap().next().is_none(),
+        "locked vault created an output file"
+    );
+
+    let preview_dir = tmp.join("preview-never");
+    let bad = serde_json::json!({
+        "schema_version": 1,
+        "id": "bad-strip",
+        "name": "Bad",
+        "builtin": false,
+        "pinned_slot": null,
+        "bundle_mode": "single_bundle",
+        "conflict_policy": "auto_suffix",
+        "password_policy": {"type": "none"},
+        "verify_before_promote": true,
+        "auto_copy_share_card": false,
+        "stages": [
+            {"type":"compress","enabled":true,"format":"zip","level":"normal","encrypt_headers":false,"exclude_globs":[],"strip_metadata":false,"rar_recovery_pct":null},
+            {"type":"compress","enabled":true,"format":"zip","level":"maximum","encrypt_headers":false,"exclude_globs":[],"strip_metadata":false,"rar_recovery_pct":null},
+            {"type":"strip_pk","enabled":true},
+            {"type":"split","enabled":true,"mode":{"mode":"raw_bytes","bytes":65536}}
+        ]
+    });
+    let preview = bridge
+        .dispatch(
+            "preview_pack",
+            vec![
+                bad,
+                Value::String(preview_dir.to_string_lossy().into_owned()),
+                Value::String("clip".into()),
+            ],
+        )
+        .unwrap();
+    let diags = preview["diagnostics"].as_array().expect("diagnostics");
+    assert!(
+        diags
+            .iter()
+            .any(|d| d["code"] == "pack.stripPkSplit" && d["severity"] == "error"),
+        "{diags:?}"
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d["code"] == "pack.outerNotStore" && d["quickFix"] == "set_level_store"),
+        "{diags:?}"
+    );
+    assert!(diags.iter().all(|d| d.get("quickFix").is_some()));
+    assert!(!preview_dir.exists(), "preview_pack created a directory");
+    assert!(dest.read_dir().unwrap().next().is_none());
+    fn has_stage(dir: &Path) -> bool {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return false;
+        };
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if name.starts_with(".unveilzip_stage_pack_") {
+                return true;
+            }
+            if ent.path().is_dir() && has_stage(&ent.path()) {
+                return true;
+            }
+        }
+        false
+    }
+    assert!(!has_stage(&tmp.path), "a pack stage directory was created");
+
+    fn wait_pack(bridge: &AppBridge) {
+        let start = std::time::Instant::now();
+        while bridge.get_bootstrap_state(false)["packBusy"] == Value::Bool(true) {
+            if start.elapsed().as_secs() > 20 {
+                panic!("pack did not finish");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    assert_eq!(pack_id("standard-zip", None)["status"], "started");
+    wait_pack(&bridge);
+    assert!(
+        dest.read_dir()
+            .unwrap()
+            .flatten()
+            .any(|ent| { ent.path().extension().and_then(|ext| ext.to_str()) == Some("zip") }),
+        "a recipe with no password did not pack while the vault was locked"
+    );
+    assert_eq!(
+        pack_id("ask-locked", Some("correct horse"))["status"],
+        "started"
+    );
+    wait_pack(&bridge);
+}
+
+#[test]
+fn pack_history_records_sources_and_overwrote_only_when_replaced() {
+    let tmp = TempDir::new("pack_hist");
+    let data = tmp.join("data");
+    let dest = tmp.join("out");
+    fs::create_dir_all(&dest).unwrap();
+    let src = tmp.join("note.txt");
+    fs::write(&src, b"hello pack").unwrap();
+    let bridge = AppBridge::new(&data);
+    let saved = bridge
+        .dispatch(
+            "save_recipe",
+            vec![serde_json::json!({
+                "schema_version": 1,
+                "id": "recycle-zip",
+                "name": "Recycle",
+                "builtin": false,
+                "pinned_slot": null,
+                "bundle_mode": "single_bundle",
+                "conflict_policy": "recycle_and_replace",
+                "password_policy": {"type": "none"},
+                "verify_before_promote": true,
+                "auto_copy_share_card": true,
+                "stages": [{
+                    "type": "compress",
+                    "enabled": true,
+                    "format": "zip",
+                    "level": "store",
+                    "encrypt_headers": false,
+                    "exclude_globs": [],
+                    "strip_metadata": false,
+                    "rar_recovery_pct": null
+                }]
+            })],
+        )
+        .unwrap();
+    assert_eq!(saved["ok"], Value::Bool(true));
+    bridge
+        .dispatch(
+            "add_pack_sources",
+            vec![Value::Array(vec![Value::String(
+                src.to_string_lossy().into_owned(),
+            )])],
+        )
+        .unwrap();
+    let started = bridge
+        .dispatch(
+            "pack_jobs_async",
+            vec![
+                Value::String("recycle-zip".into()),
+                Value::String(dest.to_string_lossy().into_owned()),
+                Value::String("clip".into()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(started["status"], "started");
+    bridge.dispatch("clear_pack_sources", vec![]).unwrap();
+    let start = std::time::Instant::now();
+    while bridge.get_bootstrap_state(false)["packBusy"] == Value::Bool(true) {
+        if start.elapsed().as_secs() > 20 {
+            panic!("pack did not finish");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let st = bridge.get_bootstrap_state(false);
+    let rec = &st["history"][0];
+    assert_eq!(rec["overwrote_existing"], Value::Bool(false));
+    assert_eq!(
+        rec["source_paths"][0].as_str().unwrap(),
+        src.to_string_lossy().as_ref()
+    );
+    assert_eq!(rec["recipe_id"], "recycle-zip");
+}
+
+#[test]
+fn auto_drop_groups_raw_split_and_keeps_one_mixed_batch() {
+    let tmp = TempDir::new("auto_drop");
+    let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+    let mut body = vec![0u8; 9000];
+    rng.fill_bytes(&mut body);
+    let zip_bytes = make_zip_bytes(&[("a.txt", &body)], None, true);
+    let q = zip_bytes.len() / 4;
+    let dir = tmp.join("parts");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("zebra_vid.mp4"), &zip_bytes[..q]).unwrap();
+    fs::write(dir.join("mango_pic.jpg"), &zip_bytes[q..2 * q]).unwrap();
+    fs::write(dir.join("alpha_doc.png"), &zip_bytes[2 * q..3 * q]).unwrap();
+    fs::write(dir.join("omega_log.dat"), &zip_bytes[3 * q..]).unwrap();
+
+    let bridge = AppBridge::new(&tmp.join("data"));
+    bridge.route_drop(std::slice::from_ref(&dir), false);
+    let st = bridge.get_bootstrap_state(false);
+    assert!(st["pendingMixedDrop"].is_null());
+    assert!(st["packSources"].as_array().unwrap().is_empty());
+    assert_eq!(st["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(st["jobs"][0]["kind"], "raw_split");
+
+    bridge.dispatch("clear_queue", vec![]).unwrap();
+    let zip = tmp.join("notes.zip");
+    fs::write(&zip, make_zip_bytes(&[("a.txt", b"hello")], None, true)).unwrap();
+    let plain = tmp.join("notes.txt");
+    fs::write(&plain, b"plain").unwrap();
+    bridge.route_drop(&[zip, plain], false);
+    let st = bridge.get_bootstrap_state(false);
+    assert!(st["jobs"].as_array().unwrap().is_empty());
+    assert!(st["packSources"].as_array().unwrap().is_empty());
+    assert_eq!(st["pendingMixedDrop"]["count"], 2);
+    assert_eq!(st["pendingMixedDrop"]["paths"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn pack_folder_includes_nested_files_and_skips_symlink_dirs() {
+    use crate::pack_verify::StartMode;
+    use crate::recipes::*;
+    let tmp = TempDir::new("pack_dir");
+    let photos = tmp.join("photos");
+    fs::create_dir_all(photos.join("nested")).unwrap();
+    let payload = b"folder-file-payload-unveil";
+    fs::write(photos.join("nested").join("note.txt"), payload).unwrap();
+    let outside = tmp.join("outside");
+    fs::create_dir(&outside).unwrap();
+    let secret = b"symlink-secret-payload-unveil";
+    fs::write(outside.join("secret.txt"), secret).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, photos.join("linked")).unwrap();
+    }
+    let preset = builtin_presets().remove(0);
+    let zip_recipe = Recipe {
+        id: "folder-zip".into(),
+        stages: vec![RecipeStage::Compress {
+            enabled: true,
+            format: PackFormat::Zip,
+            level: CompressionLevel::Store,
+            encrypt_headers: false,
+            exclude_globs: vec![],
+            strip_metadata: true,
+            rar_recovery_pct: None,
+        }],
+        ..preset.clone()
+    };
+    let seven_recipe = Recipe {
+        id: "folder-7z".into(),
+        stages: vec![RecipeStage::Compress {
+            enabled: true,
+            format: PackFormat::SevenZ,
+            level: CompressionLevel::Store,
+            encrypt_headers: false,
+            exclude_globs: vec![],
+            strip_metadata: true,
+            rar_recovery_pct: None,
+        }],
+        ..preset
+    };
+    let dest = tmp.join("dest");
+    fs::create_dir(&dest).unwrap();
+    let zip_out = run_execute(
+        &tmp,
+        &zip_recipe,
+        std::slice::from_ref(&photos),
+        &dest,
+        "photos",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .unwrap_or_else(|err| panic!("folder zip failed: {err:?}"));
+    let file = fs::File::open(&zip_out.created[0]).unwrap();
+    let mut archive = zip::ZipArchive::new(file).unwrap();
+    let mut found = false;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().map(|n| n.into_owned()).unwrap_or_default();
+        let mut buf = Vec::new();
+        entry.read_to_end(&mut buf).unwrap();
+        assert!(
+            !buf.windows(secret.len()).any(|w| w == secret),
+            "zip followed a symlink directory into {name}"
+        );
+        if name.ends_with("note.txt") && buf == payload {
+            found = true;
+        }
+    }
+    assert!(found, "folder zip did not contain the nested file");
+
+    let seven_dest = tmp.join("seven");
+    fs::create_dir(&seven_dest).unwrap();
+    let seven_out = run_execute(
+        &tmp,
+        &seven_recipe,
+        std::slice::from_ref(&photos),
+        &seven_dest,
+        "photos",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .unwrap_or_else(|err| panic!("folder 7z failed: {err:?}"));
+    let packed = fs::read(&seven_out.created[0]).unwrap();
+    assert!(
+        packed.windows(payload.len()).any(|w| w == payload),
+        "7z archive omitted the file inside the folder"
+    );
+    assert!(
+        !packed.windows(secret.len()).any(|w| w == secret),
+        "7z archive followed a symlink directory"
+    );
+
+    #[cfg(unix)]
+    {
+        let link = tmp.join("linkdir");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let link_dest = tmp.join("link-dest");
+        fs::create_dir(&link_dest).unwrap();
+        let link_pack = run_execute(
+            &tmp,
+            &zip_recipe,
+            std::slice::from_ref(&link),
+            &link_dest,
+            "linked",
+            None,
+            StartMode::FullPipeline,
+            None,
+            None,
+        );
+        if let Ok(out) = link_pack {
+            for path in out.created {
+                let bytes = fs::read(&path).unwrap_or_default();
+                assert!(
+                    !bytes.windows(secret.len()).any(|w| w == secret),
+                    "packing a symlink directory followed it"
+                );
+            }
+        }
+        assert_eq!(fs::read(outside.join("secret.txt")).unwrap(), secret);
+    }
+
+    let bridge = AppBridge::new(&tmp.join("drop-data"));
+    bridge.route_drop(std::slice::from_ref(&photos), false);
+    let st = bridge.get_bootstrap_state(false);
+    assert!(st["jobs"].as_array().unwrap().is_empty());
+    assert_eq!(st["packSources"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        st["packSources"][0]["path"].as_str().unwrap(),
+        photos.to_string_lossy().as_ref()
+    );
+}
+
+fn wait_pack_idle(bridge: &AppBridge) {
+    let start = Instant::now();
+    while bridge.get_bootstrap_state(false)["packBusy"] == Value::Bool(true) {
+        if start.elapsed().as_secs() > 20 {
+            panic!("pack did not finish");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn pack_in_time(
+    recipe: crate::recipes::Recipe,
+    sources: Vec<PathBuf>,
+    dest: PathBuf,
+    stem: &str,
+    password: Option<String>,
+    settings: EngineSettings,
+    data_dir: PathBuf,
+) -> Result<crate::packer::PackOutcome, String> {
+    use crate::pack_verify::StartMode;
+    use crate::packer::{execute_pack, PackRequest};
+    let _ = fs::create_dir_all(&data_dir);
+    let stem = stem.to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let id = recipe.id.clone();
+        let result = execute_pack(PackRequest {
+            recipe_id: Some(id.as_str()),
+            recipe: &recipe,
+            sources: &sources,
+            dest_dir: &dest,
+            base_stem: &stem,
+            password,
+            settings: &settings,
+            data_dir: &data_dir,
+            vault: None,
+            start_mode: StartMode::FullPipeline,
+            payload_format: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        let _ = tx.send(result.map_err(|err| format!("{err:?}")));
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(20)) {
+        Ok(result) => result,
+        Err(_) => Err("pack did not finish".to_string()),
+    }
+}
+
+struct FolderTree {
+    photos: PathBuf,
+    payload: Vec<u8>,
+    secret: Vec<u8>,
+    user_part: Vec<u8>,
+}
+
+fn make_folder_tree(root: &Path) -> FolderTree {
+    let photos = root.join("photos");
+    fs::create_dir_all(photos.join("nested")).unwrap();
+    let payload = b"nested-folder-payload-unveil".to_vec();
+    let user_part = b"caller-part-0000-not-the-stage".to_vec();
+    let secret = b"symlink-secret-must-stay-out".to_vec();
+    fs::write(photos.join("nested").join("note.txt"), &payload).unwrap();
+    fs::write(photos.join("part_0000"), &user_part).unwrap();
+    let outside = root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("secret.txt"), &secret).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, photos.join("linked")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), photos.join("alias.txt")).unwrap();
+    }
+    FolderTree {
+        photos,
+        payload,
+        secret,
+        user_part,
+    }
+}
+
+fn assert_zip_keeps_caller_files(path: &Path, tree: &FolderTree) {
+    let file = fs::File::open(path).unwrap();
+    let mut archive = zip::ZipArchive::new(file).unwrap();
+    let mut saw_note = false;
+    let mut saw_part = false;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().map(|n| n.into_owned()).unwrap_or_default();
+        assert!(
+            !name.contains(".unveilzip_stage_pack_"),
+            "live stage packed as {name}"
+        );
+        let mut buf = Vec::new();
+        entry.read_to_end(&mut buf).unwrap();
+        assert!(
+            !buf.windows(tree.secret.len()).any(|w| w == tree.secret),
+            "symlink target packed in {name}"
+        );
+        if name.ends_with("note.txt") && buf == tree.payload {
+            saw_note = true;
+        }
+        if name.ends_with("part_0000") && buf == tree.user_part {
+            saw_part = true;
+        }
+    }
+    assert!(saw_note, "nested file missing from {}", path.display());
+    assert!(
+        saw_part,
+        "caller file named part_0000 was excluded with the stage"
+    );
+}
+
+fn assert_no_stage_left(root: &Path) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let name = ent.file_name();
+            let name = name.to_string_lossy();
+            assert!(
+                !name.starts_with(".unveilzip_stage_pack_"),
+                "stage left at {}",
+                ent.path().display()
+            );
+            let path = ent.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            stack.push(path);
+        }
+    }
+}
+
+fn zip_store_recipe(id: &str) -> crate::recipes::Recipe {
+    use crate::recipes::*;
+    let preset = builtin_presets().remove(0);
+    Recipe {
+        id: id.into(),
+        stages: vec![RecipeStage::Compress {
+            enabled: true,
+            format: PackFormat::Zip,
+            level: CompressionLevel::Store,
+            encrypt_headers: false,
+            exclude_globs: vec![],
+            strip_metadata: true,
+            rar_recovery_pct: None,
+        }],
+        ..preset
+    }
+}
+
+fn assert_tree_unchanged(tree: &FolderTree) {
+    assert_eq!(
+        fs::read(tree.photos.join("nested").join("note.txt")).unwrap(),
+        tree.payload
+    );
+    assert_eq!(
+        fs::read(tree.photos.join("part_0000")).unwrap(),
+        tree.user_part
+    );
+    assert_eq!(
+        fs::read(
+            tree.photos
+                .parent()
+                .unwrap()
+                .join("outside")
+                .join("secret.txt")
+        )
+        .unwrap(),
+        tree.secret
+    );
+}
+
+#[test]
+fn default_empty_dest_packs_folder_beside_source() {
+    let tmp = TempDir::new("pack_default_dest");
+    let tree = make_folder_tree(&tmp.path);
+    let bridge = AppBridge::new(&tmp.join("data"));
+    bridge
+        .dispatch(
+            "add_pack_sources",
+            vec![Value::Array(vec![Value::String(
+                tree.photos.to_string_lossy().into_owned(),
+            )])],
+        )
+        .unwrap();
+    let started = bridge
+        .dispatch(
+            "pack_jobs_async",
+            vec![
+                Value::String("standard-zip".into()),
+                Value::String(String::new()),
+                Value::String("album".into()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(started["status"], "started");
+    wait_pack_idle(&bridge);
+    let st = bridge.get_bootstrap_state(false);
+    let created = st["history"][0]["created_paths"][0]
+        .as_str()
+        .unwrap_or_else(|| panic!("default zip pack produced nothing: {}", st["history"]));
+    let created_path = PathBuf::from(created);
+    assert_eq!(
+        created_path.parent().unwrap(),
+        tree.photos.parent().unwrap(),
+        "empty destination packed the folder inside itself"
+    );
+    assert!(
+        !created_path.starts_with(&tree.photos),
+        "archive landed inside the source: {}",
+        created_path.display()
+    );
+    assert_zip_keeps_caller_files(&created_path, &tree);
+    assert_tree_unchanged(&tree);
+    assert_no_stage_left(&tree.photos);
+
+    let encrypted = bridge
+        .dispatch(
+            "pack_jobs_async",
+            vec![
+                Value::String("encrypted-7z-carrier".into()),
+                Value::String(String::new()),
+                Value::String("sealed".into()),
+                Value::String("s3cret-pass".into()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(encrypted["status"], "started", "{encrypted}");
+    wait_pack_idle(&bridge);
+    let st = bridge.get_bootstrap_state(false);
+    let created = st["history"][0]["created_paths"][0]
+        .as_str()
+        .unwrap_or_else(|| panic!("encrypted pack produced nothing: {}", st["history"]));
+    let created_path = PathBuf::from(created);
+    assert!(
+        !created_path.starts_with(&tree.photos),
+        "encrypted archive landed inside the source: {}",
+        created_path.display()
+    );
+    let names = seven_member_names(&created_path, "s3cret-pass", 0);
+    assert!(
+        names.iter().any(|name| name.ends_with("note.txt")),
+        "encrypted archive dropped the nested file: {names:?}"
+    );
+    assert!(
+        names
+            .iter()
+            .all(|name| !name.contains(".unveilzip_stage_pack_")),
+        "encrypted archive packed the live stage: {names:?}"
+    );
+    assert_tree_unchanged(&tree);
+    assert_no_stage_left(&tree.photos);
+
+    bridge.dispatch("clear_pack_sources", vec![]).unwrap();
+    let loose = tmp.join("loose.txt");
+    fs::write(&loose, b"loose-file").unwrap();
+    bridge
+        .dispatch(
+            "add_pack_sources",
+            vec![Value::Array(vec![Value::String(
+                loose.to_string_lossy().into_owned(),
+            )])],
+        )
+        .unwrap();
+    let file_pack = bridge
+        .dispatch(
+            "pack_jobs_async",
+            vec![
+                Value::String("standard-zip".into()),
+                Value::String(String::new()),
+                Value::String("loose".into()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(file_pack["status"], "started");
+    wait_pack_idle(&bridge);
+    let st = bridge.get_bootstrap_state(false);
+    let created = PathBuf::from(
+        st["history"][0]["created_paths"][0]
+            .as_str()
+            .expect("file pack produced nothing"),
+    );
+    assert_eq!(created.parent().unwrap(), loose.parent().unwrap());
+    assert_ne!(created, loose);
+    assert_eq!(fs::read(&loose).unwrap(), b"loose-file");
+}
+
+#[test]
+fn dest_inside_source_skips_live_stage_and_finishes() {
+    use crate::recipes::*;
+    let tmp = TempDir::new("pack_dest_inside");
+    let tree = make_folder_tree(&tmp.path);
+    let carrier = tmp.join("cover.png");
+    fs::write(&carrier, png_carrier(4096)).unwrap();
+    let settings = EngineSettings::default();
+    let data = tmp.join("data");
+
+    let direct = pack_in_time(
+        zip_store_recipe("inside-zip"),
+        vec![tree.photos.clone()],
+        tree.photos.clone(),
+        "plain",
+        None,
+        settings.clone(),
+        data.clone(),
+    )
+    .expect("directory dest equal to the source did not finish");
+    assert!(direct.created[0].starts_with(&tree.photos));
+    assert_zip_keeps_caller_files(&direct.created[0], &tree);
+    assert_tree_unchanged(&tree);
+    assert_no_stage_left(&tree.photos);
+
+    let carrier_zip = Recipe {
+        id: "carrier-zip".into(),
+        stages: vec![
+            RecipeStage::Compress {
+                enabled: true,
+                format: PackFormat::Zip,
+                level: CompressionLevel::Store,
+                encrypt_headers: false,
+                exclude_globs: vec![],
+                strip_metadata: true,
+                rar_recovery_pct: None,
+            },
+            RecipeStage::CarrierPrepend {
+                enabled: true,
+                carrier_path: carrier.to_string_lossy().into_owned(),
+            },
+        ],
+        ..builtin_presets().remove(0)
+    };
+    let nested_dest = tree.photos.join("out");
+    fs::create_dir(&nested_dest).unwrap();
+    let nested = pack_in_time(
+        carrier_zip,
+        vec![tree.photos.clone()],
+        nested_dest.clone(),
+        "wrapped",
+        None,
+        settings.clone(),
+        data.clone(),
+    )
+    .expect("carrier pack into a folder inside the source did not finish");
+    assert!(nested.created[0].starts_with(&nested_dest));
+    assert_zip_keeps_caller_files(&nested.created[0], &tree);
+    assert_tree_unchanged(&tree);
+    assert_no_stage_left(&tree.photos);
+
+    let mut sealed = builtin_presets()
+        .into_iter()
+        .find(|recipe| recipe.id == "encrypted-7z-carrier")
+        .unwrap();
+    match sealed.stages.get_mut(1) {
+        Some(RecipeStage::CarrierPrepend { carrier_path, .. }) => {
+            *carrier_path = carrier.to_string_lossy().into_owned();
+        }
+        other => panic!("encrypted-7z-carrier layout changed: {other:?}"),
+    }
+    let carrier_len = fs::metadata(&carrier).unwrap().len() as usize;
+    let sealed_out = pack_in_time(
+        sealed,
+        vec![tree.photos.clone()],
+        tree.photos.clone(),
+        "sealed",
+        Some("s3cret-pass".into()),
+        settings,
+        data,
+    )
+    .expect("encrypted-7z-carrier with dest equal to the source did not finish");
+    let names = seven_member_names(&sealed_out.created[0], "s3cret-pass", carrier_len);
+    assert!(
+        names.iter().any(|name| name.ends_with("note.txt")),
+        "carrier 7z dropped the nested file: {names:?}"
+    );
+    assert!(
+        names
+            .iter()
+            .any(|name| name.ends_with("part_0000") && !name.contains(".unveilzip_stage_pack_")),
+        "caller part_0000 missing: {names:?}"
+    );
+    assert!(
+        names
+            .iter()
+            .all(|name| !name.contains(".unveilzip_stage_pack_")),
+        "carrier 7z packed the live stage: {names:?}"
+    );
+    assert_tree_unchanged(&tree);
+    assert_no_stage_left(&tree.photos);
+
+    let empty = tmp.join("empty");
+    fs::create_dir(&empty).unwrap();
+    let empty_out = pack_in_time(
+        zip_store_recipe("empty-zip"),
+        vec![empty.clone()],
+        empty.clone(),
+        "empty",
+        None,
+        EngineSettings::default(),
+        tmp.join("empty-data"),
+    );
+    match empty_out {
+        Ok(out) => {
+            let file = fs::File::open(&out.created[0]).unwrap();
+            let mut archive = zip::ZipArchive::new(file).unwrap();
+            for i in 0..archive.len() {
+                let name = archive
+                    .by_index(i)
+                    .unwrap()
+                    .name()
+                    .map(|n| n.into_owned())
+                    .unwrap_or_default();
+                assert!(
+                    !name.contains(".unveilzip_stage_pack_"),
+                    "empty folder packed the stage lock as {name}"
+                );
+            }
+        }
+        Err(msg) => {
+            assert!(
+                !msg.contains("refusing an empty archive"),
+                "stage lock counted as a caller file: {msg}"
+            );
+            assert!(!msg.contains("did not finish"), "{msg}");
+        }
+    }
+}
+
+fn seven_member_names(path: &Path, password: &str, skip: usize) -> Vec<String> {
+    use sevenz_turbo::{Archive, Password};
+    use std::io::Cursor;
+    let bytes = fs::read(path).unwrap();
+    assert!(
+        bytes.len() > skip,
+        "archive shorter than the carrier: {}",
+        bytes.len()
+    );
+    let mut cur = Cursor::new(&bytes[skip..]);
+    let archive = Archive::read(&mut cur, &Password::from(password))
+        .unwrap_or_else(|err| panic!("could not read 7z members from {}: {err}", path.display()));
+    archive
+        .files
+        .iter()
+        .map(|entry| entry.name().to_string())
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn rar_list_skips_symlinks_and_live_stage() {
+    use crate::recipes::*;
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new("pack_rar_stage");
+    let script = tmp.join("rar");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+out=
+list=
+prev=
+for arg in "$@"; do
+  case "$arg" in
+    @*) list=${arg#@} ;;
+  esac
+  case "$prev" in
+    --) out=$arg ;;
+  esac
+  prev=$arg
+done
+exec python3 - "$list" "$out" <<'PY'
+import os, sys, zipfile
+list_path, out_path = sys.argv[1], sys.argv[2]
+if not list_path or not out_path:
+    sys.stderr.write("rar fixture missing list or archive\n")
+    sys.exit(1)
+data = open(list_path, "rb").read()
+if data.startswith(b"\xff\xfe"):
+    data = data[2:]
+text = data.decode("utf-16-le")
+paths = [line for line in text.split("\n") if line]
+if not paths:
+    sys.stderr.write("rar fixture got no files\n")
+    sys.exit(1)
+with zipfile.ZipFile(out_path, "w") as zf:
+    for path in paths:
+        norm = path.replace("\\", "/")
+        base = norm.rsplit("/", 1)[-1]
+        if ".unveilzip_stage_pack_" in norm or base.startswith(".unveilzip_stage_pack_"):
+            sys.stderr.write("stage path in rar list: %s\n" % path)
+            sys.exit(2)
+        if os.path.islink(path):
+            sys.stderr.write("symlink in rar list: %s\n" % path)
+            sys.exit(3)
+        if os.path.isdir(path):
+            sys.stderr.write("directory in rar list: %s\n" % path)
+            sys.exit(4)
+        zf.write(path, arcname=base)
+PY
+"#,
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script, perms).unwrap();
+
+    let tree = make_folder_tree(&tmp.path);
+    let preset = builtin_presets().remove(0);
+    let recipe = Recipe {
+        id: "folder-rar".into(),
+        stages: vec![RecipeStage::Compress {
+            enabled: true,
+            format: PackFormat::Rar,
+            level: CompressionLevel::Store,
+            encrypt_headers: false,
+            exclude_globs: vec![],
+            strip_metadata: true,
+            rar_recovery_pct: None,
+        }],
+        ..preset
+    };
+    let settings = EngineSettings {
+        rar_path: script.display().to_string(),
+        ..EngineSettings::default()
+    };
+    let out = pack_in_time(
+        recipe,
+        vec![tree.photos.clone()],
+        tree.photos.clone(),
+        "album",
+        None,
+        settings,
+        tmp.join("data"),
+    )
+    .expect("rar folder pack did not finish");
+    assert_zip_keeps_caller_files(&out.created[0], &tree);
+    assert_tree_unchanged(&tree);
+    assert_no_stage_left(&tree.photos);
+}
+
+#[test]
+fn auto_drop_walks_nested_files_without_symlinks_or_stage() {
+    let tmp = TempDir::new("drop_nested");
+    let mut rng = rand::rngs::StdRng::seed_from_u64(11);
+    let mut body = vec![0u8; 9000];
+    rng.fill_bytes(&mut body);
+    let zip_bytes = make_zip_bytes(&[("a.txt", &body)], None, true);
+    let q = zip_bytes.len() / 4;
+    let deep = tmp.join("parts").join("deep");
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(deep.join("zebra_vid.mp4"), &zip_bytes[..q]).unwrap();
+    fs::write(deep.join("mango_pic.jpg"), &zip_bytes[q..2 * q]).unwrap();
+    fs::write(deep.join("alpha_doc.png"), &zip_bytes[2 * q..3 * q]).unwrap();
+    fs::write(deep.join("omega_log.dat"), &zip_bytes[3 * q..]).unwrap();
+    fs::write(deep.join(".unveilzip_stage_pack_old.lock"), b"lock").unwrap();
+    #[cfg(unix)]
+    {
+        let outside = tmp.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), b"not-a-part").unwrap();
+        std::os::unix::fs::symlink(&outside, deep.join("linked")).unwrap();
+    }
+    let bridge = AppBridge::new(&tmp.join("split-data"));
+    bridge.route_drop(&[tmp.join("parts")], false);
+    let st = bridge.get_bootstrap_state(false);
+    assert!(
+        st["pendingMixedDrop"].is_null(),
+        "{}",
+        st["pendingMixedDrop"]
+    );
+    assert!(st["packSources"].as_array().unwrap().is_empty());
+    assert_eq!(st["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(st["jobs"][0]["kind"], "raw_split");
+
+    let zip = tmp.join("notes.zip");
+    fs::write(&zip, make_zip_bytes(&[("a.txt", b"hello")], None, true)).unwrap();
+    let folder = tmp.join("folder");
+    fs::create_dir_all(folder.join("sub")).unwrap();
+    fs::write(folder.join("sub").join("plain.txt"), b"plain").unwrap();
+    let mixed = AppBridge::new(&tmp.join("mix-data"));
+    mixed.route_drop(&[zip.clone(), folder], false);
+    let st = mixed.get_bootstrap_state(false);
+    assert!(st["jobs"].as_array().unwrap().is_empty());
+    assert!(st["packSources"].as_array().unwrap().is_empty());
+    assert_eq!(st["pendingMixedDrop"]["count"], 2);
+    assert_eq!(st["pendingMixedDrop"]["paths"].as_array().unwrap().len(), 2);
+
+    let stage_only = tmp.join("staged");
+    fs::create_dir_all(stage_only.join(".unveilzip_stage_pack_old")).unwrap();
+    fs::write(
+        stage_only
+            .join(".unveilzip_stage_pack_old")
+            .join("plain.txt"),
+        b"hidden",
+    )
+    .unwrap();
+    let unveil = AppBridge::new(&tmp.join("stage-data"));
+    unveil.route_drop(&[zip, stage_only], false);
+    let st = unveil.get_bootstrap_state(false);
+    assert!(
+        st["pendingMixedDrop"].is_null(),
+        "{}",
+        st["pendingMixedDrop"]
+    );
+    assert!(st["packSources"].as_array().unwrap().is_empty());
+    assert_eq!(st["jobs"].as_array().unwrap().len(), 1);
+
+    #[cfg(unix)]
+    {
+        let link_dir = tmp.join("links");
+        fs::create_dir(&link_dir).unwrap();
+        std::os::unix::fs::symlink(
+            tmp.join("folder").join("sub").join("plain.txt"),
+            link_dir.join("plain.txt"),
+        )
+        .unwrap();
+        let linked = AppBridge::new(&tmp.join("link-data"));
+        let archive = tmp.join("other.zip");
+        fs::write(&archive, make_zip_bytes(&[("a.txt", b"hello")], None, true)).unwrap();
+        linked.route_drop(&[archive, link_dir], false);
+        let st = linked.get_bootstrap_state(false);
+        assert!(
+            st["pendingMixedDrop"].is_null(),
+            "symlink was followed: {}",
+            st["pendingMixedDrop"]
+        );
+        assert_eq!(st["jobs"].as_array().unwrap().len(), 1);
+    }
+}
+
+fn store_stage(format: crate::recipes::PackFormat) -> crate::recipes::RecipeStage {
+    use crate::recipes::*;
+    RecipeStage::Compress {
+        enabled: true,
+        format,
+        level: CompressionLevel::Store,
+        encrypt_headers: false,
+        exclude_globs: vec![],
+        strip_metadata: true,
+        rar_recovery_pct: None,
+    }
+}
+
+fn recipe_stages(id: &str, stages: Vec<crate::recipes::RecipeStage>) -> crate::recipes::Recipe {
+    use crate::recipes::*;
+    let preset = builtin_presets().remove(0);
+    Recipe {
+        id: id.into(),
+        stages,
+        ..preset
+    }
+}
+
+fn write_nested_note(root: &Path) -> (PathBuf, PathBuf, Vec<u8>) {
+    let folder = root.join("photos");
+    let note = folder.join("nested").join("note.txt");
+    fs::create_dir_all(note.parent().unwrap()).unwrap();
+    let payload = b"nested-second-layer-payload".to_vec();
+    fs::write(&note, &payload).unwrap();
+    (folder, note, payload)
+}
+
+fn assert_promoted_holds(path: &Path, payload: &[u8]) {
+    let bytes = fs::read(path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+    assert!(
+        bytes.len() > 22,
+        "empty archive ({} bytes) at {}",
+        bytes.len(),
+        path.display()
+    );
+    let file = fs::File::open(path).unwrap();
+    if let Ok(mut archive) = zip::ZipArchive::new(file) {
+        assert!(
+            !archive.is_empty(),
+            "zip at {} has no members",
+            path.display()
+        );
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf).unwrap();
+            if buf == payload || buf.windows(payload.len()).any(|w| w == payload) {
+                return;
+            }
+            if let Ok(mut inner) = zip::ZipArchive::new(Cursor::new(buf)) {
+                for j in 0..inner.len() {
+                    let mut nested = inner.by_index(j).unwrap();
+                    let mut inner_buf = Vec::new();
+                    nested.read_to_end(&mut inner_buf).unwrap();
+                    if inner_buf == payload {
+                        return;
+                    }
+                }
+            }
+        }
+        panic!("zip at {} dropped the nested file", path.display());
+    }
+    assert!(
+        bytes.windows(payload.len()).any(|w| w == payload),
+        "archive at {} dropped the nested file",
+        path.display()
+    );
+}
+
+fn queued_part_paths(st: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for job in st["jobs"].as_array().unwrap() {
+        for part in job["parts"].as_array().unwrap() {
+            if let Some(path) = part["path"].as_str() {
+                out.push(path.to_string());
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn second_layer_zip_and_7z_keep_nested_file() {
+    use crate::recipes::PackFormat;
+    let tmp = TempDir::new("two_layer");
+    let (folder, note, payload) = write_nested_note(&tmp.path);
+    let settings = EngineSettings::default();
+    let data = tmp.join("data");
+
+    let zip_dest = tmp.join("zip-out");
+    fs::create_dir(&zip_dest).unwrap();
+    let zip_out = pack_in_time(
+        recipe_stages(
+            "zip-zip",
+            vec![store_stage(PackFormat::Zip), store_stage(PackFormat::Zip)],
+        ),
+        vec![folder.clone()],
+        zip_dest,
+        "album",
+        None,
+        settings.clone(),
+        data.clone(),
+    )
+    .expect("zip then zip dropped the previous layer");
+    assert_promoted_holds(&zip_out.created[0], &payload);
+    assert_eq!(fs::read(&note).unwrap(), payload);
+
+    let seven_dest = tmp.join("seven-out");
+    fs::create_dir(&seven_dest).unwrap();
+    let seven_out = pack_in_time(
+        recipe_stages(
+            "zip-7z",
+            vec![
+                store_stage(PackFormat::Zip),
+                store_stage(PackFormat::SevenZ),
+            ],
+        ),
+        vec![folder],
+        seven_dest,
+        "album",
+        None,
+        settings,
+        data,
+    )
+    .expect("zip then 7z dropped the previous layer");
+    assert_promoted_holds(&seven_out.created[0], &payload);
+    assert_eq!(fs::read(&note).unwrap(), payload);
+}
+
+#[test]
+fn rename_then_compress_keeps_renamed_bytes() {
+    use crate::recipes::*;
+    let tmp = TempDir::new("rename_layer");
+    let src = tmp.join("note.txt");
+    let payload = b"renamed-layer-bytes-unveil".to_vec();
+    fs::write(&src, &payload).unwrap();
+    let dest = tmp.join("out");
+    fs::create_dir(&dest).unwrap();
+    let recipe = recipe_stages(
+        "rename-zip",
+        vec![
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::KeepStem,
+                suffix: Some("dat".into()),
+            },
+            store_stage(PackFormat::Zip),
+        ],
+    );
+    let out = pack_in_time(
+        recipe,
+        vec![src.clone()],
+        dest,
+        "clip",
+        None,
+        EngineSettings::default(),
+        tmp.join("data"),
+    )
+    .expect("rename then zip dropped the renamed file");
+    let file = fs::File::open(&out.created[0]).unwrap();
+    let mut archive = zip::ZipArchive::new(file).unwrap();
+    assert!(
+        !archive.is_empty(),
+        "rename then zip promoted an empty archive"
+    );
+    let mut found = false;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().map(|n| n.into_owned()).unwrap_or_default();
+        let mut buf = Vec::new();
+        entry.read_to_end(&mut buf).unwrap();
+        if name.ends_with("clip.dat") && buf == payload {
+            found = true;
+        }
+    }
+    assert!(found, "promoted archive is missing the renamed bytes");
+    assert!(fs::metadata(&out.created[0]).unwrap().len() > 22);
+    assert_eq!(fs::read(&src).unwrap(), payload);
+}
+
+#[cfg(unix)]
+#[test]
+fn outer_rar_lists_previous_layer_file() {
+    use crate::recipes::PackFormat;
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new("rar_layer");
+    let script = tmp.join("rar");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+out=
+list=
+prev=
+for arg in "$@"; do
+  case "$arg" in
+    @*) list=${arg#@} ;;
+  esac
+  case "$prev" in
+    --) out=$arg ;;
+  esac
+  prev=$arg
+done
+exec python3 - "$list" "$out" <<'PY'
+import os, sys, zipfile
+list_path, out_path = sys.argv[1], sys.argv[2]
+if not list_path or not out_path:
+    sys.stderr.write("rar fixture missing list or archive\n")
+    sys.exit(1)
+data = open(list_path, "rb").read()
+if data.startswith(b"\xff\xfe"):
+    data = data[2:]
+text = data.decode("utf-16-le")
+paths = [line for line in text.split("\n") if line]
+if not paths:
+    sys.stderr.write("rar fixture got no files\n")
+    sys.exit(1)
+saw_layer = False
+with zipfile.ZipFile(out_path, "w") as zf:
+    for path in paths:
+        norm = path.replace("\\", "/")
+        base = norm.rsplit("/", 1)[-1]
+        if base.startswith(".unveilzip_stage_pack_"):
+            sys.stderr.write("stage entry in rar list: %s\n" % path)
+            sys.exit(2)
+        if os.path.islink(path):
+            sys.stderr.write("symlink in rar list: %s\n" % path)
+            sys.exit(3)
+        if os.path.isdir(path):
+            sys.stderr.write("directory in rar list: %s\n" % path)
+            sys.exit(4)
+        if base == "part_0000":
+            saw_layer = True
+        zf.write(path, arcname=base)
+if not saw_layer:
+    sys.stderr.write("previous layer file missing from rar list\n")
+    sys.exit(5)
+PY
+"#,
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script, perms).unwrap();
+
+    let (folder, note, payload) = write_nested_note(&tmp.path);
+    let dest = tmp.join("out");
+    fs::create_dir(&dest).unwrap();
+    let settings = EngineSettings {
+        rar_path: script.display().to_string(),
+        ..EngineSettings::default()
+    };
+    let out = pack_in_time(
+        recipe_stages(
+            "zip-rar",
+            vec![store_stage(PackFormat::Zip), store_stage(PackFormat::Rar)],
+        ),
+        vec![folder],
+        dest,
+        "album",
+        None,
+        settings,
+        tmp.join("data"),
+    )
+    .expect("zip then rar dropped the previous layer");
+    assert_promoted_holds(&out.created[0], &payload);
+    assert_eq!(fs::read(&note).unwrap(), payload);
+}
+
+#[test]
+fn unveil_drop_and_resolve_see_nested_archive() {
+    let tmp = TempDir::new("unveil_nested");
+    let folder = tmp.join("drop");
+    fs::create_dir_all(folder.join("sub")).unwrap();
+    let nested = folder.join("sub").join("notes.zip");
+    fs::write(
+        &nested,
+        make_zip_bytes(&[("a.txt", b"nested-archive")], None, true),
+    )
+    .unwrap();
+    let plain = tmp.join("plain.txt");
+    fs::write(&plain, b"plain").unwrap();
+    let target = tmp.join("secret.zip");
+    fs::write(
+        &target,
+        make_zip_bytes(&[("a.txt", b"secret-target")], None, true),
+    )
+    .unwrap();
+    let alias = folder.join("alias.zip");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+    }
+
+    let nested_s = nested.to_string_lossy().into_owned();
+    let target_s = target.to_string_lossy().into_owned();
+    let alias_s = alias.to_string_lossy().into_owned();
+    let folder_s = folder.to_string_lossy().into_owned();
+    let plain_s = plain.to_string_lossy().into_owned();
+
+    let unveil = AppBridge::new(&tmp.join("unveil-data"));
+    let set = unveil
+        .dispatch("set_drop_mode", vec![Value::String("unveil".into())])
+        .unwrap();
+    assert_eq!(set["dropMode"], "unveil");
+    unveil.route_drop(std::slice::from_ref(&folder), false);
+    let st = unveil.get_bootstrap_state(false);
+    let queued = queued_part_paths(&st);
+    assert!(
+        queued.iter().any(|path| path == &nested_s),
+        "unveil drop missed the nested archive: {queued:?}"
+    );
+    assert!(
+        queued
+            .iter()
+            .all(|path| path != &target_s && path != &alias_s),
+        "unveil drop enqueued a symlinked archive: {queued:?}"
+    );
+    assert!(st["packSources"].as_array().unwrap().is_empty());
+
+    let pack = AppBridge::new(&tmp.join("pack-data"));
+    let set = pack
+        .dispatch("set_drop_mode", vec![Value::String("pack".into())])
+        .unwrap();
+    assert_eq!(set["dropMode"], "pack");
+    pack.route_drop(std::slice::from_ref(&folder), false);
+    let st = pack.get_bootstrap_state(false);
+    assert!(st["jobs"].as_array().unwrap().is_empty());
+    assert_eq!(st["packSources"].as_array().unwrap().len(), 1);
+    assert_eq!(st["packSources"][0]["path"].as_str().unwrap(), folder_s);
+
+    let mixed = AppBridge::new(&tmp.join("mix-data"));
+    mixed.route_drop(&[folder.clone(), plain.clone()], false);
+    let st = mixed.get_bootstrap_state(false);
+    assert_eq!(st["pendingMixedDrop"]["count"], 2);
+    let pending: Vec<&str> = st["pendingMixedDrop"]["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(pending.contains(&folder_s.as_str()));
+    assert!(pending.iter().all(|path| *path != nested_s));
+    assert!(st["jobs"].as_array().unwrap().is_empty());
+    mixed
+        .dispatch("resolve_mixed_drop", vec![Value::String("unveil".into())])
+        .unwrap();
+    let st = mixed.get_bootstrap_state(false);
+    let queued = queued_part_paths(&st);
+    assert!(
+        queued.iter().any(|path| path == &nested_s),
+        "resolve unveil missed the nested archive: {queued:?}"
+    );
+    assert!(
+        queued
+            .iter()
+            .all(|path| path != &target_s && path != &alias_s),
+        "resolve unveil enqueued a symlinked archive: {queued:?}"
+    );
+
+    let mixed_pack = AppBridge::new(&tmp.join("mix-pack-data"));
+    mixed_pack.route_drop(&[folder, plain], false);
+    mixed_pack
+        .dispatch("resolve_mixed_drop", vec![Value::String("pack".into())])
+        .unwrap();
+    let st = mixed_pack.get_bootstrap_state(false);
+    let sources: Vec<&str> = st["packSources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["path"].as_str())
+        .collect();
+    assert!(sources.contains(&folder_s.as_str()));
+    assert!(sources.contains(&plain_s.as_str()));
+    assert!(sources.iter().all(|path| *path != nested_s));
+}
+
+#[test]
+fn orb_drop_follows_orb_mode_not_the_open_tab() {
+    let tmp = TempDir::new("orb-drop-mode");
+    let bridge = AppBridge::new(&tmp.join("data"));
+    assert_eq!(bridge.toggle_mini_orb(Some(true), false)["miniOrb"], true);
+    bridge
+        .dispatch(
+            "update_settings",
+            vec![serde_json::json!({ "orb_drop_mode": "pack" })],
+        )
+        .unwrap();
+    // Opposite of the orb's Pack mode. Shift swaps Pack and Unveil.
+    let set = bridge
+        .dispatch("set_drop_mode", vec![Value::String("unveil".into())])
+        .unwrap();
+    assert_eq!(set["dropMode"], "unveil");
+    let st = bridge.get_bootstrap_state(false);
+    assert_eq!(st["miniOrb"], true);
+    assert_eq!(st["settings"]["orb_drop_mode"], "pack");
+    assert_eq!(st["dropMode"], "unveil");
+
+    let file = tmp.join("note.zip");
+    fs::write(&file, make_zip_bytes(&[("a.txt", b"orb-drop")], None, true)).unwrap();
+
+    let hint = bridge.drop_overlay_hint(false);
+    assert_eq!(hint["mode"], "pack");
+    assert_eq!(hint["shiftOverride"], false);
+    bridge.route_drop(std::slice::from_ref(&file), false);
+    let st = bridge.get_bootstrap_state(false);
+    assert_eq!(st["miniOrb"], true);
+    assert!(st["jobs"].as_array().unwrap().is_empty());
+    assert_eq!(st["packSources"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        st["packSources"][0]["path"].as_str().unwrap(),
+        file.to_string_lossy().as_ref()
+    );
+
+    bridge.dispatch("clear_pack_sources", vec![]).unwrap();
+
+    let hint = bridge.drop_overlay_hint(true);
+    assert_eq!(hint["mode"], "unveil");
+    assert_eq!(hint["shiftOverride"], true);
+    bridge.route_drop(std::slice::from_ref(&file), true);
+    let st = bridge.get_bootstrap_state(false);
+    assert!(
+        st["packSources"].as_array().unwrap().is_empty(),
+        "shift on a pack orb unveils, it does not pack"
+    );
+    assert!(
+        !st["jobs"].as_array().unwrap().is_empty(),
+        "shift on a pack orb should queue the file"
+    );
+}
+
+#[test]
+fn overlay_prefers_the_recipe_the_page_is_packing() {
+    let tmp = TempDir::new("orb-recipe");
+    let bridge = AppBridge::new(&tmp.join("data"));
+    let hint = bridge.drop_overlay_hint(false);
+    assert_eq!(hint["recipeName"], "Standard ZIP");
+
+    bridge
+        .dispatch(
+            "remember_pack_recipe",
+            vec![Value::String("quick-suffix".into())],
+        )
+        .unwrap();
+    let hint = bridge.drop_overlay_hint(false);
+    assert_eq!(hint["recipeName"], "Quick suffix");
+    assert_eq!(
+        bridge.get_bootstrap_state(false)["settings"]["default_recipe_id"],
+        "standard-zip"
+    );
+
+    bridge
+        .dispatch(
+            "remember_pack_recipe",
+            vec![Value::String("missing-recipe".into())],
+        )
+        .unwrap();
+    let hint = bridge.drop_overlay_hint(false);
+    assert_eq!(hint["recipeName"], "Standard ZIP");
+    assert_eq!(
+        bridge.get_bootstrap_state(false)["settings"]["default_recipe_id"],
+        "standard-zip"
+    );
+
+    bridge
+        .dispatch("set_drop_mode", vec![Value::String("unveil".into())])
+        .unwrap();
+    assert_eq!(bridge.drop_overlay_hint(false)["recipeName"], "");
+}
+
+#[test]
+fn pack_dest_relative_source_uses_dot() {
+    use crate::bridge::pack_dest;
+    let settings = EngineSettings::default();
+    assert_eq!(
+        pack_dest("", &[PathBuf::from("photos")], &settings),
+        PathBuf::from(".")
+    );
+    assert_eq!(
+        pack_dest("", &[PathBuf::from("note.txt")], &settings),
+        PathBuf::from(".")
+    );
+    assert_eq!(pack_dest("", &[], &settings), PathBuf::from("."));
+    let (abs_dir, abs_file, parent) = if cfg!(windows) {
+        (
+            PathBuf::from(r"C:\tmp\work\photos"),
+            PathBuf::from(r"C:\tmp\work\note.txt"),
+            PathBuf::from(r"C:\tmp\work"),
+        )
+    } else {
+        (
+            PathBuf::from("/tmp/work/photos"),
+            PathBuf::from("/tmp/work/note.txt"),
+            PathBuf::from("/tmp/work"),
+        )
+    };
+    assert_eq!(pack_dest("", &[abs_dir], &settings), parent);
+    assert_eq!(pack_dest("", &[abs_file], &settings), parent);
+    assert_eq!(
+        pack_dest("chosen", &[PathBuf::from("photos")], &settings),
+        PathBuf::from("chosen")
+    );
+    let mut fixed = settings;
+    fixed.output_mode = "fixed".into();
+    fixed.fixed_output_dir = "/var/out".into();
+    assert_eq!(
+        pack_dest("", &[PathBuf::from("photos")], &fixed),
+        PathBuf::from("/var/out")
+    );
+}
+
+fn stored_zip_bytes(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+    fn lfh(name: &[u8], data: &[u8]) -> (Vec<u8>, u32) {
+        let crc = crc32fast::hash(data);
+        let mut v = Vec::new();
+        v.extend_from_slice(b"PK\x03\x04");
+        v.extend_from_slice(&20u16.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&crc.to_le_bytes());
+        v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        v.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(name);
+        v.extend_from_slice(data);
+        (v, crc)
+    }
+    fn cdh(name: &[u8], data: &[u8], crc: u32, offset: u32) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(b"PK\x01\x02");
+        v.extend_from_slice(&20u16.to_le_bytes());
+        v.extend_from_slice(&20u16.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&crc.to_le_bytes());
+        v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        v.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(&offset.to_le_bytes());
+        v.extend_from_slice(name);
+        v
+    }
+    let mut locals = Vec::new();
+    let mut central = Vec::new();
+    let mut offset = 0u32;
+    for (name, data) in entries {
+        let (body, crc) = lfh(name, data);
+        central.extend(cdh(name, data, crc, offset));
+        offset += body.len() as u32;
+        locals.extend(body);
+    }
+    let cd_offset = locals.len() as u32;
+    locals.extend(central);
+    let cd_size = locals.len() as u32 - cd_offset;
+    locals.extend_from_slice(b"PK\x05\x06");
+    locals.extend_from_slice(&0u16.to_le_bytes());
+    locals.extend_from_slice(&0u16.to_le_bytes());
+    locals.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    locals.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    locals.extend_from_slice(&cd_size.to_le_bytes());
+    locals.extend_from_slice(&cd_offset.to_le_bytes());
+    locals.extend_from_slice(&0u16.to_le_bytes());
+    locals
+}
+
+fn extra_has_aes(extra: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + 4 <= extra.len() {
+        let tag = u16::from_le_bytes([extra[i], extra[i + 1]]);
+        let size = u16::from_le_bytes([extra[i + 2], extra[i + 3]]) as usize;
+        if tag == 0x9901 {
+            return true;
+        }
+        i = i.saturating_add(4).saturating_add(size);
+    }
+    false
+}
+
+#[test]
+fn partial_extract_does_not_delete_the_archive() {
+    let tmp = TempDir::new("partial-keep");
+    let zip_path = tmp.join("both.zip");
+    fs::write(
+        &zip_path,
+        make_zip_bytes(&[("keep.txt", b"KEEP"), ("take.txt", b"TAKE")], None, true),
+    )
+    .unwrap();
+    let before = fs::read(&zip_path).unwrap();
+    let (mut job, mut vault, settings) = ready_job(&zip_path);
+    let take = job
+        .members
+        .iter()
+        .find(|member| member.display_name == "take.txt")
+        .expect("take.txt");
+    let selected = vec![MemberSelector {
+        entry_index: take.entry_index,
+    }];
+    let dest = tmp.join("out");
+    fs::create_dir_all(&dest).unwrap();
+    let cancel = AtomicBool::new(false);
+    let (final_dir, created, blocked) = extract_job_single(
+        &mut job,
+        &mut vault,
+        &settings,
+        &DestinationPolicy::FlatInDirectory(dest),
+        Some(selected.clone()),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(fs::read(final_dir.join("take.txt")).unwrap(), b"TAKE");
+    assert!(!final_dir.join("keep.txt").exists());
+    let outcome = dispose_job_sources(
+        &job,
+        SourceDisposal::DeletePermanently,
+        &final_dir,
+        &created,
+        blocked,
+        None,
+        Some(&selected),
+    );
+    assert!(!outcome.any_deleted && !outcome.all_deleted);
+    assert!(zip_path.exists(), "one-member extract deleted the archive");
+    assert_eq!(fs::read(&zip_path).unwrap(), before);
+    let (again, _, _) = ready_job(&zip_path);
+    assert!(again
+        .members
+        .iter()
+        .any(|member| member.display_name == "keep.txt"));
+}
+
+#[test]
+fn sevenz_selective_extract_uses_archive_index_not_filtered_position() {
+    let tmp = TempDir::new("anti-idx");
+    let archive = tmp.join("anti.7z");
+    {
+        let mut writer = ArchiveWriter::create(&archive).unwrap();
+        let mut anti = ArchiveEntry::new_file("anti.txt");
+        anti.is_anti_item = true;
+        anti.has_stream = false;
+        writer
+            .push_archive_entry::<&[u8]>(anti, None)
+            .expect("anti-item");
+        writer
+            .push_archive_entry(
+                ArchiveEntry::new_file("neighbor.txt"),
+                Some(&b"NEIGHBOR"[..]),
+            )
+            .unwrap();
+        writer
+            .push_archive_entry(ArchiveEntry::new_file("real.txt"), Some(&b"REAL"[..]))
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    let (job, mut vault, settings) = ready_job(&archive);
+    let real_pos = job
+        .members
+        .iter()
+        .position(|member| member.display_name == "real.txt")
+        .expect("real.txt listed");
+    let real = &job.members[real_pos];
+    assert_ne!(
+        real.entry_index, real_pos,
+        "entry_index collapsed to the filtered member position"
+    );
+    assert_eq!(real.entry_index, 2);
+    assert!(job
+        .members
+        .iter()
+        .all(|member| member.display_name != "anti.txt"));
+    let selected = vec![MemberSelector {
+        entry_index: real.entry_index,
+    }];
+    let dest = tmp.join("out");
+    fs::create_dir_all(&dest).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut job = job;
+    let (final_dir, _, _) = extract_job_single(
+        &mut job,
+        &mut vault,
+        &settings,
+        &DestinationPolicy::FlatInDirectory(dest),
+        Some(selected),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(fs::read(final_dir.join("real.txt")).unwrap(), b"REAL");
+    assert!(
+        !final_dir.join("neighbor.txt").exists(),
+        "filtered index extracted the anti-item's neighbor"
+    );
+}
+
+#[test]
+fn selective_extract_keeps_legacy_cjk_name_and_entry_index() {
+    let tmp = TempDir::new("cjk-sel");
+    let (encoded, _, _) = encoding_rs::BIG5.encode("測試.txt");
+    let zip_path = tmp.join("names.zip");
+    fs::write(
+        &zip_path,
+        stored_zip_bytes(&[(b"plain.txt", b"ASCII"), (encoded.as_ref(), b"CJK")]),
+    )
+    .unwrap();
+    let (mut job, mut vault, settings) = ready_job(&zip_path);
+    apply_encoding_to_job(&mut job, "big5", &settings);
+    let cjk = job
+        .members
+        .iter()
+        .find(|member| member.display_name == "測試.txt")
+        .expect("big5 name");
+    assert_eq!(cjk.entry_index, 1);
+    assert!(!cjk.utf8_flag);
+    let selected = vec![MemberSelector {
+        entry_index: cjk.entry_index,
+    }];
+    let dest = tmp.join("out");
+    fs::create_dir_all(&dest).unwrap();
+    let cancel = AtomicBool::new(false);
+    let (final_dir, _, _) = extract_job_single(
+        &mut job,
+        &mut vault,
+        &settings,
+        &DestinationPolicy::FlatInDirectory(dest),
+        Some(selected),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(fs::read(final_dir.join("測試.txt")).unwrap(), b"CJK");
+    assert!(!final_dir.join("plain.txt").exists());
+}
+
+#[test]
+fn list_job_members_pages_past_the_serialized_cap() {
+    let tmp = TempDir::new("page500");
+    let zip_path = tmp.join("many.zip");
+    {
+        let file = fs::File::create(&zip_path).unwrap();
+        let mut writer = ZipWriter::new(file);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for index in 0..501 {
+            writer
+                .start_file(format!("f{index:04}.txt"), options)
+                .unwrap();
+            writer.write_all(b"x").unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let bridge = AppBridge::new(&tmp.join("data"));
+    let (ids, _) = bridge.enqueue_paths(&[zip_path], false);
+    let state = bridge.get_bootstrap_state(false);
+    let job = &state["jobs"][0];
+    assert_eq!(job["memberTotalCount"], 501);
+    assert_eq!(job["members"].as_array().unwrap().len(), 500);
+    assert_eq!(job["members"][0]["entryIndex"], 0);
+    assert!(job["membersTruncated"] == true);
+    let page = bridge
+        .dispatch(
+            "list_job_members",
+            vec![
+                Value::String(ids[0].clone()),
+                Value::from(500),
+                Value::from(10),
+                Value::String(String::new()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(page["ok"], true);
+    assert_eq!(page["total"], 501);
+    assert_eq!(page["members"].as_array().unwrap().len(), 1);
+    assert_eq!(page["members"][0]["name"], "f0500.txt");
+    assert_eq!(page["members"][0]["entryIndex"], 500);
+    let filtered = list_job_members(
+        &{
+            let (job, _, _) = ready_job(&tmp.join("many.zip"));
+            job.members
+        },
+        0,
+        20,
+        "f0500",
+    );
+    assert_eq!(filtered.total, 1);
+    assert_eq!(filtered.members[0].display_name, "f0500.txt");
+}
+
+#[test]
+fn preview_caps_at_two_mib_and_rejects_svg_and_html() {
+    let tmp = TempDir::new("preview-cap");
+    let zip_path = tmp.join("view.zip");
+    let big = vec![b'A'; (PREVIEW_LIMIT as usize) + 1];
+    let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 1, 2, 3];
+    fs::write(
+        &zip_path,
+        make_zip_bytes(
+            &[
+                ("big.txt", big.as_slice()),
+                ("note.txt", b"hello preview"),
+                ("pic.svg", b"<svg xmlns='x'></svg>"),
+                ("page.html", b"<!DOCTYPE html><html></html>"),
+                ("mark.bin", b"<html><body>no</body></html>"),
+                ("dot.png", png.as_slice()),
+            ],
+            None,
+            true,
+        ),
+    )
+    .unwrap();
+    let (job, _, _) = ready_job(&zip_path);
+    let index_of = |name: &str| {
+        job.members
+            .iter()
+            .find(|member| member.display_name == name)
+            .unwrap()
+            .entry_index
+    };
+    assert_eq!(
+        preview_archive_member(&job, index_of("big.txt")).unwrap(),
+        MemberPreview::TooLarge
+    );
+    assert_eq!(
+        preview_archive_member(&job, index_of("note.txt")).unwrap(),
+        MemberPreview::Text("hello preview".into())
+    );
+    assert_eq!(
+        preview_archive_member(&job, index_of("pic.svg")).unwrap(),
+        MemberPreview::Rejected
+    );
+    assert_eq!(
+        preview_archive_member(&job, index_of("page.html")).unwrap(),
+        MemberPreview::Rejected
+    );
+    assert_eq!(
+        preview_archive_member(&job, index_of("mark.bin")).unwrap(),
+        MemberPreview::Rejected
+    );
+    match preview_archive_member(&job, index_of("dot.png")).unwrap() {
+        MemberPreview::Image { mime, bytes } => {
+            assert_eq!(mime, "image/png");
+            assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+        }
+        other => panic!("expected png preview, got {other:?}"),
+    }
+    let around = fs::read_dir(&tmp.path).unwrap().count();
+    let _ = preview_archive_member(&job, index_of("note.txt")).unwrap();
+    assert_eq!(
+        fs::read_dir(&tmp.path).unwrap().count(),
+        around,
+        "preview created a file"
+    );
+}
+
+#[test]
+fn zip_raw_copy_keeps_winzip_aes_and_rejects_unsafe_renames() {
+    let tmp = TempDir::new("zip-edit");
+    let zip_path = tmp.join("secret.zip");
+    fs::write(
+        &zip_path,
+        make_zip_bytes(&[("secret.txt", b"aes-payload")], Some("pw"), true),
+    )
+    .unwrap();
+    let before = fs::read(&zip_path).unwrap();
+    for bad in [
+        "CON .txt",
+        "COM\u{00B2}.txt",
+        "LPT\u{00B3}.dat",
+        "notes.txt ",
+        "trail.",
+        "C:/Windows/evil.dll",
+        "../outside.txt",
+    ] {
+        let err = edit_zip_file(
+            &zip_path,
+            &ZipEdit::Rename {
+                entry_index: 0,
+                new_name: bad.to_string(),
+            },
+            None,
+        );
+        assert!(err.is_err(), "{bad} was accepted: {err:?}");
+        assert_eq!(
+            fs::read(&zip_path).unwrap(),
+            before,
+            "{bad} rewrote the zip"
+        );
+    }
+    edit_zip_file(
+        &zip_path,
+        &ZipEdit::Rename {
+            entry_index: 0,
+            new_name: "note.txt".into(),
+        },
+        None,
+    )
+    .unwrap();
+    let file = fs::File::open(&zip_path).unwrap();
+    let mut archive = zip::ZipArchive::new(file).unwrap();
+    let mut entry = archive.by_index_decrypt(0, b"pw").unwrap();
+    assert_eq!(entry.name().unwrap(), "note.txt");
+    let extra = entry
+        .extra_data()
+        .map(|field| field.to_vec())
+        .unwrap_or_default();
+    assert!(
+        extra_has_aes(&extra),
+        "WinZip AES extra field was dropped: {extra:?}"
+    );
+    let mut body = Vec::new();
+    entry.read_to_end(&mut body).unwrap();
+    assert_eq!(body, b"aes-payload");
+}
+
+#[test]
+fn test_archive_job_streams_and_cancel_stops_it() {
+    let tmp = TempDir::new("test-arc");
+    let zip_path = tmp.join("ok.zip");
+    fs::write(
+        &zip_path,
+        make_zip_bytes(&[("a.txt", b"alpha"), ("b.txt", b"beta")], None, true),
+    )
+    .unwrap();
+    let (job, _, settings) = ready_job(&zip_path);
+    let cancel = AtomicBool::new(false);
+    assert!(test_archive_job(&job, &settings, &cancel).unwrap());
+    cancel.store(true, Ordering::Relaxed);
+    assert_eq!(
+        test_archive_job(&job, &settings, &cancel).unwrap_err(),
+        ExtractError::Cancelled
+    );
+}
+
+#[test]
+fn hash_file_streams_crc32_and_sha256() {
+    let tmp = TempDir::new("hash-stream");
+    let path = tmp.join("blob.bin");
+    let mut data = vec![0u8; 200_000];
+    for (i, byte) in data.iter_mut().enumerate() {
+        *byte = (i % 251) as u8;
+    }
+    fs::write(&path, &data).unwrap();
+    use sha2::Digest;
+    let digest = hash_file(&path).unwrap();
+    assert_eq!(digest.size, data.len() as u64);
+    assert_eq!(digest.crc32, crc32fast::hash(&data));
+    let sha = sha2::Sha256::digest(&data);
+    let hex: String = sha.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(digest.sha256, hex);
+}
+
+#[test]
+fn external_include_list_rejects_breaks_and_traversal() {
+    assert_eq!(
+        external_member_list_line("folder/file.txt"),
+        Some("folder/file.txt")
+    );
+    assert_eq!(external_member_list_line("a\nb"), None);
+    assert_eq!(external_member_list_line("a\rb"), None);
+    assert_eq!(external_member_list_line("../secret"), None);
+    assert_eq!(external_member_list_line("folder/../../etc/passwd"), None);
+    assert_eq!(external_member_list_line("/etc/passwd"), None);
+    assert_eq!(external_member_list_line("C:/Windows/evil.dll"), None);
+}
+
+#[test]
+fn phase6_legacy_history_kind_is_extract() {
+    use crate::models::HistoryRecord;
+    let raw = r#"[{
+        "record_id":"h1","job_id":"j1","title":"old","disguise_label":"",
+        "archive_format":"zip","output_dir":"/tmp/out","source_paths":[],
+        "created_paths":[],"password_label":"","nested_layers":[],
+        "blocked_count":0,"motw_preserved":false,"sources_recycled":true,
+        "status":"verified","created_utc":"2020-01-01T00:00:00Z"
+    }]"#;
+    let rows: Vec<HistoryRecord> = serde_json::from_str(raw).unwrap();
+    assert_eq!(rows[0].kind, "extract");
+}
+
+#[test]
+fn phase6_replace_file_replaces_regular_and_rejects_dir_symlink() {
+    use crate::win32::replace_file_from_path;
+    let tmp = TempDir::new("replace");
+    let src = tmp.join("new.bin");
+    let dest = tmp.join("old.bin");
+    fs::write(&src, b"new-bytes").unwrap();
+    fs::write(&dest, b"old-bytes").unwrap();
+    replace_file_from_path(&src, &dest).unwrap();
+    assert_eq!(fs::read(&dest).unwrap(), b"new-bytes");
+    assert!(!src.exists());
+
+    let dir = tmp.join("folder");
+    fs::create_dir(&dir).unwrap();
+    let src = tmp.join("again.bin");
+    fs::write(&src, b"nope").unwrap();
+    let err = replace_file_from_path(&src, &dir).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("non-regular"), "{err}");
+    assert!(dir.is_dir());
+    assert_eq!(fs::read(&src).unwrap(), b"nope");
+
+    #[cfg(unix)]
+    {
+        let target = tmp.join("target.bin");
+        let link = tmp.join("link.bin");
+        fs::write(&target, b"keep").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = replace_file_from_path(&src, &link).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+    }
+}
+
+#[test]
+fn phase6_recipe_save_waits_for_the_lock() {
+    use crate::recipes::{builtin_presets, RecipeStore};
+    use crate::win32::{sibling_lock_path, CrossProcessLock};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+    let tmp = TempDir::new("recipelock");
+    let path = tmp.join("recipes.json");
+    drop(RecipeStore::open(&path));
+    let held = CrossProcessLock::acquire(&sibling_lock_path(&path)).unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut store = RecipeStore::open(&path);
+        let mut recipe = builtin_presets().remove(0);
+        recipe.id = "locked-save".into();
+        recipe.name = "Locked".into();
+        recipe.builtin = false;
+        let saved = store.upsert(recipe).map(|_| ());
+        let _ = tx.send(saved);
+    });
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        rx.try_recv().is_err(),
+        "recipes.json save did not wait for the lock"
+    );
+    drop(held);
+    let saved = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("save stayed blocked after the lock was released");
+    assert!(saved.is_ok(), "{saved:?}");
+    let store = RecipeStore::open(&tmp.join("recipes.json"));
+    assert!(store.get("locked-save").is_some());
+}
+
+#[test]
+fn phase6_slug_rejects_device_names() {
+    use crate::recipes::valid_slug;
+    assert!(valid_slug("standard-zip"));
+    assert!(!valid_slug("con"));
+    assert!(!valid_slug("nul"));
+    assert!(!valid_slug("com1"));
+    assert!(!valid_slug("lpt9"));
+}
+
+#[test]
+fn phase6_pin_slot_is_capped_and_unique() {
+    use crate::recipes::builtin_presets;
+    let tmp = TempDir::new("pins");
+    let bridge = AppBridge::new(&tmp.join("data"));
+    let recipe = |id: &str, slot: Option<u8>| {
+        let mut recipe = builtin_presets().remove(0);
+        recipe.id = id.to_string();
+        recipe.name = id.to_string();
+        recipe.builtin = false;
+        recipe.pinned_slot = slot;
+        serde_json::to_value(recipe).unwrap()
+    };
+    let rejected = bridge
+        .dispatch("save_recipe", vec![recipe("pin-bad", Some(4))])
+        .unwrap();
+    assert_eq!(rejected["ok"], false, "{rejected}");
+    assert_eq!(rejected["error"], "pin slot");
+    assert_eq!(
+        bridge
+            .dispatch("save_recipe", vec![recipe("pin-a", Some(1))])
+            .unwrap()["ok"],
+        true
+    );
+    assert_eq!(
+        bridge
+            .dispatch("save_recipe", vec![recipe("pin-b", Some(1))])
+            .unwrap()["ok"],
+        true
+    );
+    let state = bridge.get_bootstrap_state(false);
+    let recipes = state["recipes"].as_array().unwrap();
+    let slot =
+        |id: &str| recipes.iter().find(|recipe| recipe["id"] == id).unwrap()["pinned_slot"].clone();
+    assert_eq!(slot("pin-a"), Value::Null);
+    assert_eq!(slot("pin-b"), serde_json::json!(1));
+}
+
+#[test]
+fn phase6_validate_strip_carrier_rename_rar_par2_order() {
+    use crate::pack_verify::{validate_recipe, ValidateCtx};
+    use crate::recipes::*;
+    let settings = EngineSettings::default();
+    let base = builtin_presets().remove(0);
+    let strip = Recipe {
+        id: "strip-carrier".into(),
+        stages: vec![
+            RecipeStage::Compress {
+                enabled: true,
+                format: PackFormat::Zip,
+                level: CompressionLevel::Store,
+                encrypt_headers: false,
+                exclude_globs: vec![],
+                strip_metadata: true,
+                rar_recovery_pct: None,
+            },
+            RecipeStage::StripPk { enabled: true },
+            RecipeStage::CarrierPrepend {
+                enabled: true,
+                carrier_path: String::new(),
+            },
+        ],
+        ..base.clone()
+    };
+    let diags = validate_recipe(&strip, &ValidateCtx::bare(&settings));
+    assert!(
+        diags.iter().any(|d| d.code == "pack.stripPkSplit"),
+        "{diags:?}"
+    );
+    let rename = Recipe {
+        id: "rar-rename".into(),
+        stages: vec![
+            RecipeStage::Compress {
+                enabled: true,
+                format: PackFormat::Rar,
+                level: CompressionLevel::Store,
+                encrypt_headers: false,
+                exclude_globs: vec![],
+                strip_metadata: false,
+                rar_recovery_pct: None,
+            },
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RarVolumes { bytes: 65_536 },
+            },
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::Sequential {
+                    prefix: "part".into(),
+                    pad: 2,
+                },
+                suffix: None,
+            },
+        ],
+        ..base.clone()
+    };
+    let diags = validate_recipe(&rename, &ValidateCtx::bare(&settings));
+    assert!(
+        diags.iter().any(|d| d.code == "pack.renameRarVolumes"),
+        "{diags:?}"
+    );
+    let par = Recipe {
+        id: "par-order".into(),
+        stages: vec![
+            RecipeStage::ParityPar2 {
+                enabled: true,
+                redundancy_pct: 5,
+            },
+            RecipeStage::Compress {
+                enabled: true,
+                format: PackFormat::Zip,
+                level: CompressionLevel::Store,
+                encrypt_headers: false,
+                exclude_globs: vec![],
+                strip_metadata: true,
+                rar_recovery_pct: None,
+            },
+        ],
+        ..base
+    };
+    let diags = validate_recipe(&par, &ValidateCtx::bare(&settings));
+    assert!(
+        diags.iter().any(|d| d.code == "pack.par2Order"),
+        "{diags:?}"
+    );
+}
+
+#[test]
+fn phase6_carrier_past_128_bytes_is_not_attached() {
+    use crate::detector::{probe_file, RAR4_SIG};
+    let tmp = TempDir::new("rel128");
+    let settings = EngineSettings::default();
+    let jpeg = [0xFF, 0xD8, 0xFF, 0xD9];
+    let write = |name: &str, gap: usize, sig: &[u8]| {
+        let path = tmp.join(name);
+        let mut bytes = jpeg.to_vec();
+        bytes.extend(std::iter::repeat_n(0, gap));
+        bytes.extend_from_slice(sig);
+        fs::write(&path, bytes).unwrap();
+        probe_file(&path, &settings).unwrap()
+    };
+    let near_zip = write("near-zip.jpg", 20, b"PK\x03\x04");
+    assert_eq!(near_zip.detected_format.as_deref(), Some("zip"));
+    assert!(near_zip.is_polyglot, "{near_zip:?}");
+    let far_zip = write("far-zip.jpg", 200, b"PK\x03\x04");
+    assert!(
+        far_zip.detected_format.is_none(),
+        "zip past 128 bytes was attached: {far_zip:?}"
+    );
+    let near_rar = write("near-rar.jpg", 20, RAR4_SIG);
+    assert_eq!(near_rar.detected_format.as_deref(), Some("rar4"));
+    assert!(near_rar.is_polyglot, "{near_rar:?}");
+    let far_rar = write("far-rar.jpg", 200, RAR4_SIG);
+    assert!(
+        far_rar.detected_format.is_none(),
+        "rar past 128 bytes was attached: {far_rar:?}"
+    );
+}
+
+#[test]
+fn phase6_jpeg_exif_thumbnail_and_gif_subblock_are_not_the_trailer() {
+    use crate::detector::carrier_scan_start;
+    let tmp = TempDir::new("trail");
+    let jpeg = tmp.join("exif.jpg");
+    let jpeg_bytes = [
+        0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x08, 0xFF, 0xD9, 0x41, 0x42, 0x43, 0x44, 0xFF, 0xD9,
+    ];
+    fs::write(&jpeg, jpeg_bytes).unwrap();
+    assert_eq!(
+        carrier_scan_start(&jpeg, 1024).unwrap().1,
+        jpeg_bytes.len() as u64
+    );
+    let gif = tmp.join("sub.gif");
+    let mut gif_bytes = b"GIF89a".to_vec();
+    gif_bytes.extend_from_slice(&[1, 0, 1, 0, 0, 0, 0]);
+    gif_bytes.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0]);
+    gif_bytes.push(0x08);
+    gif_bytes.extend_from_slice(&[1, 0x3B, 0]);
+    gif_bytes.push(0x3B);
+    fs::write(&gif, &gif_bytes).unwrap();
+    assert_eq!(
+        carrier_scan_start(&gif, 1024).unwrap().1,
+        gif_bytes.len() as u64
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn phase6_external_password_scrubbed_on_stdout_and_stderr() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new("scrub7z");
+    let shim = tmp.join("sevenzip");
+    fs::write(
+        &shim,
+        "#!/bin/sh\nread -r pw\nprintf '%s' \"$pw\"\nprintf '%s' \"$pw\" >&2\nexit 1\n",
+    )
+    .unwrap();
+    let mut mode = fs::metadata(&shim).unwrap().permissions();
+    mode.set_mode(0o755);
+    fs::set_permissions(&shim, mode).unwrap();
+    let src = tmp.join("a.txt");
+    fs::write(&src, b"hi").unwrap();
+    let secret = "Sup3rSecretPw";
+    let err = crate::sevenz::pack_7z_external(
+        shim.to_str().unwrap(),
+        &tmp.path,
+        &[("a.txt".into(), src.as_path())],
+        &tmp.join("out.7z"),
+        Some(secret),
+        false,
+        true,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(!err.contains(secret), "{err}");
+    assert!(err.contains("[REDACTED]"), "{err}");
+
+    let err = crate::ext_archivers::pack_with_external_rar(
+        shim.to_str().unwrap(),
+        &tmp.path,
+        &[src],
+        &tmp.join("out.rar"),
+        0,
+        None,
+        Some(secret),
+        false,
+        None,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(!err.contains(secret), "{err}");
+    assert_eq!(
+        err.lines().filter(|line| *line == "[REDACTED]").count(),
+        2,
+        "{err}"
+    );
+}
+
+#[test]
+fn phase6_verify_layer_keeps_high_ratio_warning() {
+    use crate::pack_verify::{verify_layer, LayerExpect};
+    let tmp = TempDir::new("ratio-ok");
+    let settings = EngineSettings {
+        min_ratio_check_bytes: 1024,
+        max_compression_ratio: 2.0,
+        ..EngineSettings::default()
+    };
+    let zip_path = tmp.join("fat.zip");
+    fs::write(
+        &zip_path,
+        make_zip_bytes(&[("z.bin", &vec![0u8; 64 * 1024])], None, false),
+    )
+    .unwrap();
+    let mut vault = PasswordVault::open(&tmp.join("vault.json"));
+    let (mut jobs, _) = group_paths_into_jobs(std::slice::from_ref(&zip_path), &settings, 0, None);
+    let mut job = jobs.pop().unwrap();
+    inspect_job(&mut job, &mut vault, &settings, &[]);
+    assert_eq!(job.status, "warning", "{job:?}");
+    assert!(job
+        .warning_messages
+        .iter()
+        .any(|msg| msg.key == "warn.highRatio"));
+    let diags = verify_layer(
+        &tmp.path,
+        &[zip_path],
+        &settings,
+        &LayerExpect {
+            password: None,
+            password_required: false,
+            encrypt_headers: false,
+            sequential_names: true,
+        },
+    );
+    assert!(
+        diags.iter().all(|d| d.code != "pack.verifyStatus"),
+        "{diags:?}"
+    );
+
+    let broken = tmp.join("broken");
+    fs::create_dir(&broken).unwrap();
+    fs::write(broken.join("head.bin"), b"PK\x03\x04").unwrap();
+    let diags = verify_layer(
+        &broken,
+        &[],
+        &settings,
+        &LayerExpect {
+            password: None,
+            password_required: false,
+            encrypt_headers: false,
+            sequential_names: true,
+        },
+    );
+    assert!(
+        diags.iter().any(|d| d.code == "pack.verifyStatus"),
+        "{diags:?}"
+    );
+}
+
+#[test]
+fn phase6_scrambled_7z_without_crc_match_stays_medium() {
+    let tmp = TempDir::new("m7z");
+    let sz_path = tmp.join("raw.7z");
+    let mut payload = b"phase6-7z-medium".repeat(80);
+    make_7z_file(&sz_path, &[("n.txt", &payload)]);
+    let mut raw = fs::read(&sz_path).unwrap();
+    while !raw.len().is_multiple_of(4) {
+        payload.push(b'x');
+        make_7z_file(&sz_path, &[("n.txt", &payload)]);
+        raw = fs::read(&sz_path).unwrap();
+    }
+    let next_off = u64::from_le_bytes(raw[12..20].try_into().unwrap()) as usize;
+    let at = 32 + next_off;
+    assert!(at < raw.len(), "next header {} len {}", at, raw.len());
+    raw[at] ^= 0xFF;
+    let chunk = raw.len() / 4;
+    let dir = tmp.join("parts");
+    fs::create_dir(&dir).unwrap();
+    for (i, name) in ["q_tail.bin", "a_head.bin", "m_mid.bin", "z_mid.bin"]
+        .iter()
+        .enumerate()
+    {
+        fs::write(dir.join(name), &raw[i * chunk..(i + 1) * chunk]).unwrap();
+    }
+    let jobs = ready_jobs(&dir);
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    assert_eq!(jobs[0].status, "needs_order", "{jobs:?}");
+    assert_eq!(jobs[0].order_confidence, "medium");
+    assert_eq!(jobs[0].parts.len(), 4);
+}
+
+#[test]
+fn phase6_staging_sweep_skips_fresh_and_locked() {
+    use crate::packer::sweep_staging;
+    use crate::win32::{sibling_lock_path, CrossProcessLock};
+    let tmp = TempDir::new("sweep");
+    let root = tmp.join("out");
+    fs::create_dir(&root).unwrap();
+    let data = tmp.join("data");
+    fs::create_dir(&data).unwrap();
+    fs::write(
+        data.join("staging-roots.json"),
+        serde_json::to_vec(&vec![root.to_string_lossy()]).unwrap(),
+    )
+    .unwrap();
+    let old = root.join(".unveilzip_stage_pack_old");
+    let fresh = root.join(".unveilzip_stage_pack_fresh");
+    let held = root.join(".unveilzip_stage_pack_held");
+    fs::create_dir(&old).unwrap();
+    fs::create_dir(&fresh).unwrap();
+    fs::create_dir(&held).unwrap();
+    fs::write(old.join("leftover.bin"), b"x").unwrap();
+    for path in [&old, &held] {
+        let status = std::process::Command::new("touch")
+            .args(["-d", "2 days ago"])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    let lock = CrossProcessLock::try_acquire(&sibling_lock_path(&held))
+        .unwrap()
+        .expect("stage lock");
+    sweep_staging(&data, &EngineSettings::default());
+    assert!(!old.exists(), "aged stage was kept");
+    assert!(fresh.exists(), "fresh stage was swept");
+    assert!(held.exists(), "locked stage was swept");
+    drop(lock);
+}
+
+#[test]
+fn phase6_watch_ignore_suppresses_through_debounce() {
+    use crate::watcher::{register_watch_ignores, FolderWatcher};
+    use std::sync::Mutex;
+    use std::thread;
+    use std::time::Duration;
+    let tmp = TempDir::new("watchsup");
+    let data = tmp.join("data");
+    let inbox = tmp.join("inbox");
+    fs::create_dir(&data).unwrap();
+    fs::create_dir(&inbox).unwrap();
+    let ready = Arc::new(Mutex::new(Vec::new()));
+    let got = Arc::clone(&ready);
+    let watcher = FolderWatcher::start(data.clone(), move |paths| {
+        got.lock().unwrap().extend(paths);
+    });
+    watcher.configure(true, &inbox.to_string_lossy(), 0.5);
+    thread::sleep(Duration::from_millis(2500));
+    let ignored = inbox.join("ignored.bin");
+    register_watch_ignores(&data, &[(ignored.clone(), 4)]);
+    fs::write(&ignored, b"abcd").unwrap();
+    fs::write(inbox.join("fresh.bin"), b"xyz").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        let names = ready.lock().unwrap().clone();
+        if names.iter().any(|path| path.ends_with("fresh.bin")) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    watcher.stop();
+    let names = ready.lock().unwrap().clone();
+    assert!(
+        names.iter().any(|path| path.ends_with("fresh.bin")),
+        "debounce never delivered the unignored file: {names:?}"
+    );
+    assert!(
+        names.iter().all(|path| !path.ends_with("ignored.bin")),
+        "watch-ignore.json did not suppress the file: {names:?}"
+    );
+    thread::sleep(Duration::from_millis(1200));
+}
+
+#[test]
+fn phase6_share_card_round_trips_in_three_locales() {
+    use crate::models::FileDigest;
+    use crate::pack_verify::format_share_card;
+    use crate::vault::generate_safe_password;
+    let password = generate_safe_password(16);
+    let digest = FileDigest {
+        path: "clip.mp4".into(),
+        size: 4,
+        sha256: "ab".into(),
+    };
+    for (lang, label) in [
+        ("en_US", "pass: "),
+        ("zh_CN", "解压密码："),
+        ("zh_TW", "解壓密碼："),
+    ] {
+        let card = format_share_card(
+            lang,
+            &["clip.mp4".into()],
+            std::slice::from_ref(&digest),
+            Some(&password),
+        );
+        assert!(
+            card.lines()
+                .any(|line| line == format!("{label}{password}")),
+            "{lang}\n{card}"
+        );
+        assert_eq!(
+            extract_passwords_from_text(&card),
+            vec![password.clone()],
+            "{lang}\n{card}"
+        );
+    }
+}
+
+#[test]
+fn phase6_raw_split_zip64_uses_extra_offset_and_zip64_trailer() {
+    let tmp = TempDir::new("split-zip64");
+    let raw = zip64_fixture();
+    // The tail starts at the central directory. Counting from the classic
+    // EOCD would drop 76 bytes, more than the entire first slice.
+    fs::write(tmp.join("head.bin"), &raw[..32]).unwrap();
+    fs::write(tmp.join("tail.bin"), &raw[32..]).unwrap();
+    let jobs = ready_jobs(&tmp.path);
+    let job = jobs
+        .iter()
+        .find(|j| j.kind == "raw_split")
+        .expect("raw ZIP64 pair");
+    assert_eq!(job.expected_total_bytes, Some(raw.len() as u64));
+    // Without the 0x0001 offset, order verification seeks to u32::MAX.
+    assert_eq!(job.status, "ready", "{job:?}");
+}
+
+#[test]
+fn phase6_validate_stage_diagnostics() {
+    use crate::pack_verify::{
+        validate_recipe,
+        DiagSeverity::{Error, Warning},
+        StartMode, ValidateCtx,
+    };
+    use crate::recipes::*;
+    let settings = EngineSettings::default();
+    let mut ctx = ValidateCtx::bare(&settings);
+    let check = |recipe: &Recipe,
+                 ctx: &ValidateCtx<'_>,
+                 expected: &[(&str, crate::pack_verify::DiagSeverity)]| {
+        let diags = validate_recipe(recipe, ctx);
+        for &(key, severity) in expected {
+            assert!(
+                diags
+                    .iter()
+                    .any(|d| d.code == key && d.severity == severity),
+                "missing {key} {severity:?} in {diags:?}"
+            );
+        }
+    };
+    let mut recipe = recipe_stages("checks", vec![]);
+    check(&recipe, &ctx, &[("pack.noStages", Error)]);
+    recipe.stages.push(store_stage(PackFormat::SevenZ));
+    check(
+        &recipe,
+        &ValidateCtx {
+            start_mode: StartMode::ReMaskOnly,
+            payload_format: Some(PackFormat::SevenZ),
+            ..ValidateCtx::bare(&settings)
+        },
+        &[("pack.remaskEmpty", Error)],
+    );
+    recipe.stages.extend([
+        RecipeStage::StripPk { enabled: true },
+        RecipeStage::RandomZipComment {
+            enabled: true,
+            byte_len: 257,
+        },
+        RecipeStage::ParityPar2 {
+            enabled: true,
+            redundancy_pct: 51,
+        },
+    ]);
+    check(
+        &recipe,
+        &ctx,
+        &[
+            ("pack.stripPkZip", Error),
+            ("pack.commentZip", Error),
+            ("pack.commentLen", Error),
+            ("pack.par2Pct", Error),
+            ("pack.disguiseNoPassword", Warning),
+        ],
+    );
+    let split = |mode| RecipeStage::Split {
+        enabled: true,
+        mode,
+    };
+    for (mode, key) in [
+        (SplitMode::RawBytes { bytes: 65535 }, "pack.partTooSmall"),
+        (SplitMode::RawPartCount { count: 1 }, "pack.partCount"),
+        (SplitMode::RarVolumes { bytes: 65536 }, "pack.rarVolumes"),
+    ] {
+        recipe.stages = vec![store_stage(PackFormat::Zip), split(mode)];
+        check(&recipe, &ctx, &[(key, Error)]);
+    }
+    recipe.stages = vec![
+        store_stage(PackFormat::Zip),
+        split(SplitMode::RawPartCount { count: 2 }),
+        RecipeStage::Rename {
+            enabled: true,
+            pattern: RenamePattern::RandomHex { bytes: 0 },
+            suffix: None,
+        },
+    ];
+    check(
+        &recipe,
+        &ctx,
+        &[
+            ("pack.duplicateName", Error),
+            ("pack.switchSequential", Warning),
+        ],
+    );
+
+    let tmp = TempDir::new("diagnostics");
+    let unknown = tmp.join("unknown.bin");
+    fs::write(&unknown, b"unknown").unwrap();
+    recipe.stages = vec![
+        store_stage(PackFormat::Zip),
+        RecipeStage::CarrierPrepend {
+            enabled: true,
+            carrier_path: String::new(),
+        },
+    ];
+    ctx.input_risky = true;
+    for severity in [Warning, Error] {
+        if severity == Error {
+            recipe
+                .stages
+                .push(split(SplitMode::RawPartCount { count: 2 }));
+        }
+        ctx.carrier_path = None;
+        check(&recipe, &ctx, &[("pack.carrierMissing", severity)]);
+        ctx.carrier_path = Some(&unknown);
+        check(
+            &recipe,
+            &ctx,
+            &[
+                ("pack.carrierUnrecognized", severity),
+                ("pack.riskyCarrier", Warning),
+            ],
+        );
+    }
+    let mut vault = PasswordVault::open(&tmp.join("vault.json"));
+    let id = vault.add_checked("secret", "entry", vec![], false).unwrap();
+    vault.entries[0].secret.clear();
+    let mut recipe = builtin_presets().remove(0);
+    recipe.password_policy = PasswordPolicy::VaultEntry {
+        id: "missing".into(),
+    };
+    let mut ctx = ValidateCtx::bare(&settings);
+    check(&recipe, &ctx, &[("pack.vaultMissing", Error)]);
+    ctx.vault = Some(&vault);
+    check(&recipe, &ctx, &[("pack.vaultMissing", Error)]);
+    recipe.password_policy = PasswordPolicy::VaultEntry { id };
+    check(&recipe, &ctx, &[("pack.vaultEmpty", Error)]);
+}
+
+#[test]
+fn phase6_nested_aes_7z_split_in_store_zip_mp4() {
+    use crate::pack_verify::StartMode;
+    use crate::recipes::*;
+    let tmp = TempDir::new("nested-aes");
+    let src = tmp.join("note.bin");
+    let payload: Vec<u8> = (0..100_000).map(|i| i as u8).collect();
+    fs::write(&src, &payload).unwrap();
+    let dest = tmp.join("dest");
+    fs::create_dir(&dest).unwrap();
+    let mut recipe = recipe_stages(
+        "nested-aes",
+        vec![
+            store_stage(PackFormat::SevenZ),
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawBytes { bytes: 65_536 },
+            },
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::Sequential {
+                    prefix: "piece".into(),
+                    pad: 2,
+                },
+                suffix: Some("bin".into()),
+            },
+            store_stage(PackFormat::Zip),
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::KeepStem,
+                suffix: Some("mp4".into()),
+            },
+        ],
+    );
+    recipe.password_policy = PasswordPolicy::PromptEachTime;
+    let password = "nested-aes-password";
+    let outcome = run_execute(
+        &tmp,
+        &recipe,
+        &[src],
+        &dest,
+        "clip",
+        Some(password.into()),
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(outcome.created, [dest.join("clip.mp4")]);
+    let mut outer = zip::ZipArchive::new(fs::File::open(&outcome.created[0]).unwrap()).unwrap();
+    let slices = tmp.join("slices");
+    fs::create_dir(&slices).unwrap();
+    assert_eq!(outer.len(), 2);
+    for name in ["piece01.bin", "piece02.bin"] {
+        let mut member = outer.by_name_decrypt(name, password.as_bytes()).unwrap();
+        assert_eq!(member.compression(), CompressionMethod::Stored);
+        std::io::copy(
+            &mut member,
+            &mut fs::File::create(slices.join(name)).unwrap(),
+        )
+        .unwrap();
+    }
+    let mut job = ready_jobs(&slices).pop().unwrap();
+    assert_eq!(job.archive_format.as_deref(), Some("7z"));
+    let settings = EngineSettings::default();
+    let mut vault = PasswordVault::open(&tmp.join("vault.json"));
+    inspect_job(
+        &mut job,
+        &mut vault,
+        &settings,
+        &[(password.into(), "test".into())],
+    );
+    assert!(job.members[0].is_encrypted);
+    let out = tmp.join("recovered");
+    extract_job_single(
+        &mut job,
+        &mut vault,
+        &settings,
+        &DestinationPolicy::FlatInDirectory(out.clone()),
+        None,
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(fs::read(out.join("note.bin")).unwrap(), payload);
+}
+
+#[test]
+fn phase6_cancel_pack_removes_stage_and_sibling_lock() {
+    use crate::packer::{execute_pack, PackError, PackRequest};
+    let tmp = TempDir::new("cancel-pack");
+    let src = tmp.join("large.bin");
+    fs::File::create(&src)
+        .unwrap()
+        .set_len(64 * 1024 * 1024)
+        .unwrap();
+    let dest = tmp.join("dest");
+    let data = tmp.join("data");
+    fs::create_dir(&dest).unwrap();
+    fs::create_dir(&data).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let recipe = crate::recipes::builtin_presets().remove(0);
+    let result = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            execute_pack(PackRequest {
+                recipe_id: Some(&recipe.id),
+                recipe: &recipe,
+                sources: &[src],
+                dest_dir: &dest,
+                base_stem: "clip",
+                password: None,
+                settings: &EngineSettings::default(),
+                data_dir: &data,
+                vault: None,
+                start_mode: crate::pack_verify::StartMode::FullPipeline,
+                payload_format: None,
+                cancel: Arc::clone(&cancel),
+            })
+        });
+        while !worker.is_finished() {
+            if fs::read_dir(&dest).unwrap().flatten().any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".unveilzip_stage_pack_")
+                    && e.path().is_dir()
+            }) {
+                cancel.store(true, Ordering::Relaxed);
+                break;
+            }
+            std::thread::yield_now();
+        }
+        worker.join().unwrap()
+    });
+    assert!(matches!(result, Err(PackError::Cancelled)), "{result:?}");
+    // The stage directory and its sibling .lock are both under dest.
+    let leftovers: Vec<_> = fs::read_dir(&dest)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn zip_removal_refreshes_queue_before_next_edit() {
+    let tmp = TempDir::new("queue-edit");
+    let archive = tmp.join("list.zip");
+    fs::write(
+        &archive,
+        make_zip_bytes(&[("a", b"one"), ("b", b"two"), ("c", b"three")], None, true),
+    )
+    .unwrap();
+    let bridge = AppBridge::new(&tmp.join("data"));
+    let (ids, _) = bridge.enqueue_paths(std::slice::from_ref(&archive), false);
+    let mut job = bridge.get_bootstrap_state(false)["jobs"][0].clone();
+    for remaining in [vec!["b", "c"], vec!["c"]] {
+        let index = job["members"][0]["entryIndex"].clone();
+        let res = bridge
+            .dispatch(
+                "zip_edit",
+                vec![ids[0].clone().into(), "remove".into(), index],
+            )
+            .unwrap();
+        assert_eq!(res["ok"], true);
+        job = res["state"]["jobs"][0].clone();
+        assert_eq!(job["status"], "ready", "{}", job["statusMessage"]);
+        let size = fs::metadata(&archive).unwrap().len();
+        assert_eq!(job["totalBytes"], size);
+        assert_eq!(job["expectedTotalBytes"], size);
+        assert_eq!(job["parts"][0]["size"], size);
+        let names: Vec<_> = job["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, remaining);
+        let zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
+        assert_eq!(
+            zip.file_names().collect::<Result<Vec<_>, _>>().unwrap(),
+            remaining
+        );
+    }
+}
+
+#[test]
+fn unzip_to_keeps_source_when_only_one_file_is_checked() {
+    struct PickFolder(PathBuf);
+    impl UiHost for PickFolder {
+        fn emit(&self, _: &str, _: Value) {}
+        fn set_mini_orb(&self, _: bool) {}
+        fn pick_files(&self, _: &str) -> Vec<PathBuf> {
+            vec![]
+        }
+        fn pick_folder(&self, _: &str) -> Option<PathBuf> {
+            Some(self.0.clone())
+        }
+        fn pick_seven_zip_file(&self, _: &str) -> Option<PathBuf> {
+            None
+        }
+    }
+    let tmp = TempDir::new("unzip-to");
+    let source = tmp.join("pair.zip");
+    let bytes = make_zip_bytes(&[("skip.txt", b"skip"), ("take.txt", b"take")], None, true);
+    fs::write(&source, &bytes).unwrap();
+    let bridge = AppBridge::new_headless(&tmp.join("data"), true);
+    let dest = tmp.join("chosen");
+    fs::create_dir(&dest).unwrap();
+    bridge.set_host(Arc::new(PickFolder(dest.clone())));
+    let (ids, _) = bridge.enqueue_paths(std::slice::from_ref(&source), false);
+    let args = vec![serde_json::json!(ids), true.into(), serde_json::json!([1])];
+    assert_eq!(
+        bridge.dispatch("extract_jobs_async", args).unwrap()["started"],
+        true
+    );
+    wait_until_idle(&bridge);
+    let state = bridge.get_bootstrap_state(false);
+    let job = &state["jobs"][0];
+    assert_eq!(job["status"], "done");
+    let dir = Path::new(job["outputDir"].as_str().unwrap());
+    assert!(dir.starts_with(dest));
+    assert_eq!(fs::read(dir.join("take.txt")).unwrap(), b"take");
+    assert!(
+        !dir.join("skip.txt").exists(),
+        "unchecked file extracted, source exists = {}",
+        source.exists()
+    );
+    assert_eq!(fs::read(source).unwrap(), bytes);
+    assert_eq!(state["history"][0]["sources_deleted"], false);
+}
+
+#[test]
+fn unzip_untouched_member_window_extracts_all_501_files() {
+    let tmp = TempDir::new("unzip-window");
+    let archive = tmp.join("many.zip");
+    let names: Vec<_> = (0..501).map(|n| format!("file{n}.txt")).collect();
+    let entries: Vec<_> = names
+        .iter()
+        .map(|name| (name.as_str(), name.as_bytes()))
+        .collect();
+    fs::write(&archive, make_zip_bytes(&entries, None, true)).unwrap();
+    let bridge = AppBridge::new_headless(&tmp.join("data"), false);
+    let (ids, _) = bridge.enqueue_paths(&[archive], false);
+    let state = bridge.get_bootstrap_state(false);
+    let job = &state["jobs"][0];
+    assert_eq!(job["members"].as_array().unwrap().len(), 500);
+    assert_eq!(job["memberTotalCount"], 501);
+    let args = vec![serde_json::json!(ids), false.into(), Value::Null];
+    assert_eq!(
+        bridge.dispatch("extract_jobs_async", args).unwrap()["started"],
+        true
+    );
+    wait_until_idle(&bridge);
+    let state = bridge.get_bootstrap_state(false);
+    let job = &state["jobs"][0];
+    assert_eq!(job["status"], "done");
+    let dir = Path::new(job["outputDir"].as_str().unwrap());
+    for name in names {
+        assert_eq!(fs::read(dir.join(&name)).unwrap(), name.as_bytes());
+    }
+}
+
+#[test]
+fn standard_zip_honors_explicit_pack_password() {
+    use crate::cli::{parse_launch, LaunchCommand};
+    use crate::pack_verify::StartMode;
+    let tmp = TempDir::new("explicit-password");
+    let source = tmp.join("report.txt");
+    fs::write(&source, b"contents").unwrap();
+    let args = vec![
+        "--pack".into(),
+        "--recipe".into(),
+        "standard-zip".into(),
+        "-p".into(),
+        "example".into(),
+        source.display().to_string(),
+    ];
+    let LaunchCommand::HeadlessPack {
+        paths,
+        recipe_id,
+        password,
+        ..
+    } = parse_launch(&args).unwrap()
+    else {
+        panic!("expected headless pack")
+    };
+    let recipe = crate::recipes::builtin_presets()
+        .into_iter()
+        .find(|r| Some(&r.id) == recipe_id.as_ref())
+        .unwrap();
+    let out = run_execute(
+        &tmp,
+        &recipe,
+        &paths,
+        &tmp.join("out"),
+        "report",
+        password,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .unwrap();
+    let mut zip = zip::ZipArchive::new(fs::File::open(&out.created[0]).unwrap()).unwrap();
+    assert!(
+        zip.by_index(0).is_err(),
+        "report.txt is readable without a password"
+    );
+    let mut contents = Vec::new();
+    zip.by_index_decrypt(0, b"example")
+        .unwrap()
+        .read_to_end(&mut contents)
+        .unwrap();
+    assert_eq!(contents, b"contents");
+}
+
+#[test]
+fn adding_to_unlocked_zip_preserves_aes_and_password() {
+    let tmp = TempDir::new("add-aes");
+    let archive = tmp.join("private.zip");
+    let source = tmp.join("new.txt");
+    fs::write(&source, b"new").unwrap();
+    fs::write(
+        &archive,
+        make_zip_bytes(&[("old.txt", b"old")], Some("example"), true),
+    )
+    .unwrap();
+    let bridge = AppBridge::new(&tmp.join("data"));
+    let (ids, _) = bridge.enqueue_paths(std::slice::from_ref(&archive), false);
+    assert!(bridge.try_job_password(&ids[0], "example", false).0);
+    let res = bridge
+        .dispatch(
+            "zip_edit",
+            vec![
+                ids[0].clone().into(),
+                "add".into(),
+                "new.txt".into(),
+                source.display().to_string().into(),
+            ],
+        )
+        .unwrap();
+    assert_eq!(res["ok"], true);
+    let mut zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
+    for (index, expected) in [b"old", b"new"].iter().enumerate() {
+        assert!(
+            zip.by_index(index).is_err(),
+            "member {index} is readable without a password"
+        );
+        assert_eq!(
+            zip.get_aes_verification_key_and_salt(index)
+                .unwrap()
+                .unwrap()
+                .aes_mode,
+            AesMode::Aes256
+        );
+        let mut data = Vec::new();
+        zip.by_index_decrypt(index, b"example")
+            .unwrap()
+            .read_to_end(&mut data)
+            .unwrap();
+        assert_eq!(&data, expected);
+    }
+    assert_eq!(res["state"]["jobs"][0]["status"], "ready");
+}
+
+#[test]
+fn packing_20001_files_keeps_every_member() {
+    let tmp = TempDir::new("many-files");
+    let folder = tmp.join("folder");
+    fs::create_dir(&folder).unwrap();
+    for i in 0..20_001 {
+        fs::write(folder.join(i.to_string()), b"x").unwrap();
+    }
+    let out = run_execute(
+        &tmp,
+        &crate::recipes::builtin_presets().remove(0),
+        &[folder],
+        &tmp.join("out"),
+        "many",
+        None,
+        crate::pack_verify::StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .unwrap();
+    let zip = zip::ZipArchive::new(fs::File::open(&out.created[0]).unwrap()).unwrap();
+    assert_eq!(zip.len(), 20_001);
+    for i in 0..20_001 {
+        assert!(
+            zip.index_for_name(&format!("folder/{i}")).is_some(),
+            "missing folder/{i}"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn repair_recipe(tmp: &TempDir) -> (crate::recipes::Recipe, EngineSettings) {
+    use crate::recipes::*;
+    use std::os::unix::fs::PermissionsExt;
+    let tool = tmp.join("par2");
+    fs::write(
+        &tool,
+        r#"#!/bin/sh
+if [ "$1" != "create" ]; then
+  echo 'create [options] <par2 file> [files]'
+  exit 0
+fi
+printf 'PAR2' > "$4"
+printf 'VOL' > "${4%.par2}.vol000+01.par2"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut recipe = builtin_presets().remove(0);
+    recipe.stages.push(RecipeStage::ParityPar2 {
+        enabled: true,
+        redundancy_pct: 5,
+    });
+    (
+        recipe,
+        EngineSettings {
+            par2_path: tool.display().to_string(),
+            ..EngineSettings::default()
+        },
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn ask_checks_final_repair_sidecar_name() {
+    let tmp = TempDir::new("ask-sidecar");
+    let (mut recipe, settings) = repair_recipe(&tmp);
+    recipe.conflict_policy = crate::recipes::ConflictPolicy::Ask;
+    let src = tmp.join("report.txt");
+    fs::write(&src, b"report").unwrap();
+    let dest = tmp.join("out");
+    fs::create_dir(&dest).unwrap();
+    let sidecar = dest.join("report.par2");
+    fs::write(&sidecar, b"existing repair data").unwrap();
+    let result = pack_in_time(
+        recipe,
+        vec![src],
+        dest.clone(),
+        "report",
+        None,
+        settings,
+        tmp.join("data"),
+    );
+    assert_eq!(fs::read(sidecar).unwrap(), b"existing repair data");
+    assert!(result.unwrap_err().contains("collision"));
+    assert_eq!(fs::read_dir(dest).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn repair_sidecar_never_replaces_par2_named_zip_in_history() {
+    use crate::recipes::{RecipeStage, RenamePattern};
+    let tmp = TempDir::new("par2-history");
+    let (mut recipe, settings) = repair_recipe(&tmp);
+    recipe.stages.insert(
+        1,
+        RecipeStage::Rename {
+            enabled: true,
+            pattern: RenamePattern::KeepStem,
+            suffix: Some("par2".into()),
+        },
+    );
+    let src = tmp.join("report.txt");
+    fs::write(&src, b"report").unwrap();
+    let data = tmp.join("data");
+    fs::create_dir(&data).unwrap();
+    fs::write(
+        data.join("settings.json"),
+        serde_json::to_vec(&settings).unwrap(),
+    )
+    .unwrap();
+    let bridge = AppBridge::new(&data);
+    bridge
+        .dispatch("add_pack_sources", vec![serde_json::json!([src])])
+        .unwrap();
+    let dest = tmp.join("out");
+    let started = bridge
+        .dispatch(
+            "pack_jobs_async",
+            vec![
+                serde_json::json!(recipe),
+                serde_json::json!(dest),
+                "report".into(),
+            ],
+        )
+        .unwrap();
+    assert_eq!(started["status"], "started");
+    wait_pack_idle(&bridge);
+    let state = bridge.get_bootstrap_state(false);
+    let created: Vec<PathBuf> =
+        serde_json::from_value(state["history"][0]["created_paths"].clone()).unwrap();
+    assert_eq!(created.len(), 3);
+    assert_eq!(
+        created
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        3,
+        "{created:?}"
+    );
+    let mut zip = zip::ZipArchive::new(fs::File::open(dest.join("report.par2")).unwrap()).unwrap();
+    let mut text = String::new();
+    zip.by_name("report.txt")
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    assert_eq!(text, "report");
+    assert!(created.iter().any(|p| fs::read(p).unwrap() == b"PAR2"));
+    assert!(created.iter().any(|p| fs::read(p).unwrap() == b"VOL"));
+}
+
+#[test]
+fn zip_part_count_uses_finished_archive_for_file_and_folder() {
+    use crate::pack_verify::StartMode;
+    use crate::recipes::*;
+    let tmp = TempDir::new("count-file-folder");
+    let mut recipe = builtin_presets().remove(0);
+    if let RecipeStage::Compress { level, .. } = &mut recipe.stages[0] {
+        *level = CompressionLevel::Store;
+    }
+    recipe.stages.push(RecipeStage::Split {
+        enabled: true,
+        mode: SplitMode::RawPartCount { count: 2 },
+    });
+    let folder = tmp.join("folder");
+    fs::create_dir(&folder).unwrap();
+    let src = folder.join("blob.bin");
+    let payload = vec![8u8; 1024 * 1024];
+    fs::write(&src, &payload).unwrap();
+    let pack = |path: &PathBuf, dest: &str| {
+        run_execute(
+            &tmp,
+            &recipe,
+            std::slice::from_ref(path),
+            &tmp.join(dest),
+            "blob",
+            None,
+            StartMode::FullPipeline,
+            None,
+            None,
+        )
+    };
+    let file = pack(&src, "single").unwrap();
+    let dir = pack(&folder, "nested").unwrap();
+    assert_eq!([file.created.len(), dir.created.len()], [2, 2]);
+    for out in [file, dir] {
+        let joined: Vec<u8> = out
+            .created
+            .iter()
+            .flat_map(|p| fs::read(p).unwrap())
+            .collect();
+        let mut zip = zip::ZipArchive::new(Cursor::new(joined)).unwrap();
+        let mut contents = Vec::new();
+        zip.by_index(0).unwrap().read_to_end(&mut contents).unwrap();
+        assert_eq!(contents, payload);
+    }
+    fs::write(&src, b"small").unwrap();
+    assert!(pack(&src, "small").is_err());
+    assert!(
+        !tmp.join("small").exists() || fs::read_dir(tmp.join("small")).unwrap().next().is_none()
+    );
+}
+
+#[test]
+fn numbered_rename_auto_suffix_finds_next_free_name() {
+    use crate::pack_verify::StartMode;
+    use crate::recipes::*;
+    let tmp = TempDir::new("numbered-rename");
+    let mut recipe = builtin_presets().remove(0);
+    recipe.stages.push(RecipeStage::Rename {
+        enabled: true,
+        pattern: RenamePattern::Sequential {
+            prefix: "part".into(),
+            pad: 4,
+        },
+        suffix: Some("jpg".into()),
+    });
+    let src = tmp.join("report.txt");
+    let dest = tmp.join("out");
+    for n in 1..=2 {
+        fs::write(&src, n.to_string()).unwrap();
+        let out = run_execute(
+            &tmp,
+            &recipe,
+            std::slice::from_ref(&src),
+            &dest,
+            "report",
+            None,
+            StartMode::FullPipeline,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.created, [dest.join(format!("part{n:04}.jpg"))]);
+    }
+    for n in 1..=2 {
+        let mut zip =
+            zip::ZipArchive::new(fs::File::open(dest.join(format!("part{n:04}.jpg"))).unwrap())
+                .unwrap();
+        let mut text = String::new();
+        zip.by_index(0).unwrap().read_to_string(&mut text).unwrap();
+        assert_eq!(text, n.to_string());
+    }
+}
+
+#[test]
+fn random_comment_replaces_existing_note_on_remask_and_after_rename() {
+    use crate::pack_verify::StartMode;
+    use crate::recipes::*;
+    let tmp = TempDir::new("comment-after-rename");
+    let src = tmp.join("input.zip");
+    let original = stored_zip("report.txt", b"report", "old comment");
+    fs::write(&src, &original).unwrap();
+    let mut lengths = Vec::new();
+    for (mode, ext) in [
+        (StartMode::ReMaskOnly, "zip"),
+        (StartMode::FullPipeline, "jpg"),
+    ] {
+        let mut recipe = builtin_presets().remove(0);
+        if mode == StartMode::FullPipeline {
+            recipe.stages.push(RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::KeepStem,
+                suffix: Some(ext.into()),
+            });
+        }
+        recipe.stages.push(RecipeStage::RandomZipComment {
+            enabled: true,
+            byte_len: 32,
+        });
+        let out = run_execute(
+            &tmp,
+            &recipe,
+            std::slice::from_ref(&src),
+            &tmp.join("out"),
+            "result",
+            None,
+            mode,
+            Some(PackFormat::Zip),
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.created, [tmp.join(&format!("out/result.{ext}"))]);
+        assert_eq!(fs::read(&src).unwrap(), original);
+        let bytes = fs::read(&out.created[0]).unwrap();
+        let mut zip = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        lengths.push(zip.comment().len());
+        let mut body = Vec::new();
+        zip.by_index(0).unwrap().read_to_end(&mut body).unwrap();
+        if mode == StartMode::ReMaskOnly {
+            assert_eq!(body, b"report");
+        } else {
+            assert_eq!(body, original);
+        }
+    }
+    assert_eq!(lengths, [32, 32]);
 }

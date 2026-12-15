@@ -1,13 +1,13 @@
 use crate::grouper::group_paths_into_jobs;
 use crate::models::{
-    is_windows_device_name, ui_error_from_engine, ui_msg, ArchiveJob, ArchiveMember,
-    EngineSettings, ExtractError, ExtractProgress, NestedLayerReport, SourceDisposal,
-    SourceDisposalOutcome, PW_OUTER, PW_SAVED,
+    is_windows_device_name, member_is_selected, ui_error_from_engine, ui_msg, ArchiveJob,
+    ArchiveMember, EngineSettings, ExtractError, ExtractProgress, MemberSelector,
+    NestedLayerReport, SourceDisposal, SourceDisposalOutcome, PW_OUTER, PW_SAVED,
 };
 use crate::sevenz::{
     extract_7z_builtin, extract_with_external_7z, find_seven_zip, inspect_7z_builtin,
-    inspect_with_external_7z, is_risky_filename, sanitize_member_relpath, Builtin7zExtractFail,
-    Builtin7zInspect,
+    inspect_with_external_7z, is_risky_filename, read_7z_entry_capped, sanitize_member_relpath,
+    test_7z_external_job, Builtin7zExtractFail, Builtin7zInspect,
 };
 use crate::streams::{open_raw_stream, open_spanned_zip_stream, VirtualSplitStream};
 use crate::vault::PasswordVault;
@@ -15,7 +15,9 @@ use crate::win32::{
     long_path, long_path_no_follow, remove_regular_file_no_follow, remove_tree,
     send_to_recycle_bin, write_zone_identifier,
 };
+use crc32fast::Hasher as Crc32Hasher;
 use encoding_rs::{BIG5, EUC_KR, GB18030, SHIFT_JIS};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -972,7 +974,7 @@ fn live_directory_symlink(path: &Path) -> io::Result<bool> {
     Err(io::Error::other("refusing to follow a directory symlink"))
 }
 
-fn refuse_live_directory_symlink(path: &Path) -> io::Result<()> {
+pub(crate) fn refuse_live_directory_symlink(path: &Path) -> io::Result<()> {
     if live_directory_symlink(path)? {
         Err(io::Error::other(format!(
             "refusing to follow directory symlink {}",
@@ -986,7 +988,7 @@ fn refuse_live_directory_symlink(path: &Path) -> io::Result<()> {
 /// Cross-filesystem fallback for `promote_stage`. `fs::copy` follows a symlink
 /// at `dst` and would create a dangling target outside the destination. If
 /// `dst` is a symlink, unlink that link and copy onto the name it occupied.
-fn copy_without_following_dest_symlink(src: &Path, dst: &Path) -> io::Result<()> {
+pub(crate) fn copy_without_following_dest_symlink(src: &Path, dst: &Path) -> io::Result<()> {
     let dst = strip_trailing_separators(dst);
     if let Ok(meta) = fs::symlink_metadata(long_path_no_follow(&dst)) {
         if meta.file_type().is_symlink() {
@@ -1114,6 +1116,9 @@ fn emit_progress(
         written_bytes: written,
         total_bytes,
         indeterminate: false,
+        stage_label: None,
+        stage_index: None,
+        stage_total: None,
     });
 }
 
@@ -1131,6 +1136,7 @@ fn extract_zip_to_stage(
     settings: &EngineSettings,
     motw_raw: Option<&str>,
     cancel: &AtomicBool,
+    selected: Option<&[MemberSelector]>,
     on_progress: &mut dyn FnMut(&ExtractProgress),
 ) -> Result<usize, ExtractError> {
     let stream = open_job_zip_stream(job).map_err(|e| ExtractError::engine(e.to_string()))?;
@@ -1144,6 +1150,9 @@ fn extract_zip_to_stage(
 
     for i in 0..archive.len() {
         check_cancel(cancel)?;
+        if !member_is_selected(selected, i) {
+            continue;
+        }
         let member_opt = job.members.iter().find(|m| m.entry_index == i);
         // A decoded blank name must not fall back to the zip crate's raw-byte
         // name. That fallback is what wrote NBSP+U+25A0 for a bare BOM.
@@ -1267,6 +1276,7 @@ pub fn extract_job_single(
     vault: &mut PasswordVault,
     settings: &EngineSettings,
     policy: &DestinationPolicy,
+    selected_members: Option<Vec<MemberSelector>>,
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(&ExtractProgress),
 ) -> Result<(PathBuf, Vec<String>, usize), ExtractError> {
@@ -1286,6 +1296,7 @@ pub fn extract_job_single(
         vault,
         settings,
         policy,
+        selected_members.as_deref(),
         cancel,
         &mut visited,
         &inherited,
@@ -1299,6 +1310,7 @@ fn extract_job_recursive(
     vault: &mut PasswordVault,
     settings: &EngineSettings,
     policy: &DestinationPolicy,
+    selected_members: Option<&[MemberSelector]>,
     cancel: &AtomicBool,
     visited_sigs: &mut HashSet<Vec<String>>,
     inherited_passwords: &[(String, String)],
@@ -1373,6 +1385,7 @@ fn extract_job_recursive(
             settings,
             motw_raw.as_deref(),
             cancel,
+            selected_members,
             on_progress,
         ) {
             Ok(b) => b,
@@ -1386,6 +1399,7 @@ fn extract_job_recursive(
             settings,
             motw_raw.as_deref(),
             cancel,
+            selected_members,
             on_progress,
         ) {
             Ok((_files, b, clean)) => {
@@ -1409,6 +1423,7 @@ fn extract_job_recursive(
                     settings,
                     motw_raw.as_deref(),
                     cancel,
+                    selected_members,
                     on_progress,
                 ) {
                     Ok((_files, b)) => b,
@@ -1435,6 +1450,7 @@ fn extract_job_recursive(
             settings,
             motw_raw.as_deref(),
             cancel,
+            selected_members,
             on_progress,
         ) {
             Ok((_files, b)) => b,
@@ -1516,6 +1532,9 @@ fn extract_job_recursive(
         written_bytes: total_bytes,
         total_bytes,
         indeterminate: false,
+        stage_label: None,
+        stage_index: None,
+        stage_total: None,
     });
     Ok((final_dir, created_paths, total_blocked))
 }
@@ -1624,6 +1643,7 @@ fn run_nested_pass(
                     vault,
                     settings,
                     &policy,
+                    None,
                     cancel,
                     visited_sigs,
                     inherited_passwords,
@@ -1709,7 +1729,13 @@ pub fn dispose_job_sources(
     created_paths: &[String],
     blocked: usize,
     app_data_dir: Option<&Path>,
+    selected_members: Option<&[MemberSelector]>,
 ) -> SourceDisposalOutcome {
+    // A partial extract did not write every member. Recycling or deleting the
+    // only copy would destroy the entries the user left in the archive.
+    if selected_members.is_some() {
+        return SourceDisposalOutcome::default();
+    }
     match disposal {
         SourceDisposal::Keep => SourceDisposalOutcome::default(),
         SourceDisposal::Recycle => {
@@ -1852,6 +1878,289 @@ fn output_protection(created_paths: &[String]) -> Option<(HashSet<PathBuf>, Vec<
         exact.insert(canon);
     }
     Some((exact, dirs))
+}
+
+pub const PREVIEW_LIMIT: u64 = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemberPreview {
+    Text(String),
+    Image { mime: &'static str, bytes: Vec<u8> },
+    Rejected,
+    TooLarge,
+    Missing,
+}
+
+#[derive(Debug, Clone)]
+pub struct MemberPage {
+    pub total: usize,
+    pub members: Vec<ArchiveMember>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamHash {
+    pub size: u64,
+    pub crc32: u32,
+    pub sha256: String,
+}
+
+pub fn list_job_members(
+    members: &[ArchiveMember],
+    offset: usize,
+    limit: usize,
+    query: &str,
+) -> MemberPage {
+    let limit = limit.clamp(1, 500);
+    let needle = query.trim().to_lowercase();
+    let matched: Vec<&ArchiveMember> = members
+        .iter()
+        .filter(|member| needle.is_empty() || member.display_name.to_lowercase().contains(&needle))
+        .collect();
+    let total = matched.len();
+    let page = matched
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .cloned()
+        .collect();
+    MemberPage {
+        total,
+        members: page,
+    }
+}
+
+pub fn hash_file(path: &Path) -> io::Result<StreamHash> {
+    let mut file = File::open(long_path_no_follow(path))?;
+    let mut crc = Crc32Hasher::new();
+    let mut sha = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        crc.update(&buf[..n]);
+        sha.update(&buf[..n]);
+        size += n as u64;
+    }
+    let sha256 = sha
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(StreamHash {
+        size,
+        crc32: crc.finalize(),
+        sha256,
+    })
+}
+
+pub fn preview_archive_member(
+    job: &ArchiveJob,
+    entry_index: usize,
+) -> Result<MemberPreview, ExtractError> {
+    let Some(member) = job.members.iter().find(|m| m.entry_index == entry_index) else {
+        return Ok(MemberPreview::Missing);
+    };
+    if member.is_dir || member.is_symlink {
+        return Ok(MemberPreview::Rejected);
+    }
+    let fmt = job.archive_format.as_deref().unwrap_or("");
+    let capped = if fmt == "zip" {
+        read_zip_entry_capped(job, entry_index)?
+    } else if fmt == "7z" && job.backend != "7z" {
+        read_7z_entry_capped(job, entry_index, PREVIEW_LIMIT)?
+    } else {
+        return Ok(MemberPreview::Rejected);
+    };
+    match capped {
+        None => Ok(MemberPreview::Missing),
+        Some(Err(())) => Ok(MemberPreview::TooLarge),
+        Some(Ok(bytes)) => Ok(classify_preview_bytes(
+            &member.display_name,
+            &bytes,
+            preview_encoding(job),
+        )),
+    }
+}
+
+pub fn classify_preview_bytes(name: &str, bytes: &[u8], encoding: &str) -> MemberPreview {
+    if looks_like_markup(name, bytes) {
+        return MemberPreview::Rejected;
+    }
+    if let Some(mime) = image_mime(bytes) {
+        return MemberPreview::Image {
+            mime,
+            bytes: bytes.to_vec(),
+        };
+    }
+    let (text, _) = decode_bytes(bytes, encoding);
+    MemberPreview::Text(text)
+}
+
+fn preview_encoding(job: &ArchiveJob) -> &str {
+    if !job.selected_encoding.is_empty() && job.selected_encoding != "auto" {
+        return job.selected_encoding.as_str();
+    }
+    if job.detected_encoding.is_empty() {
+        "utf-8"
+    } else {
+        job.detected_encoding.as_str()
+    }
+}
+
+fn looks_like_markup(name: &str, bytes: &[u8]) -> bool {
+    let leaf = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let ext = leaf.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    if matches!(ext.as_str(), "svg" | "svgz" | "html" | "htm" | "xhtml") {
+        return true;
+    }
+    let trimmed = trim_preview_head(bytes);
+    let head = &trimmed[..trimmed.len().min(64)];
+    let lower = head.to_ascii_lowercase();
+    lower.starts_with(b"<svg")
+        || lower.starts_with(b"<html")
+        || lower.starts_with(b"<!doctype")
+        || lower.starts_with(b"<head")
+        || lower.starts_with(b"<body")
+        || lower.starts_with(b"<script")
+        || (lower.starts_with(b"<?xml")
+            && trimmed
+                .windows(4)
+                .any(|window| window.eq_ignore_ascii_case(b"<svg")))
+}
+
+fn trim_preview_head(bytes: &[u8]) -> &[u8] {
+    let mut rest = bytes;
+    if rest.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        rest = &rest[3..];
+    }
+    while rest.first().is_some_and(|byte| byte.is_ascii_whitespace()) {
+        rest = &rest[1..];
+    }
+    rest
+}
+
+fn image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn read_capped<R: Read>(reader: &mut R, limit: u64) -> io::Result<Result<Vec<u8>, ()>> {
+    let mut limited = Read::take(reader, limit + 1);
+    let mut buf = Vec::new();
+    limited.read_to_end(&mut buf)?;
+    if buf.len() as u64 > limit {
+        Ok(Err(()))
+    } else {
+        Ok(Ok(buf))
+    }
+}
+
+fn read_zip_entry_capped(
+    job: &ArchiveJob,
+    entry_index: usize,
+) -> Result<Option<Result<Vec<u8>, ()>>, ExtractError> {
+    let stream = open_job_zip_stream(job).map_err(|err| ExtractError::engine(err.to_string()))?;
+    let mut archive =
+        ZipArchive::new(stream).map_err(|err| ExtractError::engine(err.to_string()))?;
+    if entry_index >= archive.len() {
+        return Ok(None);
+    }
+    let encrypted = job
+        .members
+        .iter()
+        .find(|member| member.entry_index == entry_index)
+        .is_some_and(|member| member.is_encrypted);
+    let mut zf = match (&job.matched_password, encrypted) {
+        (Some(password), true) => archive
+            .by_index_decrypt(entry_index, password.as_bytes())
+            .map_err(|err| ExtractError::engine(err.to_string()))?,
+        _ => archive
+            .by_index(entry_index)
+            .map_err(|err| ExtractError::engine(err.to_string()))?,
+    };
+    read_capped(&mut zf, PREVIEW_LIMIT)
+        .map(Some)
+        .map_err(|err| ExtractError::engine(err.to_string()))
+}
+
+pub fn test_archive_job(
+    job: &ArchiveJob,
+    settings: &EngineSettings,
+    cancel: &AtomicBool,
+) -> Result<bool, ExtractError> {
+    check_cancel(cancel)?;
+    let fmt = job.archive_format.as_deref().unwrap_or("");
+    if fmt == "zip" {
+        return test_zip_job(job, cancel);
+    }
+    if fmt == "7z" && job.backend != "7z" {
+        return crate::sevenz::test_7z_builtin_job(job, cancel);
+    }
+    let Some(exe) = find_seven_zip(&settings.seven_zip_path) else {
+        return Err(ExtractError::engine("External 7z.exe not configured."));
+    };
+    test_7z_external_job(
+        &exe,
+        job,
+        job.matched_password.as_deref().unwrap_or(""),
+        cancel,
+    )
+}
+
+fn copy_to_sink<R: Read>(reader: &mut R, cancel: &AtomicBool) -> Result<(), ExtractError> {
+    let mut buf = [0u8; 65536];
+    let mut sink = std::io::sink();
+    loop {
+        check_cancel(cancel)?;
+        let n = reader
+            .read(&mut buf)
+            .map_err(|err| ExtractError::engine(err.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        sink.write_all(&buf[..n])
+            .map_err(|err| ExtractError::engine(err.to_string()))?;
+    }
+    Ok(())
+}
+
+fn test_zip_job(job: &ArchiveJob, cancel: &AtomicBool) -> Result<bool, ExtractError> {
+    let stream = open_job_zip_stream(job).map_err(|err| ExtractError::engine(err.to_string()))?;
+    let mut archive =
+        ZipArchive::new(stream).map_err(|err| ExtractError::engine(err.to_string()))?;
+    for index in 0..archive.len() {
+        check_cancel(cancel)?;
+        let encrypted = job
+            .members
+            .iter()
+            .find(|member| member.entry_index == index)
+            .is_some_and(|member| member.is_encrypted);
+        let mut zf = match (&job.matched_password, encrypted) {
+            (Some(password), true) => archive
+                .by_index_decrypt(index, password.as_bytes())
+                .map_err(|err| ExtractError::engine(err.to_string()))?,
+            _ => archive
+                .by_index(index)
+                .map_err(|err| ExtractError::engine(err.to_string()))?,
+        };
+        if zf.is_dir() {
+            continue;
+        }
+        copy_to_sink(&mut zf, cancel)?;
+    }
+    Ok(true)
 }
 
 #[cfg(all(test, unix))]

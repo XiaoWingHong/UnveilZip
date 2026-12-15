@@ -82,7 +82,7 @@ const i18n = JSON.parse(readFileSync(join(root, "assets/i18n.json"), "utf8"));
 const proofDir = "/tmp/unveilzip-ui-proof";
 mkdirSync(proofDir, { recursive: true });
 
-const KEY_RE = /\b(?:status|filter|btn|nav|drop|queue|insp|vault|history|settings|modal|orb|toast|rail|app|msg|warn|err|pwSource|dialog|lang)\.[a-z0-9_]+\b/i;
+const KEY_RE = /\b(?:status|filter|btn|nav|drop|queue|insp|vault|history|settings|modal|orb|toast|rail|app|msg|warn|err|pwSource|dialog|lang|pack)\.[a-z0-9_]+\b/i;
 const PLACEHOLDER_RE = /\{[a-zA-Z_][a-zA-Z0-9_]*\}/;
 const FORENSIC = [
   /\b0x[0-9a-fA-F]{4,}\b/,
@@ -103,10 +103,13 @@ const FORENSIC = [
   "rar_volume",
 ];
 
-function settings(locale) {
+function settings(locale, extra = {}) {
   return {
     language: locale,
     theme: "light",
+    orb_drop_mode: "auto",
+    default_recipe_id: "standard-zip",
+    ...extra,
     output_mode: "sibling_smart",
     fixed_output_dir: "",
     default_encoding: "auto",
@@ -225,7 +228,38 @@ function queueState(locale) {
     { ...real.photo, id: "photo1" },
     { ...real.targz, id: "targz1" },
   ];
-  return boot(locale, { jobs, history: historyRows(), vault: vaultRows(false) });
+  return boot(locale, {
+    jobs,
+    history: historyRows(),
+    vault: vaultRows(false),
+    recipes: [packRecipe()],
+    packSources: [],
+  });
+}
+
+function packRecipe() {
+  return {
+    schema_version: 1,
+    id: "standard-zip",
+    name: "standard-zip",
+    builtin: true,
+    pinned_slot: null,
+    bundle_mode: "single_bundle",
+    conflict_policy: "auto_suffix",
+    password_policy: { type: "none" },
+    verify_before_promote: true,
+    auto_copy_share_card: false,
+    stages: [{
+      type: "compress",
+      enabled: true,
+      format: "zip",
+      level: "normal",
+      encrypt_headers: false,
+      exclude_globs: [],
+      strip_metadata: false,
+      rar_recovery_pct: null,
+    }],
+  };
 }
 
 function historyRows() {
@@ -329,6 +363,14 @@ function dynamicStrings(state) {
     add(row.output_dir);
     add(row.password_label);
     add(row.disguise_label);
+  }
+  for (const recipe of state.recipes || []) {
+    add(recipe.name);
+    add(recipe.id);
+  }
+  for (const src of state.packSources || []) {
+    add(src.name);
+    add(src.path);
   }
   return out;
 }
@@ -435,13 +477,29 @@ async function show(state) {
   const expr = `(() => {
     const state = ${JSON.stringify(state)};
     const boot = async () => state;
+    // A fresh page load starts with no page-side orb or pack state. The page
+    // is reused across locales, so reset it here the way a reload would.
+    ui.orbRecipeMenu = false;
+    ui.packDraft = null;
+    ui.packRecipeId = null;
+    ui.packRecipeTold = null;
+    ui.packPreview = null;
+    ui.packResult = null;
+    ui.packInsp = "check";
+    ui.packPrompt = "";
+    window.__packCalls = 0;
+    window.__dropMode = "";
     window.pywebview = { api: {
       get_bootstrap_state: boot,
       parse_forum_text: async () => [],
-      update_settings: async () => ({ state }),
+      update_settings: async (patch) => {
+        state.settings = Object.assign({}, state.settings, patch);
+        return { state };
+      },
       browse_files: async () => ({ cancelled: true, added_ids: [], duplicates: 0 }),
       browse_folder: async () => ({ cancelled: true, added_ids: [], duplicates: 0 }),
-      extract_jobs_async: async () => {
+      extract_jobs_async: async (...args) => {
+        window.__extractArgs = args;
         const next = JSON.parse(JSON.stringify(state));
         let started = false;
         for (const item of next.jobs || []) {
@@ -454,8 +512,26 @@ async function show(state) {
         next.extracting = started;
         return { started, state: next };
       },
-      toggle_mini_orb: async () => ({ state, miniOrb: state.miniOrb }),
+      toggle_mini_orb: async (enabled) => {
+        state.miniOrb = enabled === undefined || enabled === null ? !state.miniOrb : Boolean(enabled);
+        return { ok: true, miniOrb: state.miniOrb, state };
+      },
       open_path: async () => true,
+      set_drop_mode: async (mode) => {
+        window.__dropMode = mode;
+        return { ok: true, dropMode: mode };
+      },
+      preview_pack: async () => ({ diagnostics: [], names: [], outputCount: 0, layerCount: 0, totalBytes: 0, peakStagingBytes: 0, freeBytes: null, locked: [] }),
+      add_pack_sources: async () => ({ cancelled: true }),
+      clear_pack_sources: async () => ({ state }),
+      set_pack_re_mask: async () => ({ state }),
+      pack_jobs_async: async () => {
+        window.__packCalls = (window.__packCalls || 0) + 1;
+        return { started: true, status: "started", state };
+      },
+      cancel_pack: async () => ({ ok: true }),
+      resolve_mixed_drop: async () => ({ ok: true, state }),
+      copy_share_card: async () => ({ ok: false }),
       retry_job: async () => ({ ok: true, state }),
     } };
     window.dispatchEvent(new Event("pywebviewready"));
@@ -467,17 +543,54 @@ async function show(state) {
 
 async function snap() {
   return evalJson(`(() => {
+    const orbEl = document.getElementById("orbShell");
+    const orbVisible = orbEl && !orbEl.classList.contains("hidden");
     const attrs = [];
-    for (const el of document.querySelectorAll("*")) {
+    for (const el of document.querySelectorAll(orbVisible ? "#orbShell *" : "*:not(#orbShell):not(#orbShell *)")) {
       for (const name of ["title", "aria-label", "placeholder"]) {
         const value = el.getAttribute(name);
         if (value) attrs.push(value);
       }
     }
     const doneBtn = document.querySelector('[data-filter="done"]');
+    const orbText = (id) => {
+      const node = document.getElementById(id);
+      if (!node) return "";
+      if (node.closest(".hidden")) return "";
+      if (node.offsetParent === null && getComputedStyle(node).position !== "fixed") return "";
+      return node.textContent.trim();
+    };
     return {
       text: document.body.innerText,
       attrs,
+      orb: orbVisible ? {
+        mode: orbText("orbModeLabel"),
+        title: orbText("orbTitle"),
+        sub: orbText("orbSub"),
+        browse: orbText("orbBrowseBtn"),
+        run: orbText("orbRunBtn"),
+        runDisabled: Boolean(document.getElementById("orbRunBtn") && document.getElementById("orbRunBtn").disabled),
+        review: Boolean(document.querySelector("#orbRunBtn.orb-review")),
+        menu: [...document.querySelectorAll("#orbRecipeMenu .orb-pop-item")].map((el) => el.textContent.trim()),
+        clipped: (() => {
+          const bad = [];
+          for (const el of document.querySelectorAll("#orbShell *")) {
+            if (el.classList.contains("hidden") || el.closest(".hidden")) continue;
+            const r = el.getBoundingClientRect();
+            if (r.width === 0 || r.height === 0) continue;
+            if (r.right > innerWidth + 0.5 || r.left < -0.5 || r.bottom > innerHeight + 0.5 || r.top < -0.5) {
+              bad.push(el.id || el.className || el.tagName);
+            }
+            if (el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).textOverflow !== "ellipsis") {
+              bad.push("overflow:" + (el.id || el.className || el.tagName));
+            }
+            if (el.scrollHeight > el.clientHeight + 1 && getComputedStyle(el).overflow === "visible") {
+              bad.push("vclip:" + (el.id || el.className || el.tagName));
+            }
+          }
+          return bad;
+        })(),
+      } : null,
       hex: document.querySelectorAll(".hex-box").length,
       footer: document.querySelectorAll(".insp-footer").length,
       encoding: document.querySelectorAll("#jobEncodingSel").length,
@@ -496,14 +609,47 @@ async function snap() {
   })()`);
 }
 
+async function openCompressStage(locale) {
+  await click('[data-nav="pack"]');
+  let view = await snap();
+  if (!view.text.includes(i18n[locale]["pack.level"])) {
+    await click(".pack-stage-head");
+    view = await snap();
+  }
+  return view;
+}
+
 async function click(selector) {
   const ok = await evalJson(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return false; el.click(); return true; })()`);
-  await new Promise((r) => setTimeout(r, 30));
+  await new Promise((r) => setTimeout(r, 120));
   return ok;
 }
 
 const failures = [];
 const shots = {};
+
+async function checkUnzipSelection() {
+  const members = Array.from({ length: 500 }, (_, entryIndex) => member(`file${entryIndex}.txt`, { entryIndex }));
+  const pair = job({ id: "pair", status: "ready", members: members.slice(0, 2) });
+  const large = { ...job({ id: "large", status: "ready", members }), memberTotalCount: 501, membersTruncated: true };
+  for (const [item, button, expected] of [
+    [pair, "extract-to", [["pair"], true, [1]]],
+    [large, "extract-one", [["large"], false, null]],
+  ]) {
+    await show(boot("en_US", { jobs: [item] }));
+    await click('[data-nav="queue"]');
+    await click(`[data-select-job="${item.id}"]`);
+    if (item === pair) await click('#memberTree input[type="checkbox"]');
+    await evalJson("window.__extractArgs = null");
+    await click(`[data-${button}="${item.id}"]`);
+    const args = await evalJson("window.__extractArgs");
+    if (JSON.stringify(args) !== JSON.stringify(expected)) {
+      failures.push(`${button} sent ${args?.[2]?.length ?? "no"} selected indexes for ${item.id}, expected ${JSON.stringify(expected)}`);
+    }
+  }
+}
+
+await checkUnzipSelection();
 
 for (const locale of ["zh_TW", "zh_CN", "en_US"]) {
   const state = queueState(locale);
@@ -615,6 +761,15 @@ for (const locale of ["zh_TW", "zh_CN", "en_US"]) {
   if (view.text.includes(hist2)) failures.push(`${locale}: history nested count includes archives that did not unpack`);
   await click('[data-nav="settings"]');
   failures.push(...problemsFor(`${locale} settings`, await snap(), state, locale));
+  const packView = await openCompressStage(locale);
+  failures.push(...problemsFor(`${locale} pack`, packView, state, locale));
+  if (!packView.text.includes(i18n[locale]["pack.level"])) {
+    failures.push(`${locale}: compress stage is missing pack.level`);
+  }
+  await click('[data-pack-tab="output"]');
+  failures.push(...problemsFor(`${locale} pack-output`, await snap(), state, locale));
+  await click('[data-pack-tab="check"]');
+  failures.push(...problemsFor(`${locale} pack-check`, await snap(), state, locale));
   await click("#btnPasteForum");
   failures.push(...problemsFor(`${locale} modal`, await snap(), state, locale));
   await click("#btnCloseForum");
@@ -623,9 +778,261 @@ for (const locale of ["zh_TW", "zh_CN", "en_US"]) {
   await show(locked);
   failures.push(...problemsFor(`${locale} vault-locked`, await snap(), locked, locale));
 
-  const orb = boot(locale, { miniOrb: true, jobs: state.jobs, vault: [], history: [] });
+  // The orb window is 470x96 logical pixels. Render the page at that size so
+  // the clipping check below measures the real orb layout, not a desktop one.
+  await send("Emulation.setDeviceMetricsOverride", { width: 470, height: 96, deviceScaleFactor: 1, mobile: false });
+  const orbViewport = await evalJson(`JSON.stringify({ w: innerWidth, h: innerHeight })`);
+  if (orbViewport !== '{"w":470,"h":96}') {
+    failures.push(`${locale}: orb viewport is ${orbViewport}, expected 470x96`);
+  }
+  const orb = boot(locale, {
+    miniOrb: true,
+    jobs: state.jobs,
+    vault: [],
+    history: [],
+    recipes: [packRecipe()],
+    packSources: [{ name: "notes.txt", path: "/tmp/notes.txt", bytes: 10 }],
+  });
   await show(orb);
-  failures.push(...problemsFor(`${locale} orb`, await snap(), orb, locale));
+  let orbView = await snap();
+  failures.push(...problemsFor(`${locale} orb`, orbView, orb, locale));
+  if (orbView.orb) {
+    if (orbView.orb.clipped.length) failures.push(`${locale}: orb clips at 470x96: ${orbView.orb.clipped.join(", ")}`);
+    if (orbView.orb.title !== i18n[locale]["orb.title"]) failures.push(`${locale}: orb title is ${JSON.stringify(orbView.orb.title)}`);
+    if (orbView.orb.mode !== i18n[locale]["orb.mode.auto"]) failures.push(`${locale}: orb starts in ${JSON.stringify(orbView.orb.mode)}, not Auto`);
+    if (orbView.orb.run !== i18n[locale]["btn.unveil"]) failures.push(`${locale}: auto orb run button is ${JSON.stringify(orbView.orb.run)}`);
+  } else {
+    failures.push(`${locale}: orb boot did not render #orbShell contents`);
+  }
+
+  await click("#orbModeBtn");
+  orbView = await snap();
+  failures.push(...problemsFor(`${locale} orb-unveil`, orbView, orb, locale));
+  if (orbView.orb && orbView.orb.mode !== i18n[locale]["orb.mode.unveil"]) {
+    failures.push(`${locale}: mode toggle did not reach Unveil, shows ${JSON.stringify(orbView.orb.mode)}`);
+  }
+  await click("#orbModeBtn");
+  orbView = await snap();
+  failures.push(...problemsFor(`${locale} orb-pack`, orbView, orb, locale));
+  if (orbView.orb) {
+    if (orbView.orb.mode !== i18n[locale]["orb.mode.pack"]) failures.push(`${locale}: mode toggle did not reach Pack, shows ${JSON.stringify(orbView.orb.mode)}`);
+    if (orbView.orb.run !== i18n[locale]["btn.pack"]) failures.push(`${locale}: pack orb run button is ${JSON.stringify(orbView.orb.run)}`);
+    if (orbView.orb.sub !== packRecipe().name) failures.push(`${locale}: pack orb does not show the recipe name, shows ${JSON.stringify(orbView.orb.sub)}`);
+    if (orbView.orb.clipped.length) failures.push(`${locale}: pack orb clips at 470x96: ${orbView.orb.clipped.join(", ")}`);
+  }
+  await click("#orbSub");
+  orbView = await snap();
+  if (!orbView.orb || !orbView.orb.menu.includes(packRecipe().name)) {
+    failures.push(`${locale}: recipe popover did not list recipes, shows ${JSON.stringify((orbView.orb || {}).menu)}`);
+  }
+  await click("#orbSub");
+
+  if (locale === "zh_TW" || locale === "en_US") {
+    const shot = await send("Page.captureScreenshot", { format: "png" });
+    const path = join(proofDir, `${locale}-orb.png`);
+    writeFileSync(path, Buffer.from(shot.result.data, "base64"));
+    shots[`${locale}-orb`] = path;
+  }
+
+  const readyPack = await evalJson(`(async () => {
+    window.__packCalls = 0;
+    window.__dropMode = "";
+    document.getElementById("orbRunBtn").click();
+    await new Promise((r) => setTimeout(r, 200));
+    return {
+      calls: window.__packCalls || 0,
+      orbHidden: document.getElementById("orbShell").classList.contains("hidden"),
+      appHidden: document.getElementById("appShell").classList.contains("hidden"),
+      dropMode: window.__dropMode || "",
+    };
+  })()`);
+  if (readyPack.calls < 1 || readyPack.orbHidden || !readyPack.appHidden || readyPack.dropMode) {
+    failures.push(`${locale}: ready pack click did not stay on the orb and call pack_jobs_async: ${JSON.stringify(readyPack)}`);
+  }
+
+  const orbIdle = boot(locale, {
+    miniOrb: true,
+    jobs: [],
+    vault: [],
+    history: [],
+    recipes: [packRecipe()],
+    packSources: [],
+  });
+  await show(orbIdle);
+  await click("#orbModeBtn");
+  await click("#orbModeBtn");
+  orbView = await snap();
+  failures.push(...problemsFor(`${locale} orb-idle`, orbView, orbIdle, locale));
+  if (!orbView.orb) {
+    failures.push(`${locale}: idle pack with no files did not render the orb`);
+  } else {
+    if (orbView.orb.sub !== packRecipe().name) {
+      failures.push(`${locale}: idle pack with no files hides the recipe, shows ${JSON.stringify(orbView.orb.sub)}`);
+    }
+    if (orbView.orb.review || orbView.orb.run === i18n[locale]["orb.reviewPill"]) {
+      failures.push(`${locale}: idle pack with no files shows the Review pill`);
+    }
+    if (orbView.orb.run !== i18n[locale]["btn.pack"]) {
+      failures.push(`${locale}: idle pack run button is ${JSON.stringify(orbView.orb.run)}`);
+    }
+    if (!orbView.orb.runDisabled) failures.push(`${locale}: idle pack with no files left Run enabled`);
+    if (orbView.orb.clipped.length) failures.push(`${locale}: idle pack orb clips at 470x96: ${orbView.orb.clipped.join(", ")}`);
+  }
+  await click("#orbSub");
+  orbView = await snap();
+  if (!orbView.orb || !orbView.orb.menu.includes(packRecipe().name)) {
+    failures.push(`${locale}: idle pack with no files did not list the recipe, shows ${JSON.stringify((orbView.orb || {}).menu)}`);
+  }
+  const subStay = await evalJson(`(async () => {
+    window.__dropMode = "";
+    document.getElementById("orbSub").dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 150));
+    return {
+      orbHidden: document.getElementById("orbShell").classList.contains("hidden"),
+      dropMode: window.__dropMode || "",
+    };
+  })()`);
+  if (subStay.orbHidden || subStay.dropMode) {
+    failures.push(`${locale}: double-click on the recipe subtitle left the orb: ${JSON.stringify(subStay)}`);
+  }
+  const orbRestore = await evalJson(`(async () => {
+    window.__dropMode = "";
+    document.getElementById("orbTitle").dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 150));
+    return {
+      orbHidden: document.getElementById("orbShell").classList.contains("hidden"),
+      appShown: !document.getElementById("appShell").classList.contains("hidden"),
+      tab: ui.activeTab,
+      dropMode: window.__dropMode || "",
+    };
+  })()`);
+  if (!orbRestore.orbHidden || !orbRestore.appShown || orbRestore.tab !== "pack" || orbRestore.dropMode !== "pack") {
+    failures.push(`${locale}: double-click on the orb did not restore the pack tab: ${JSON.stringify(orbRestore)}`);
+  }
+
+  const orbHold = boot(locale, {
+    miniOrb: true,
+    jobs: state.jobs,
+    vault: [],
+    history: [],
+    recipes: [{ ...packRecipe(), password_policy: { type: "prompt_each_time" } }],
+    packSources: [{ name: "notes.txt", path: "/tmp/notes.txt", bytes: 10 }],
+  });
+  await show(orbHold);
+  await click("#orbModeBtn");
+  await click("#orbModeBtn");
+  orbView = await snap();
+  failures.push(...problemsFor(`${locale} orb-review`, orbView, orbHold, locale));
+  if (orbView.orb) {
+    if (!orbView.orb.review) failures.push(`${locale}: paused pack job does not show the Review pill`);
+    if (orbView.orb.run !== i18n[locale]["orb.reviewPill"]) failures.push(`${locale}: review pill label is ${JSON.stringify(orbView.orb.run)}`);
+    if (orbView.orb.sub !== i18n[locale]["orb.review.password"]) failures.push(`${locale}: review sub is ${JSON.stringify(orbView.orb.sub)}`);
+    if (orbView.orb.clipped.length) failures.push(`${locale}: review orb clips at 470x96: ${orbView.orb.clipped.join(", ")}`);
+  }
+  await click("#orbSub");
+  orbView = await snap();
+  if (!orbView.orb || !orbView.orb.menu.includes(packRecipe().name)) {
+    failures.push(`${locale}: password hold blocked the recipe menu, shows ${JSON.stringify((orbView.orb || {}).menu)}`);
+  }
+  await click("#orbSub");
+  // The Review pill expands onto the pack tab with the password field ready.
+  await evalJson(`window.__dropMode = ""`);
+  await click("#orbRunBtn");
+  const expanded = await evalJson(`(() => ({
+    tab: ui.activeTab,
+    orbHidden: document.getElementById("orbShell").classList.contains("hidden"),
+    appShown: !document.getElementById("appShell").classList.contains("hidden"),
+    passwordField: Boolean(document.getElementById("packPassword")),
+    dropMode: window.__dropMode || "",
+  }))()`);
+  if (expanded.tab !== "pack" || !expanded.orbHidden || !expanded.appShown || !expanded.passwordField || expanded.dropMode !== "pack") {
+    failures.push(`${locale}: review pill did not expand onto the pack tab with a password field: ${JSON.stringify(expanded)}`);
+  }
+
+  const orbWarn = boot(locale, {
+    miniOrb: true,
+    jobs: [],
+    vault: [],
+    history: [],
+    recipes: [packRecipe()],
+    packSources: [{ name: "notes.txt", path: "/tmp/notes.txt", bytes: 10 }],
+  });
+  await show(orbWarn);
+  await click("#orbModeBtn");
+  await click("#orbModeBtn");
+  await evalJson(`(() => {
+    ui.packPreview = { diagnostics: [{ severity: "warning", message: { key: "pack.failed", vars: {} } }] };
+    renderAll();
+    return true;
+  })()`);
+  orbView = await snap();
+  failures.push(...problemsFor(`${locale} orb-warning`, orbView, orbWarn, locale));
+  if (!orbView.orb || !orbView.orb.review || orbView.orb.run !== i18n[locale]["orb.reviewPill"]) {
+    failures.push(`${locale}: warning diagnostic did not show the Review pill: ${JSON.stringify((orbView.orb || {}).run)}`);
+  }
+  if (orbView.orb && orbView.orb.sub !== i18n[locale]["orb.review.check"]) {
+    failures.push(`${locale}: warning review sub is ${JSON.stringify(orbView.orb.sub)}`);
+  }
+  await evalJson(`window.__dropMode = ""; window.__packCalls = 0`);
+  await click("#orbRunBtn");
+  const warned = await evalJson(`(() => ({
+    tab: ui.activeTab,
+    insp: ui.packInsp,
+    orbHidden: document.getElementById("orbShell").classList.contains("hidden"),
+    appShown: !document.getElementById("appShell").classList.contains("hidden"),
+    dropMode: window.__dropMode || "",
+    calls: window.__packCalls || 0,
+  }))()`);
+  if (warned.tab !== "pack" || warned.insp !== "check" || !warned.orbHidden || !warned.appShown || warned.dropMode !== "pack" || warned.calls !== 0) {
+    failures.push(`${locale}: warning Review pill did not expand onto the pack check: ${JSON.stringify(warned)}`);
+  }
+
+  const orbMixed = boot(locale, {
+    miniOrb: true,
+    jobs: state.jobs,
+    vault: [],
+    history: [],
+    recipes: [packRecipe()],
+    settings: settings(locale, { orb_drop_mode: "pack" }),
+    pendingMixedDrop: { count: 3 },
+  });
+  await show(orbMixed);
+  orbView = await snap();
+  failures.push(...problemsFor(`${locale} orb-mixed`, orbView, orbMixed, locale));
+  if (orbView.orb) {
+    if (orbView.orb.browse !== i18n[locale]["orb.mixedUnveil"]) failures.push(`${locale}: mixed-drop unveil button is ${JSON.stringify(orbView.orb.browse)}`);
+    if (orbView.orb.run !== i18n[locale]["orb.mixedPack"]) failures.push(`${locale}: mixed-drop pack button is ${JSON.stringify(orbView.orb.run)}`);
+    if (!orbView.orb.sub.includes(i18n[locale]["pack.mixedDrop"].replaceAll("{count}", "3"))) {
+      failures.push(`${locale}: mixed-drop orb sub does not count the drop`);
+    }
+    if (orbView.orb.clipped.length) failures.push(`${locale}: mixed-drop orb clips at 470x96: ${orbView.orb.clipped.join(", ")}`);
+  }
+  await click("#orbSub");
+  orbView = await snap();
+  if ((orbView.orb && orbView.orb.menu.length) || await evalJson(`ui.orbRecipeMenu === true`)) {
+    failures.push(`${locale}: mixed drop opened the recipe menu`);
+  }
+
+  await send("Emulation.clearDeviceMetricsOverride");
+
+  const shellVisibility = () => evalJson(`(() => ({
+    appHidden: document.getElementById("appShell").classList.contains("hidden"),
+    orbHidden: document.getElementById("orbShell").classList.contains("hidden"),
+  }))()`);
+  const shellView = await shellVisibility();
+  if (!shellView.appHidden || shellView.orbHidden) {
+    failures.push(`${locale}: orb boot did not hide #appShell`);
+  }
+  // A pack arrival clears the Rust orb flag and sends focus_tab. The page
+  // must re-read boot state, not render chrome from the stale miniOrb: true.
+  await evalJson(`(() => {
+    window.pywebview.api.get_bootstrap_state = async () => Object.assign(${JSON.stringify(orb)}, { miniOrb: false });
+    return true;
+  })()`);
+  await evalJson(`window.__unveilEvent("focus_tab", { tab: "pack" })`);
+  const revealedView = await shellVisibility();
+  if (revealedView.appHidden) failures.push(`${locale}: focus_tab after the orb flag cleared left #appShell hidden`);
+  if (!revealedView.orbHidden) failures.push(`${locale}: focus_tab after the orb flag cleared left #orbShell visible`);
 
   const noSaved = boot(locale, {
     vault: [],
@@ -658,8 +1065,7 @@ for (const locale of ["zh_TW", "zh_CN", "en_US"]) {
 
   if (locale === "zh_TW" || locale === "en_US") {
     await show(state);
-    await click('[data-nav="queue"]');
-    await click('[data-select-job="done1"]');
+    await openCompressStage(locale);
     const shot = await send("Page.captureScreenshot", { format: "png" });
     const path = join(proofDir, `${locale}.png`);
     writeFileSync(path, Buffer.from(shot.result.data, "base64"));
@@ -677,3 +1083,5 @@ if (failures.length) {
 console.log("verify_ui_i18n: ok");
 console.log(shots.zh_TW);
 console.log(shots.en_US);
+console.log(shots["zh_TW-orb"]);
+console.log(shots["en_US-orb"]);

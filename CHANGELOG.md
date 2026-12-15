@@ -4,6 +4,19 @@ All notable changes to **UnveilZip** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Pack from the Pack tab, the Explorer menu, or `--pack`. A recipe can write ZIP, 7z, or RAR, split the result, add repair volumes, and rename the output. External `7z.exe` and `Rar.exe` receive the password on stdin.
+- Folder tree for archive members, with filtering past 500 entries and unzip of the checked files only. A partial unzip leaves the source archive on disk.
+- In-memory preview up to 2 MB for text and for PNG, JPEG, WebP, and GIF. SVG and HTML are refused.
+- Add, remove, rename, and note edits for a plain single-file ZIP. The copy keeps WinZip AES fields. Names that would change under path sanitizing, including reserved device names, are rejected.
+- Cancellable archive test and a streaming CRC-32 and SHA-256 hash.
+- Optional per-user `.zip` and `.7z` registration that opens Windows Default Apps and does not write `UserChoice`.
+
+### Changed
+- The built-in 7z engine is `sevenz-turbo`. External 7z listing uses UTF-8.
+
 ## [0.1.3] - 2026-12-13
 
 ### Fixed
@@ -35,7 +48,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 - Complete native Rust rewrite (`tao` + `wry` over Edge WebView2) compiled as a standalone static-CRT Windows x64 GUI executable (`UnveilZip.exe`, no Python or VC++ Redistributable required).
-- Built-in pure-Rust 7z backend (`sevenz-rust`) supporting single, polyglot, raw byte-split, and AES-256 encrypted 7z archives (including `-mhe` encrypted headers) without requiring external `7z.exe`.
+- Built-in pure-Rust 7z backend (`sevenz-turbo`) supporting single, polyglot, raw byte-split, and AES-256 encrypted 7z archives (including `-mhe` encrypted headers) without requiring external `7z.exe`.
 - Optional automatic fallback to external `7z.exe` (with `CREATE_NO_WINDOW`) for RAR4/RAR5 volumes and uncommon 7z codecs.
 - Native Windows OLE drag-and-drop hook (`wry::DragDropEvent`) extracting full filesystem paths off-thread and dismissing the drop overlay immediately on `Drop` and `Leave`.
 - Embedded Windows `VS_VERSION_INFO` metadata, multi-resolution icon, `PerMonitorV2` DPI awareness, and `longPathAware` application manifest.

@@ -56,7 +56,7 @@ If you edit `assets/index.html` or `assets/i18n.json`:
 | `src/grouper.rs` | Grouping disguised parts, raw/spanned ZIP order solving, and CRC-32 verification |
 | `src/streams.rs` | Zero-copy `VirtualSplitStream` and in-memory spanned ZIP Central Directory rebasing |
 | `src/extractor.rs` | CJK legacy filename scoring, ZIP inspect/extract, guards, and recursive nested pass |
-| `src/sevenz.rs` | Built-in `sevenz-rust` backend plus optional external `7z.exe` hard-link staging fallback |
+| `src/sevenz.rs` | Built-in `sevenz-turbo` backend plus optional external `7z.exe` hard-link staging fallback |
 | `src/vault.rs` | Encrypted local password vault, hit ranking, and multilingual forum password parser |
 | `src/history.rs` | Atomic extraction ledger and deterministic Undo rollback |
 | `src/i18n.rs` | Embedded catalog loader and Windows LCID / BCP-47 locale mapping |

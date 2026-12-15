@@ -18,7 +18,7 @@ path = "src/main.rs"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 zip = { version = "9.9", default-features = false, features = ["deflate", "aes-crypto", "time"] }
-sevenz-turbo = { version = "0.31", default-features = false, features = ["aes256", "native-crypto", "bzip2-permissive", "ppmd", "deflate", "lz4"] }
+sevenz-turbo = { version = "0.31", default-features = false, features = ["aes256", "native-crypto", "bzip2-permissive", "ppmd", "deflate", "lz4", "compress"] }
 memchr = "2.7"
 crc32fast = "1.4"
 encoding_rs = "0.8"
@@ -41,7 +41,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Dwm",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
+    "Win32_System_DataExchange",
     "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -52,9 +55,6 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
-
-[dev-dependencies]
-sevenz-turbo = { version = "0.31", default-features = false, features = ["compress"] }
 
 # The containment test enumerates millions of real calls. opt-level 2 keeps
 # `cargo test extraction_containment` at a few seconds without release LTO.
