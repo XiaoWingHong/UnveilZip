@@ -37,6 +37,12 @@ pub struct EngineSettings {
     pub watch_dir: String,
     pub watch_debounce_sec: f64,
     pub seven_zip_path: String,
+    pub rar_path: String,
+    pub par2_path: String,
+    pub default_recipe_id: String,
+    pub orb_drop_mode: String,
+    pub copy_share_card_on_shell_pack: bool,
+    pub show_shell_pack_done_toast: bool,
 }
 
 impl Default for EngineSettings {
@@ -65,6 +71,12 @@ impl Default for EngineSettings {
             watch_dir: String::new(),
             watch_debounce_sec: 3.0,
             seven_zip_path: String::new(),
+            rar_path: String::new(),
+            par2_path: String::new(),
+            default_recipe_id: "standard-zip".to_string(),
+            orb_drop_mode: "auto".to_string(),
+            copy_share_card_on_shell_pack: false,
+            show_shell_pack_done_toast: false,
         }
     }
 }
@@ -88,6 +100,9 @@ impl EngineSettings {
     pub fn normalize(&mut self) {
         if self.recycle_sources && self.delete_sources_permanently {
             self.delete_sources_permanently = false;
+        }
+        if !matches!(self.orb_drop_mode.as_str(), "auto" | "unveil" | "pack") {
+            self.orb_drop_mode = "auto".to_string();
         }
     }
 
@@ -122,6 +137,7 @@ pub struct FileProbe {
     pub eocd_file_offset: Option<u64>,
     pub eocd_cd_size: Option<u64>,
     pub eocd_cd_offset: Option<u64>,
+    pub eocd_zip64_offset: Option<u64>,
     pub eocd_disk_number: u32,
     pub eocd_cd_start_disk: u32,
     pub seven_zip_expected_total: Option<u64>,
@@ -145,6 +161,22 @@ pub struct ArchiveMember {
     pub is_zip_slip: bool,
     pub is_risky_ext: bool,
     pub is_symlink: bool,
+}
+
+/// One archive entry chosen for a partial extract.
+///
+/// `entry_index` is the index in the archive, not the position in
+/// `ArchiveJob::members`. `build_members` skips anti-items, so those two
+/// numbers differ as soon as an anti-item is present.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemberSelector {
+    pub entry_index: usize,
+}
+
+pub fn member_is_selected(selected: Option<&[MemberSelector]>, entry_index: usize) -> bool {
+    selected
+        .map(|list| list.iter().any(|item| item.entry_index == entry_index))
+        .unwrap_or(true)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -185,6 +217,9 @@ pub struct ExtractProgress {
     pub written_bytes: u64,
     pub total_bytes: u64,
     pub indeterminate: bool,
+    pub stage_label: Option<String>,
+    pub stage_index: Option<u8>,
+    pub stage_total: Option<u8>,
 }
 
 impl ExtractProgress {
@@ -197,6 +232,9 @@ impl ExtractProgress {
             written_bytes: 0,
             total_bytes: 0,
             indeterminate: false,
+            stage_label: None,
+            stage_index: None,
+            stage_total: None,
         }
     }
 }
@@ -349,9 +387,24 @@ pub struct VaultEntry {
     pub last_used_utc: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileDigest {
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+fn default_history_kind() -> String {
+    "extract".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryRecord {
     pub record_id: String,
+    #[serde(default = "default_history_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub recipe_id: Option<String>,
     pub job_id: String,
     pub title: String,
     pub disguise_label: String,
@@ -366,6 +419,13 @@ pub struct HistoryRecord {
     pub sources_recycled: bool,
     #[serde(default)]
     pub sources_deleted: bool,
+    #[serde(default)]
+    pub overwrote_existing: bool,
+    #[serde(default)]
+    pub created_digests: Vec<FileDigest>,
+    /// Files left in place because their bytes no longer match the pack record.
+    #[serde(default)]
+    pub undo_skipped: usize,
     pub status: String,
     pub created_utc: String,
 }

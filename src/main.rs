@@ -3,15 +3,26 @@
 
 mod bridge;
 mod cli;
+mod context_menu;
 mod detector;
+#[allow(dead_code)]
+mod ext_archivers;
 mod extractor;
 mod grouper;
 mod history;
 mod i18n;
 mod ipc;
 mod models;
+#[allow(dead_code)]
+mod pack_streams;
+#[allow(dead_code)]
+mod pack_verify;
+#[allow(dead_code)]
+mod packer;
 #[cfg(windows)]
 mod progress_win;
+#[allow(dead_code)]
+mod recipes;
 mod sevenz;
 mod shell_job;
 mod streams;
@@ -23,10 +34,27 @@ mod win32;
 mod tests;
 
 use crate::bridge::AppBridge;
-use crate::cli::{help_text, parse_launch, LaunchCommand};
+use crate::cli::{help_text, parse_launch, GuiTab, LaunchCommand, ShellIntegration};
 use crate::models::APP_VERSION;
 use crate::win32::get_app_data_dir;
 use std::path::PathBuf;
+
+pub(crate) const UNVEIL_CSP: &str = "default-src 'self' unveilzip:; connect-src 'none'; img-src 'self' unveilzip: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+
+/// Exact UnveilZip localhost origins. A prefix such as `http://unveilzip.` is not enough.
+pub(crate) fn navigation_allowed(uri: &str) -> bool {
+    const ORIGINS: [&str; 3] = [
+        "unveilzip://localhost",
+        "http://unveilzip.localhost",
+        "https://unveilzip.localhost",
+    ];
+    ORIGINS.iter().any(|origin| {
+        let Some(rest) = uri.strip_prefix(origin) else {
+            return false;
+        };
+        rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#')
+    })
+}
 
 fn run_headless(
     extract: bool,
@@ -44,7 +72,7 @@ fn run_headless(
         }
     }
     let errs = if extract {
-        let (_ok, _follow, errs) = bridge.extract_jobs_sync(&added, output);
+        let (_ok, _follow, errs) = bridge.extract_jobs_sync(&added, output, None);
         errs
     } else {
         Vec::new()
@@ -90,8 +118,53 @@ fn dispatch(cmd: LaunchCommand) -> i32 {
             output.as_deref(),
             delete_source,
         ),
-        LaunchCommand::OpenGui { paths } => open_gui(paths),
+        LaunchCommand::HeadlessPack {
+            paths,
+            recipe_id,
+            output,
+            password,
+            save_password,
+            re_mask,
+            verify,
+            emit_share_card,
+        } => shell_job::run_cli_pack(shell_job::CliPack {
+            paths,
+            recipe_id,
+            output,
+            password,
+            save_password,
+            re_mask,
+            verify,
+            emit_share_card,
+        }),
+        LaunchCommand::OpenGui { paths, initial_tab } => open_gui(paths, initial_tab),
         LaunchCommand::ShellAction { action, paths } => shell_job::launch(action, paths),
+        LaunchCommand::ShellIntegration(kind) => shell_integration(kind),
+    }
+}
+
+fn shell_integration(kind: ShellIntegration) -> i32 {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let result = match kind {
+        ShellIntegration::Register => context_menu::register(&exe),
+        ShellIntegration::Unregister => context_menu::unregister(),
+        ShellIntegration::Sync => {
+            let data_dir = get_app_data_dir();
+            let settings = std::fs::read_to_string(data_dir.join("settings.json"))
+                .ok()
+                .and_then(|raw| serde_json::from_str::<crate::models::EngineSettings>(&raw).ok())
+                .unwrap_or_default();
+            let store = crate::recipes::RecipeStore::open(&data_dir.join("recipes.json"));
+            let locale = crate::i18n::resolve_locale(&settings.language);
+            context_menu::sync_if_registered(&exe, &locale, store.list())
+        }
+    };
+    match result {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("UnveilZip: {err}");
+            1
+        }
     }
 }
 
@@ -217,6 +290,37 @@ mod desktop {
                 .add_filter("7z", &["exe"])
                 .pick_file()
         }
+
+        fn pick_file_filtered(&self, title: &str, filter: &str) -> Option<PathBuf> {
+            let mut dialog = rfd::FileDialog::new().set_title(title);
+            if !filter.is_empty() {
+                dialog = dialog.add_filter(filter, &[filter]);
+            }
+            dialog.pick_file()
+        }
+
+        fn save_file_filtered(
+            &self,
+            title: &str,
+            suggested: &str,
+            filter: &str,
+        ) -> Option<PathBuf> {
+            let mut dialog = rfd::FileDialog::new()
+                .set_title(title)
+                .set_file_name(suggested);
+            if !filter.is_empty() {
+                dialog = dialog.add_filter(filter, &[filter]);
+            }
+            dialog.save_file()
+        }
+
+        fn copy_clipboard(&self, text: &str) -> bool {
+            crate::win32::copy_text_to_clipboard(0, text)
+        }
+
+        fn focus_tab(&self, tab: &str) {
+            self.emit("focus_tab", json!({ "tab": tab }));
+        }
     }
 
     fn build_window_icon() -> Option<Icon> {
@@ -227,14 +331,14 @@ mod desktop {
         }
     }
 
-    pub fn run(initial_paths: Vec<PathBuf>) {
+    pub fn run(initial_paths: Vec<PathBuf>, initial_tab: crate::cli::GuiTab) {
         let data_dir = get_app_data_dir();
         let lock_path = data_dir.join("instance.json");
         let forwarded: Vec<String> = initial_paths
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
-        if SingleInstanceIpc::try_forward(&lock_path, &forwarded) {
+        if SingleInstanceIpc::try_forward(&lock_path, &forwarded, initial_tab) {
             return;
         }
 
@@ -279,11 +383,7 @@ mod desktop {
 
         let mut web_context = WebContext::new(Some(data_dir.join("webview2")));
         let webview = WebViewBuilder::with_web_context(&mut web_context)
-            .with_navigation_handler(|uri| {
-                uri.starts_with("http://unveilzip.")
-                    || uri.starts_with("https://unveilzip.")
-                    || uri.starts_with("unveilzip://")
-            })
+            .with_navigation_handler(|uri| crate::navigation_allowed(&uri))
             .with_custom_protocol("unveilzip".into(), |_webview_id, request| {
                 let path = request.uri().path();
                 let (body, mime, status): (Cow<'static, [u8]>, &str, StatusCode) = match path {
@@ -307,6 +407,7 @@ mod desktop {
                 Response::builder()
                     .status(status)
                     .header(CONTENT_TYPE, mime)
+                    .header("Content-Security-Policy", crate::UNVEIL_CSP)
                     .body(body)
                     .unwrap()
             })
@@ -346,7 +447,9 @@ mod desktop {
                         if let Ok(mut t) = last_over.lock() {
                             *t = Instant::now();
                         }
-                        drop_host.emit("show_drop_overlay", json!({}));
+                        let hint =
+                            drop_bridge.drop_overlay_hint(crate::win32::is_shift_pressed());
+                        drop_host.emit("show_drop_overlay", hint);
                     }
                     DragDropEvent::Over { .. } => {
                         let should_ping = last_over
@@ -361,14 +464,16 @@ mod desktop {
                             })
                             .unwrap_or(false);
                         if should_ping {
-                            drop_host.emit("show_drop_overlay", json!({}));
+                            let hint =
+                                drop_bridge.drop_overlay_hint(crate::win32::is_shift_pressed());
+                            drop_host.emit("show_drop_overlay", hint);
                         }
                     }
                     DragDropEvent::Leave => {
                         drop_host.emit("hide_drop_overlay", json!({}));
                     }
                     DragDropEvent::Drop { paths, .. } => {
-                        // Dismiss immediately on the UI drop event before inspecting files off-thread.
+                        let shift = crate::win32::is_shift_pressed();
                         drop_host.emit("hide_drop_overlay", json!({}));
                         if !paths.is_empty() {
                             let b = Arc::clone(&drop_bridge);
@@ -376,7 +481,7 @@ mod desktop {
                             std::thread::Builder::new()
                                 .name("UnveilDrop".into())
                                 .spawn(move || {
-                                    b.enqueue_paths(&paths, true);
+                                    b.route_drop(&paths, shift);
                                     h.emit("hide_drop_overlay", json!({}));
                                 })
                                 .ok();
@@ -405,17 +510,23 @@ mod desktop {
         // Single-instance receiver
         let si_bridge = Arc::clone(&bridge);
         let si_proxy = proxy.clone();
-        let single_ipc = SingleInstanceIpc::start(lock_path, move |incoming| {
+        let single_ipc = SingleInstanceIpc::start(lock_path, move |incoming, mode| {
             let paths: Vec<PathBuf> = incoming.into_iter().map(PathBuf::from).collect();
-            if !paths.is_empty() {
-                si_bridge.enqueue_paths(&paths, true);
+            if mode == crate::cli::GuiTab::Pack {
+                let _ = si_proxy.send_event(UserEvent::SetMiniOrb(false));
+                si_bridge.accept_shell_batch(&paths, mode);
+                let _ = si_proxy.send_event(UserEvent::FocusWindow);
+            } else {
+                if !paths.is_empty() {
+                    si_bridge.enqueue_paths(&paths, true);
+                }
+                let _ = si_proxy.send_event(UserEvent::FocusWindow);
             }
-            let _ = si_proxy.send_event(UserEvent::FocusWindow);
         });
 
         // Auto-watch folder daemon
         let w_bridge = Arc::clone(&bridge);
-        let watcher = Arc::new(FolderWatcher::start(move |ready_paths| {
+        let watcher = Arc::new(FolderWatcher::start(data_dir.clone(), move |ready_paths| {
             w_bridge.enqueue_paths(&ready_paths, true);
         }));
         let (w_en, w_dir, w_deb) = bridge.current_watch_config();
@@ -425,12 +536,8 @@ mod desktop {
             watcher_for_hook.configure(en, &dir, deb);
         });
 
-        if !initial_paths.is_empty() {
-            let b = Arc::clone(&bridge);
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(250));
-                b.enqueue_paths(&initial_paths, true);
-            });
+        if !initial_paths.is_empty() || initial_tab == crate::cli::GuiTab::Pack {
+            bridge.note_initial_launch(initial_paths, initial_tab);
         }
 
         let mut saved_logical_size = LogicalSize::new(1220.0_f64, 760.0_f64);
@@ -457,7 +564,7 @@ mod desktop {
                         }
                         is_orb = true;
                         window.set_always_on_top(true);
-                        window.set_inner_size(LogicalSize::new(430.0, 96.0));
+                        window.set_inner_size(LogicalSize::new(470.0, 96.0));
                     } else if !enable && is_orb {
                         is_orb = false;
                         window.set_always_on_top(false);
@@ -488,18 +595,18 @@ mod desktop {
     }
 }
 
-fn open_gui(paths: Vec<PathBuf>) -> i32 {
+fn open_gui(paths: Vec<PathBuf>, tab: GuiTab) -> i32 {
     #[cfg(windows)]
     {
-        desktop::run(paths);
+        desktop::run(paths, tab);
         0
     }
     #[cfg(not(windows))]
     {
-        let _ = paths;
+        let _ = (paths, tab);
         eprintln!(
             "UnveilZip {APP_VERSION} GUI runs natively on Windows (Edge WebView2). \
-             Use --inspect-only or --extract on Linux/macOS."
+             Use --inspect-only, --extract, or --pack on Linux/macOS."
         );
         0
     }

@@ -1,7 +1,21 @@
-# Removes the UnveilZip submenu and the legacy direct "Unveil with UnveilZip" verb.
-foreach ($root in @("HKCU:\Software\Classes\*\shell\UnveilZip", "HKCU:\Software\Classes\Directory\shell\UnveilZip")) {
-    if (Test-Path $root) {
-        Remove-Item -Path $root -Recurse -Force
-    }
+param(
+    [string]$ExePath = ""
+)
+
+if ([string]::IsNullOrWhiteSpace($ExePath)) {
+    $ExePath = Join-Path (Split-Path -Parent $PSScriptRoot) "UnveilZip.exe"
 }
-Write-Host "Removed UnveilZip from Windows Explorer context menu."
+
+if ([string]::IsNullOrWhiteSpace($ExePath)) {
+    Write-Error "ExePath is empty."
+    exit 1
+}
+
+if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
+    Write-Error "ExePath is not an executable file: $ExePath"
+    exit 1
+}
+
+$resolved = (Resolve-Path -LiteralPath $ExePath).Path
+& $resolved --unregister-context-menu
+exit $LASTEXITCODE

@@ -44,8 +44,12 @@ pub struct EocdInfo {
     pub file_offset: u64,
     pub disk_number: u32,
     pub cd_start_disk: u32,
+    pub disk_entries: u64,
+    pub total_entries: u64,
     pub cd_size: u64,
     pub cd_offset: u64,
+    pub needs_zip64: bool,
+    pub zip64_eocd_offset: Option<u64>,
 }
 
 fn find_subslice(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
@@ -74,6 +78,7 @@ fn looks_like_cover(head: &[u8]) -> bool {
         || (head.len() >= 8 && &head[4..8] == b"ftyp")
         || head.starts_with(b"%PDF-")
         || head.starts_with(b"GIF8")
+        || (head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP")
 }
 
 fn sig_in(hay: &[u8], needles: &[&[u8]]) -> bool {
@@ -131,8 +136,12 @@ impl ExtractSniff {
             self.header_len += n;
         }
         if !self.cover_known && self.header_len >= 8 {
-            self.cover = looks_like_cover(&self.header[..self.header_len]);
-            self.cover_known = true;
+            let header = &self.header[..self.header_len];
+            let wait_for_riff = header.starts_with(b"RIFF") && self.header_len < 12;
+            if !wait_for_riff {
+                self.cover = looks_like_cover(header);
+                self.cover_known = true;
+            }
         }
         self.note_tail(buf);
         self.scan_window(buf);
@@ -271,22 +280,38 @@ pub fn parse_eocd_tail(tail: &[u8], tail_start: u64) -> Option<EocdInfo> {
         if pos + 22 <= tail.len() {
             let comment_len = u16::from_le_bytes([tail[pos + 20], tail[pos + 21]]) as usize;
             if pos + 22 + comment_len == tail.len() {
+                let disk_number = u16::from_le_bytes([tail[pos + 4], tail[pos + 5]]) as u32;
+                let cd_start_disk = u16::from_le_bytes([tail[pos + 6], tail[pos + 7]]) as u32;
+                let disk_entries = u16::from_le_bytes([tail[pos + 8], tail[pos + 9]]) as u64;
+                let total_entries = u16::from_le_bytes([tail[pos + 10], tail[pos + 11]]) as u64;
+                let cd_size = u32::from_le_bytes([
+                    tail[pos + 12],
+                    tail[pos + 13],
+                    tail[pos + 14],
+                    tail[pos + 15],
+                ]) as u64;
+                let cd_offset = u32::from_le_bytes([
+                    tail[pos + 16],
+                    tail[pos + 17],
+                    tail[pos + 18],
+                    tail[pos + 19],
+                ]) as u64;
+                let needs_zip64 = cd_size == 0xFFFF_FFFF
+                    || cd_offset == 0xFFFF_FFFF
+                    || disk_number == 0xFFFF
+                    || cd_start_disk == 0xFFFF
+                    || disk_entries == 0xFFFF
+                    || total_entries == 0xFFFF;
                 return Some(EocdInfo {
                     file_offset: tail_start + pos as u64,
-                    disk_number: u16::from_le_bytes([tail[pos + 4], tail[pos + 5]]) as u32,
-                    cd_start_disk: u16::from_le_bytes([tail[pos + 6], tail[pos + 7]]) as u32,
-                    cd_size: u32::from_le_bytes([
-                        tail[pos + 12],
-                        tail[pos + 13],
-                        tail[pos + 14],
-                        tail[pos + 15],
-                    ]) as u64,
-                    cd_offset: u32::from_le_bytes([
-                        tail[pos + 16],
-                        tail[pos + 17],
-                        tail[pos + 18],
-                        tail[pos + 19],
-                    ]) as u64,
+                    disk_number,
+                    cd_start_disk,
+                    disk_entries,
+                    total_entries,
+                    cd_size,
+                    cd_offset,
+                    needs_zip64,
+                    zip64_eocd_offset: None,
                 });
             }
         }
@@ -296,6 +321,66 @@ pub fn parse_eocd_tail(tail: &[u8], tail_start: u64) -> Option<EocdInfo> {
         end = pos + 3;
     }
     None
+}
+
+const ZIP64_EOCD_SIG: &[u8] = b"PK\x06\x06";
+const ZIP64_LOC_SIG: &[u8] = b"PK\x06\x07";
+
+/// Resolve a ZIP64 locator sitting 20 bytes before the classic EOCD, before any
+/// `cd_offset + cd_size` equality test. The contiguous zip 9.9 trailer
+/// (56-byte record, 20-byte locator, classic EOCD) is read at a physical
+/// offset and does not wait on `archive_offset`.
+pub fn resolve_zip64_eocd(
+    fh: &mut File,
+    mut eocd: EocdInfo,
+    archive_offset: u64,
+    missing_pk_prefix: bool,
+) -> EocdInfo {
+    if !eocd.needs_zip64 {
+        return eocd;
+    }
+    let pk_bonus = if missing_pk_prefix { 2u64 } else { 0 };
+    if eocd.file_offset >= 20 {
+        let loc = read_at(fh, eocd.file_offset - 20, 20);
+        if loc.len() == 20 && loc.starts_with(ZIP64_LOC_SIG) {
+            let rel = u64::from_le_bytes(loc[8..16].try_into().unwrap());
+            let mapped = archive_offset.saturating_add(rel).saturating_sub(pk_bonus);
+            if apply_zip64_record(fh, &mut eocd, mapped) {
+                return eocd;
+            }
+        }
+    }
+    let contiguous = eocd.file_offset.saturating_sub(76);
+    if eocd.file_offset >= 76 && apply_zip64_record(fh, &mut eocd, contiguous) {
+        return eocd;
+    }
+    if eocd.file_offset >= 56 {
+        let window_start = eocd.file_offset.saturating_sub(256);
+        let window = read_at(fh, window_start, (eocd.file_offset - window_start) as usize);
+        if let Some(rel) = rfind_subslice(&window, ZIP64_EOCD_SIG) {
+            let at = window_start + rel as u64;
+            if at + 56 <= eocd.file_offset && apply_zip64_record(fh, &mut eocd, at) {
+                return eocd;
+            }
+        }
+    }
+    eocd
+}
+
+fn apply_zip64_record(fh: &mut File, eocd: &mut EocdInfo, at: u64) -> bool {
+    let rec = read_at(fh, at, 56);
+    if rec.len() < 56 || !rec.starts_with(ZIP64_EOCD_SIG) {
+        return false;
+    }
+    eocd.disk_number = u32::from_le_bytes(rec[16..20].try_into().unwrap());
+    eocd.cd_start_disk = u32::from_le_bytes(rec[20..24].try_into().unwrap());
+    eocd.disk_entries = u64::from_le_bytes(rec[24..32].try_into().unwrap());
+    eocd.total_entries = u64::from_le_bytes(rec[32..40].try_into().unwrap());
+    eocd.cd_size = u64::from_le_bytes(rec[40..48].try_into().unwrap());
+    eocd.cd_offset = u64::from_le_bytes(rec[48..56].try_into().unwrap());
+    eocd.zip64_eocd_offset = Some(at);
+    eocd.needs_zip64 = false;
+    true
 }
 
 /// Validates a 7z 32-byte Start Header CRC-32 and returns expected total archive byte size.
@@ -394,6 +479,35 @@ fn read_at(fh: &mut File, offset: u64, max_len: usize) -> Vec<u8> {
     buf
 }
 
+/// Any top-level box with `bsize == 0` runs to EOF, so a following archive is unreachable.
+pub fn mp4_has_unbounded_box(fh: &mut File, size: u64) -> bool {
+    let mut pos = 0u64;
+    let mut boxes = 0u32;
+    while pos + 8 <= size && boxes < 2048 {
+        let hdr = read_at(fh, pos, 16);
+        if hdr.len() < 8 {
+            break;
+        }
+        if !hdr[4..8].iter().all(|&b| (32..=126).contains(&b)) {
+            break;
+        }
+        let bsize32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        if bsize32 == 0 {
+            return true;
+        }
+        let mut bsize = bsize32 as u64;
+        if bsize == 1 && hdr.len() == 16 {
+            bsize = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
+        }
+        if bsize < 8 || pos.saturating_add(bsize) > size {
+            break;
+        }
+        pos += bsize;
+        boxes += 1;
+    }
+    false
+}
+
 fn walk_mp4_trailer(fh: &mut File, size: u64) -> u64 {
     let mut pos = 0u64;
     let mut boxes = 0u32;
@@ -422,6 +536,201 @@ fn walk_mp4_trailer(fh: &mut File, size: u64) -> u64 {
     } else {
         12
     }
+}
+
+pub fn rar5_header_encrypted(head: &[u8]) -> bool {
+    if head.len() < 16 || !head.starts_with(RAR5_SIG) {
+        return false;
+    }
+    let Some((_hsize, p1)) = read_vint(head, 12) else {
+        return false;
+    };
+    matches!(read_vint(head, p1), Some((4, _)))
+}
+
+pub fn rar_volume_number_from_name(path: &Path) -> Option<u32> {
+    let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+    let stem = name.strip_suffix(".rar").unwrap_or(&name);
+    if let Some(idx) = stem.rfind(".part") {
+        let tail = &stem[idx + 5..];
+        if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+            return tail.parse().ok();
+        }
+    }
+    if let Some(idx) = stem.rfind('.') {
+        let ext = &stem[idx + 1..];
+        if ext.len() >= 2 && ext.starts_with('r') && ext[1..].chars().all(|c| c.is_ascii_digit()) {
+            let n: u32 = ext[1..].parse().ok()?;
+            return Some(n.saturating_add(2));
+        }
+    }
+    None
+}
+
+fn walk_webp_trailer(fh: &mut File, size: u64) -> u64 {
+    let head = read_at(fh, 0, 12);
+    if head.len() < 12 || &head[0..4] != b"RIFF" || &head[8..12] != b"WEBP" {
+        return 12;
+    }
+    let declared = 8u64.saturating_add(u32::from_le_bytes(head[4..8].try_into().unwrap()) as u64);
+    if declared >= 12 && declared <= size {
+        declared
+    } else {
+        12
+    }
+}
+
+fn walk_jpeg_trailer(fh: &mut File, size: u64) -> u64 {
+    let mut pos = 2u64;
+    let mut markers = 0u32;
+    while pos + 1 < size && markers < 8192 {
+        let buf = read_at(fh, pos, 4);
+        if buf.len() < 2 || buf[0] != 0xFF {
+            return 2;
+        }
+        let mut i = 0usize;
+        while i < buf.len() && buf[i] == 0xFF {
+            i += 1;
+        }
+        if i >= buf.len() {
+            pos += i as u64;
+            continue;
+        }
+        let marker = buf[i];
+        let marker_at = pos + i as u64;
+        pos = marker_at + 1;
+        markers += 1;
+        if marker == 0xD9 {
+            return pos;
+        }
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if marker == 0xDA {
+            return walk_jpeg_entropy(fh, pos, size);
+        }
+        let lenb = read_at(fh, pos, 2);
+        if lenb.len() < 2 {
+            return 2;
+        }
+        let seglen = u16::from_be_bytes([lenb[0], lenb[1]]) as u64;
+        if seglen < 2 || pos.saturating_add(seglen) > size {
+            return 2;
+        }
+        pos = pos.saturating_add(seglen);
+    }
+    2
+}
+
+fn walk_jpeg_entropy(fh: &mut File, mut pos: u64, size: u64) -> u64 {
+    while pos + 1 < size {
+        let buf = read_at(fh, pos, 64 * 1024);
+        if buf.is_empty() {
+            break;
+        }
+        let mut i = 0usize;
+        while i + 1 < buf.len() {
+            if buf[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            let mut j = i;
+            while j < buf.len() && buf[j] == 0xFF {
+                j += 1;
+            }
+            if j >= buf.len() {
+                let next = pos + (j.saturating_sub(1).max(i) as u64);
+                pos = if next > pos { next } else { pos + 1 };
+                break;
+            }
+            let marker = buf[j];
+            if marker == 0x00 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+                i = j + 1;
+                continue;
+            }
+            if marker == 0xD9 {
+                return pos + j as u64 + 1;
+            }
+            i = j + 1;
+        }
+        if i + 1 >= buf.len() {
+            let step = buf.len().saturating_sub(1).max(1) as u64;
+            pos = pos.saturating_add(step);
+        }
+    }
+    2
+}
+
+fn walk_gif_trailer(fh: &mut File, size: u64) -> u64 {
+    if size < 13 {
+        return 6;
+    }
+    let lsd = read_at(fh, 6, 7);
+    if lsd.len() < 7 {
+        return 6;
+    }
+    let packed = lsd[4];
+    let mut pos = 13u64;
+    if packed & 0x80 != 0 {
+        let n = 1u64 << ((packed & 0x07) + 1);
+        pos = pos.saturating_add(n.saturating_mul(3));
+    }
+    let mut steps = 0u32;
+    while pos < size && steps < 8192 {
+        let b = read_at(fh, pos, 1);
+        if b.is_empty() {
+            return 6;
+        }
+        steps += 1;
+        match b[0] {
+            0x3B => return pos + 1,
+            0x2C => {
+                let desc = read_at(fh, pos, 10);
+                if desc.len() < 10 {
+                    return 6;
+                }
+                pos += 10;
+                if desc[9] & 0x80 != 0 {
+                    let n = 1u64 << ((desc[9] & 0x07) + 1);
+                    pos = pos.saturating_add(n.saturating_mul(3));
+                }
+                pos += 1;
+                if !skip_gif_subblocks(fh, &mut pos, size) {
+                    return 6;
+                }
+            }
+            0x21 => {
+                pos += 2;
+                if !skip_gif_subblocks(fh, &mut pos, size) {
+                    return 6;
+                }
+            }
+            _ => return 6,
+        }
+    }
+    6
+}
+
+fn skip_gif_subblocks(fh: &mut File, pos: &mut u64, size: u64) -> bool {
+    for _ in 0..4096 {
+        if *pos >= size {
+            return false;
+        }
+        let lenb = read_at(fh, *pos, 1);
+        if lenb.is_empty() {
+            return false;
+        }
+        let n = lenb[0] as u64;
+        *pos += 1;
+        if n == 0 {
+            return true;
+        }
+        *pos = pos.saturating_add(n);
+        if *pos > size {
+            return false;
+        }
+    }
+    false
 }
 
 fn walk_png_trailer(fh: &mut File, size: u64) -> u64 {
@@ -481,7 +790,11 @@ pub fn probe_file(path: &Path, settings: &EngineSettings) -> std::io::Result<Fil
     let tail_len = size.min(65557) as usize;
     let tail_start = size.saturating_sub(tail_len as u64);
     let tail = read_at(&mut fh, tail_start, tail_len);
-    let eocd = parse_eocd_tail(&tail, tail_start);
+    let mut eocd = parse_eocd_tail(&tail, tail_start);
+    if let Some(e) = eocd {
+        let missing_guess = head.len() >= 2 && head[0] == 0x03 && head[1] == 0x04;
+        eocd = Some(resolve_zip64_eocd(&mut fh, e, 0, missing_guess));
+    }
     let quick_hash = compute_quick_hash(&mut fh, size);
 
     let mut detected_format: Option<String> = None;
@@ -500,7 +813,8 @@ pub fn probe_file(path: &Path, settings: &EngineSettings) -> std::io::Result<Fil
 
     if detected_format.is_none() && head.len() >= 2 && head[0] == 0x03 && head[1] == 0x04 {
         if let Some(e) = eocd {
-            if e.cd_offset + e.cd_size == e.file_offset + 2 {
+            let anchor = e.zip64_eocd_offset.unwrap_or(e.file_offset);
+            if e.cd_offset.saturating_add(e.cd_size) == anchor.saturating_add(2) {
                 detected_format = Some("zip".to_string());
                 missing_pk_prefix = true;
             }
@@ -511,10 +825,10 @@ pub fn probe_file(path: &Path, settings: &EngineSettings) -> std::io::Result<Fil
         let scan_cap = settings.max_polyglot_scan_bytes() as usize;
         let scan_start = if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
             cover_format = Some("JPEG".to_string());
-            let buf = read_at(&mut fh, 0, (size as usize).min(scan_cap));
-            find_subslice(&buf, &[0xFF, 0xD9], 2)
-                .map(|i| i as u64 + 2)
-                .unwrap_or(2)
+            walk_jpeg_trailer(&mut fh, size)
+        } else if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+            cover_format = Some("WEBP".to_string());
+            walk_webp_trailer(&mut fh, size)
         } else if head.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
             cover_format = Some("PNG".to_string());
             walk_png_trailer(&mut fh, size)
@@ -529,7 +843,7 @@ pub fn probe_file(path: &Path, settings: &EngineSettings) -> std::io::Result<Fil
                 .unwrap_or(5)
         } else if head.starts_with(b"GIF8") {
             cover_format = Some("GIF".to_string());
-            6
+            walk_gif_trailer(&mut fh, size)
         } else {
             1
         };
@@ -554,8 +868,18 @@ pub fn probe_file(path: &Path, settings: &EngineSettings) -> std::io::Result<Fil
                     let abs_off = scan_start + rel as u64;
                     if fmt == "zip" {
                         if let Some(e) = eocd {
-                            let cd_end = e.cd_offset + e.cd_size;
-                            if cd_end == e.file_offset || cd_end + abs_off == e.file_offset {
+                            let mut resolved = e;
+                            if resolved.needs_zip64 {
+                                resolved = resolve_zip64_eocd(&mut fh, resolved, abs_off, false);
+                                eocd = Some(resolved);
+                            }
+                            let anchor = resolved.zip64_eocd_offset.unwrap_or(resolved.file_offset);
+                            let cd_end = resolved.cd_offset.saturating_add(resolved.cd_size);
+                            if cd_end == anchor
+                                || cd_end.saturating_add(abs_off) == anchor
+                                || cd_end == resolved.file_offset
+                                || cd_end.saturating_add(abs_off) == resolved.file_offset
+                            {
                                 detected_format = Some("zip".to_string());
                                 archive_offset = abs_off;
                                 is_polyglot = true;
@@ -615,7 +939,14 @@ pub fn probe_file(path: &Path, settings: &EngineSettings) -> std::io::Result<Fil
             } else {
                 read_at(&mut fh, archive_offset, 64)
             };
-            parse_rar_volume_info(&rh, f)
+            let (mut is_vol, mut vnum) = parse_rar_volume_info(&rh, f);
+            if f == "rar5" && rar5_header_encrypted(&rh) {
+                if let Some(n) = rar_volume_number_from_name(path) {
+                    is_vol = true;
+                    vnum = Some(n);
+                }
+            }
+            (is_vol, vnum)
         }
         _ => (false, None),
     };
@@ -637,6 +968,7 @@ pub fn probe_file(path: &Path, settings: &EngineSettings) -> std::io::Result<Fil
         eocd_file_offset: eocd.map(|e| e.file_offset),
         eocd_cd_size: eocd.map(|e| e.cd_size),
         eocd_cd_offset: eocd.map(|e| e.cd_offset),
+        eocd_zip64_offset: eocd.and_then(|e| e.zip64_eocd_offset),
         eocd_disk_number: eocd.map(|e| e.disk_number).unwrap_or(0),
         eocd_cd_start_disk: eocd.map(|e| e.cd_start_disk).unwrap_or(0),
         seven_zip_expected_total,
@@ -645,4 +977,55 @@ pub fn probe_file(path: &Path, settings: &EngineSettings) -> std::io::Result<Fil
         host_url,
         motw_raw,
     })
+}
+
+/// Cover kind and the byte offset where a following archive may start.
+/// `None` for an unrecognized header and for an MP4 whose first box runs to EOF.
+#[allow(dead_code)]
+pub fn carrier_scan_start(path: &Path, max_scan_bytes: u64) -> Option<(String, u64)> {
+    let mut fh = File::open(long_path(path)).ok()?;
+    let meta = std::fs::metadata(long_path(path)).ok()?;
+    let size = meta.len().min(max_scan_bytes.max(64));
+    let head = read_at(&mut fh, 0, 16);
+    if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some(("JPEG".to_string(), walk_jpeg_trailer(&mut fh, meta.len())));
+    }
+    if head.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some(("PNG".to_string(), walk_png_trailer(&mut fh, meta.len())));
+    }
+    if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        return Some(("WEBP".to_string(), walk_webp_trailer(&mut fh, meta.len())));
+    }
+    if head.len() >= 8 && &head[4..8] == b"ftyp" {
+        if mp4_has_unbounded_box(&mut fh, meta.len()) {
+            return None;
+        }
+        return Some(("MP4".to_string(), walk_mp4_trailer(&mut fh, meta.len())));
+    }
+    if head.starts_with(b"%PDF-") {
+        let buf = read_at(&mut fh, 0, (meta.len() as usize).min(2 * 1024 * 1024));
+        let at = rfind_subslice(&buf, b"%%EOF")
+            .map(|i| i as u64 + 5)
+            .unwrap_or(5);
+        return Some(("PDF".to_string(), at));
+    }
+    if head.starts_with(b"GIF8") {
+        return Some(("GIF".to_string(), walk_gif_trailer(&mut fh, meta.len())));
+    }
+    let _ = size;
+    None
+}
+
+pub fn mp4_carrier_rejected(path: &Path) -> bool {
+    let Ok(mut fh) = File::open(long_path(path)) else {
+        return false;
+    };
+    let Ok(meta) = std::fs::metadata(long_path(path)) else {
+        return false;
+    };
+    let head = read_at(&mut fh, 0, 12);
+    if head.len() < 8 || &head[4..8] != b"ftyp" {
+        return false;
+    }
+    mp4_has_unbounded_box(&mut fh, meta.len())
 }
