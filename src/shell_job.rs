@@ -10,9 +10,12 @@ use crate::models::{
     history_disguise_key, ui_error_from_engine, ui_msg, ArchiveJob, EngineSettings, ExtractError,
     ExtractProgress, ProgressGate, UiMessage, PW_ENTERED,
 };
-use crate::pack_verify::{format_share_card, StartMode};
+use crate::pack_verify::{format_share_card, DiagSeverity, StartMode};
 use crate::packer::{execute_pack, PackError, PackRequest};
-use crate::recipes::{PasswordPolicy, RecipeStore};
+use crate::recipes::{
+    compress_inherits_recipe_password, generated_layer_secrets, pack_needs_unlocked_vault,
+    PasswordPolicy, Recipe, RecipeStage, RecipeStore,
+};
 use crate::vault::{PasswordVault, VaultResolveError};
 use crate::win32::get_app_data_dir;
 use std::fs;
@@ -162,6 +165,10 @@ pub trait ShellProgress {
     fn bind_cancel(&mut self, flag: &Arc<AtomicBool>);
     fn present(&mut self, phase: &ProgressPhase);
     fn decide(&mut self) -> UserDecision;
+    /// GUI presenters hold open to show an unsaved secret; headless presenters cannot.
+    fn interactive_unsaved_secret(&self) -> bool {
+        true
+    }
 }
 
 struct WorkItem {
@@ -495,67 +502,131 @@ impl ShellJobRunner {
             recipe.verify_before_promote = true;
         }
         let mut vault = PasswordVault::open(&self.data_dir.join("vault.json"));
-        if let PasswordPolicy::VaultEntry { id } = recipe.password_policy.clone() {
-            match vault.resolve_entry(&id) {
-                Ok(_) => {}
-                Err(VaultResolveError::Locked) => {
-                    if let Err(code) = self.unlock_vault(ui, &archive, &destination, &mut vault) {
-                        return code;
-                    }
-                    match vault.resolve_entry(&id) {
-                        Ok(_) => {}
-                        Err(VaultResolveError::Locked) => {
-                            return self.fail_pack(
-                                ui,
-                                &archive,
-                                &destination,
-                                ui_msg("dialog.shellUnlockVault"),
-                            );
+        if compress_inherits_recipe_password(&recipe, self.pack.re_mask) {
+            if let PasswordPolicy::VaultEntry { id } = recipe.password_policy.clone() {
+                match vault.resolve_entry(&id) {
+                    Ok(_) => {}
+                    Err(VaultResolveError::Locked) => {
+                        if let Err(code) = self.unlock_vault(ui, &archive, &destination, &mut vault)
+                        {
+                            return code;
                         }
-                        Err(_) => {
-                            return self.fail_pack(
-                                ui,
-                                &archive,
-                                &destination,
-                                ui_msg("msg.missingVault"),
-                            );
+                        match vault.resolve_entry(&id) {
+                            Ok(_) => {}
+                            Err(VaultResolveError::Locked) => {
+                                return self.fail_pack(
+                                    ui,
+                                    &archive,
+                                    &destination,
+                                    ui_msg("dialog.shellUnlockVault"),
+                                );
+                            }
+                            Err(_) => {
+                                return self.fail_pack(
+                                    ui,
+                                    &archive,
+                                    &destination,
+                                    ui_msg("msg.missingVault"),
+                                );
+                            }
                         }
                     }
-                }
-                Err(_) => {
-                    return self.fail_pack(ui, &archive, &destination, ui_msg("msg.missingVault"));
+                    Err(_) => {
+                        return self.fail_pack(
+                            ui,
+                            &archive,
+                            &destination,
+                            ui_msg("msg.missingVault"),
+                        );
+                    }
                 }
             }
         }
-        if matches!(
-            recipe.password_policy,
-            PasswordPolicy::GenerateAndSave { .. }
-        ) && vault.is_locked
-        {
+        if pack_needs_unlocked_vault(&recipe, self.pack.re_mask) && vault.is_locked {
             if let Err(code) = self.unlock_vault(ui, &archive, &destination, &mut vault) {
                 return code;
             }
         }
-        let mut prompted = self.pack.password.clone();
-        let mut save_prompted = self.pack.save_password;
-        if matches!(recipe.password_policy, PasswordPolicy::PromptEachTime) {
-            let usable = prompted
-                .as_deref()
-                .is_some_and(|secret| !secret.is_empty() && secret == secret.trim());
-            if !usable {
-                match self.ask_new_password(ui, &archive, &destination) {
-                    Ask::Secret { password, save } => {
-                        prompted = Some(password);
-                        save_prompted = save || save_prompted;
+        let mut unused_cli_pw = self.pack.password.clone();
+        let mut inherited_pw: Option<String> = None;
+        let mut save_inherited = false;
+        let mut inherited_resolved = false;
+        let mut layer_passwords = Vec::new();
+        let mut explicit_saves = Vec::new();
+        let mut skip_compress = self.pack.re_mask;
+        for stage in recipe.stages.iter().filter(|stage| stage.enabled()) {
+            let RecipeStage::Compress {
+                password_policy, ..
+            } = stage
+            else {
+                continue;
+            };
+            if skip_compress {
+                skip_compress = false;
+                layer_passwords.push(None);
+                continue;
+            }
+            match password_policy {
+                None => {
+                    layer_passwords.push(None);
+                    if !inherited_resolved
+                        && matches!(recipe.password_policy, PasswordPolicy::PromptEachTime)
+                    {
+                        inherited_resolved = true;
+                        let usable = unused_cli_pw
+                            .as_deref()
+                            .is_some_and(|secret| !secret.is_empty() && secret == secret.trim());
+                        if usable {
+                            inherited_pw = unused_cli_pw.take();
+                            save_inherited = self.pack.save_password;
+                        } else {
+                            match self.ask_new_password(ui, &archive, &destination) {
+                                Ask::Secret { password, save } => {
+                                    inherited_pw = Some(password);
+                                    save_inherited = save || self.pack.save_password;
+                                }
+                                Ask::OpenGui => {
+                                    (self.spawn_gui)(&self.paths, GuiTab::Pack);
+                                    return EXIT_OK;
+                                }
+                                Ask::Cancel => return EXIT_CANCEL,
+                            }
+                        }
                     }
-                    Ask::OpenGui => {
-                        (self.spawn_gui)(&self.paths, GuiTab::Pack);
-                        return EXIT_OK;
+                }
+                Some(PasswordPolicy::PromptEachTime) => {
+                    let usable = unused_cli_pw
+                        .as_deref()
+                        .is_some_and(|secret| !secret.is_empty() && secret == secret.trim());
+                    if usable {
+                        let secret = unused_cli_pw.take().unwrap_or_default();
+                        if self.pack.save_password {
+                            explicit_saves.push(secret.clone());
+                        }
+                        layer_passwords.push(Some(secret));
+                    } else {
+                        match self.ask_new_password(ui, &archive, &destination) {
+                            Ask::Secret { password, save } => {
+                                if save {
+                                    explicit_saves.push(password.clone());
+                                }
+                                layer_passwords.push(Some(password));
+                            }
+                            Ask::OpenGui => {
+                                (self.spawn_gui)(&self.paths, GuiTab::Pack);
+                                return EXIT_OK;
+                            }
+                            Ask::Cancel => return EXIT_CANCEL,
+                        }
                     }
-                    Ask::Cancel => return EXIT_CANCEL,
+                }
+                Some(_) => {
+                    layer_passwords.push(None);
                 }
             }
         }
+        let prompted = inherited_pw.or(unused_cli_pw);
+        let save_prompted = save_inherited || (prompted.is_some() && self.pack.save_password);
         if cancel.load(Ordering::Relaxed) {
             ui.present(&ProgressPhase::Cancelling);
             return EXIT_CANCEL;
@@ -574,6 +645,7 @@ impl ShellJobRunner {
             dest_dir: &dest_dir,
             base_stem: &stem,
             password: prompted.clone(),
+            layer_passwords,
             settings: &settings,
             data_dir: &self.data_dir,
             vault: Some(&vault),
@@ -587,29 +659,56 @@ impl ShellJobRunner {
         });
         match result {
             Ok(outcome) => {
-                let mut unsaved = None;
-                if matches!(
-                    recipe.password_policy,
-                    PasswordPolicy::GenerateAndSave { .. }
-                ) {
-                    if let Some(secret) = outcome.password.clone() {
-                        if vault
-                            .add_checked(&secret, &recipe.name, vec!["pack".into()], false)
-                            .is_err()
-                        {
-                            unsaved = Some(secret);
-                        }
+                let generated = generated_layer_secrets(&recipe, &outcome.layer_passwords);
+                let mut unsaved_parts = Vec::new();
+                let mut handled_secrets = std::collections::HashSet::new();
+                for (layer_idx, secret) in &generated {
+                    handled_secrets.insert(secret.clone());
+                    let label = if generated.len() > 1 {
+                        format!("{} (L{})", recipe.name, layer_idx + 1)
+                    } else {
+                        recipe.name.clone()
+                    };
+                    if vault
+                        .add_checked(secret, &label, vec!["pack".into()], false)
+                        .is_err()
+                    {
+                        unsaved_parts.push(format!("L{}: {secret}", layer_idx + 1));
                     }
-                } else if save_prompted {
-                    if let Some(secret) = outcome.password.clone().or(prompted) {
-                        if !secret.is_empty()
+                }
+                if save_prompted {
+                    if let Some(secret) = prompted {
+                        if inheriting_compress_used_password(
+                            &recipe,
+                            &outcome.layer_passwords,
+                            &secret,
+                        ) && handled_secrets.insert(secret.clone())
+                            && !secret.is_empty()
                             && secret == secret.trim()
-                            && !vault.add(&secret, &recipe.name, vec!["pack".into()], false)
+                            && vault
+                                .add_checked(&secret, &recipe.name, vec!["pack".into()], false)
+                                .is_err()
                         {
-                            unsaved = Some(secret);
+                            unsaved_parts.push(secret);
                         }
                     }
                 }
+                for secret in explicit_saves {
+                    if handled_secrets.insert(secret.clone())
+                        && !secret.is_empty()
+                        && secret == secret.trim()
+                        && vault
+                            .add_checked(&secret, &recipe.name, vec!["pack".into()], false)
+                            .is_err()
+                    {
+                        unsaved_parts.push(secret);
+                    }
+                }
+                let unsaved = if unsaved_parts.is_empty() {
+                    None
+                } else {
+                    Some(unsaved_parts.join("\n"))
+                };
                 let names: Vec<String> = outcome
                     .created
                     .iter()
@@ -620,12 +719,15 @@ impl ShellJobRunner {
                     })
                     .collect();
                 let locale = crate::i18n::resolve_locale(&settings.language);
-                let card = format_share_card(
-                    &locale,
-                    &names,
-                    &outcome.digests,
-                    outcome.password.as_deref(),
-                );
+                let passwords = if generated.is_empty() {
+                    outcome.password.clone().into_iter().collect::<Vec<_>>()
+                } else {
+                    generated
+                        .iter()
+                        .map(|(_, secret)| secret.clone())
+                        .collect::<Vec<_>>()
+                };
+                let card = format_share_card(&locale, &names, &outcome.digests, &passwords);
                 let created: Vec<String> = outcome
                     .created
                     .iter()
@@ -649,6 +751,7 @@ impl ShellJobRunner {
                 let want_card = self.pack.share_card
                     || settings.copy_share_card_on_shell_pack
                     || recipe.auto_copy_share_card;
+                let has_unsaved = unsaved.is_some();
                 ui.present(&ProgressPhase::Completed {
                     clipboard_text: if want_card { Some(card) } else { None },
                     toast_message: if settings.show_shell_pack_done_toast {
@@ -663,7 +766,11 @@ impl ShellJobRunner {
                     },
                     unsaved_secret: unsaved.map(|secret| (ui_msg("dialog.shellUnsaved"), secret)),
                 });
-                EXIT_OK
+                if has_unsaved && !ui.interactive_unsaved_secret() {
+                    EXIT_FAIL
+                } else {
+                    EXIT_OK
+                }
             }
             Err(PackError::Cancelled) => {
                 ui.present(&ProgressPhase::Cancelling);
@@ -737,7 +844,7 @@ impl ShellJobRunner {
                 archive: archive.to_string(),
                 destination: destination.to_string(),
                 prompt: PasswordPrompt::CreateNew,
-                show_remember: false,
+                show_remember: true,
             });
             match ui.decide() {
                 UserDecision::SubmitPassword {
@@ -785,7 +892,34 @@ fn part_paths(job: &ArchiveJob) -> Vec<PathBuf> {
     job.parts.iter().map(|part| part.path.clone()).collect()
 }
 
-/// One directory level, the same way the GUI enqueue expands a dropped folder.
+fn inheriting_compress_used_password(
+    recipe: &Recipe,
+    layer_passwords: &[Option<String>],
+    secret: &str,
+) -> bool {
+    if !matches!(
+        recipe.password_policy,
+        PasswordPolicy::None | PasswordPolicy::PromptEachTime
+    ) {
+        return false;
+    }
+    recipe
+        .stages
+        .iter()
+        .filter(|stage| stage.enabled())
+        .filter_map(|stage| match stage {
+            RecipeStage::Compress {
+                password_policy, ..
+            } => Some(password_policy),
+            _ => None,
+        })
+        .enumerate()
+        .any(|(idx, policy)| {
+            policy.is_none()
+                && layer_passwords.get(idx).and_then(|value| value.as_deref()) == Some(secret)
+        })
+}
+
 fn expand_one_level(paths: &[PathBuf], cancel: &AtomicBool) -> Vec<PathBuf> {
     let mut expanded = Vec::new();
     for path in paths {
@@ -1071,7 +1205,21 @@ fn pack_fail_message(err: &PackError) -> UiMessage {
             ui_msg("msg.missingVault")
         }
         PackError::Message(text) => ui_msg(text),
-        PackError::Diagnostics(_) => ui_msg("msg.missingRecipe"),
+        PackError::Diagnostics(diags) => {
+            if diags
+                .iter()
+                .any(|d| d.severity == DiagSeverity::Error && d.code == "pack.vaultLocked")
+            {
+                ui_msg("dialog.shellUnlockVault")
+            } else if diags.iter().any(|d| {
+                d.severity == DiagSeverity::Error
+                    && matches!(d.code, "pack.vaultMissing" | "pack.vaultEmpty")
+            }) {
+                ui_msg("msg.missingVault")
+            } else {
+                ui_msg("msg.missingRecipe")
+            }
+        }
         PackError::Cancelled => ui_msg("dialog.shellCancelling"),
     }
 }
@@ -1081,6 +1229,7 @@ fn payload_format(path: &Path, settings: &EngineSettings) -> Option<crate::recip
     match probed.detected_format.as_deref() {
         Some("zip") => Some(crate::recipes::PackFormat::Zip),
         Some("7z") => Some(crate::recipes::PackFormat::SevenZ),
+        Some("rar" | "rar4" | "rar5") => Some(crate::recipes::PackFormat::Rar),
         _ => None,
     }
 }
@@ -1173,6 +1322,58 @@ fn pick_shell_folder(data_dir: &Path) -> Option<PathBuf> {
 #[derive(Default)]
 struct HeadlessProgress {
     flag: Option<Arc<AtomicBool>>,
+    recovery_written: bool,
+    #[cfg(test)]
+    lines: Vec<String>,
+    #[cfg(test)]
+    stdout_lines: Vec<String>,
+}
+
+impl HeadlessProgress {
+    fn format_phase(phase: &ProgressPhase) -> String {
+        match phase {
+            ProgressPhase::Completed {
+                clipboard_text,
+                toast_message,
+                toast_ms,
+                unsaved_secret,
+            } => {
+                let clipboard = clipboard_text.as_ref().map(|_| "[redacted]");
+                let unsaved = unsaved_secret.as_ref().map(|(msg, _)| (msg, "[redacted]"));
+                format!(
+                    "unveilzip: Completed {{ clipboard_text: {clipboard:?}, toast_message: {toast_message:?}, toast_ms: {toast_ms:?}, unsaved_secret: {unsaved:?} }}"
+                )
+            }
+            other => format!("unveilzip: {other:?}"),
+        }
+    }
+
+    fn write_phase(
+        &mut self,
+        phase: &ProgressPhase,
+        stdout: &mut dyn std::io::Write,
+        stderr: &mut dyn std::io::Write,
+    ) {
+        let line = Self::format_phase(phase);
+        #[cfg(test)]
+        self.lines.push(line.clone());
+        let _ = writeln!(stderr, "{line}");
+        if !self.recovery_written {
+            if let ProgressPhase::Completed {
+                unsaved_secret: Some((_, secret)),
+                ..
+            } = phase
+            {
+                if writeln!(stdout, "{secret}").is_ok() {
+                    self.recovery_written = true;
+                    #[cfg(test)]
+                    self.stdout_lines.push(secret.clone());
+                } else if writeln!(stderr, "{secret}").is_ok() {
+                    self.recovery_written = true;
+                }
+            }
+        }
+    }
 }
 
 impl ShellProgress for HeadlessProgress {
@@ -1180,8 +1381,14 @@ impl ShellProgress for HeadlessProgress {
         self.flag = Some(Arc::clone(flag));
     }
 
+    fn interactive_unsaved_secret(&self) -> bool {
+        false
+    }
+
     fn present(&mut self, phase: &ProgressPhase) {
-        eprintln!("unveilzip: {phase:?}");
+        let mut stdout = std::io::stdout();
+        let mut stderr = std::io::stderr();
+        self.write_phase(phase, &mut stdout, &mut stderr);
     }
 
     fn decide(&mut self) -> UserDecision {
@@ -2149,7 +2356,10 @@ mod tests {
             let mut job = runner(&tmp, ShellAction::PackRecipe("prompt".into()), vec![path]);
             let share_card = prompt == PasswordPrompt::CreateNew;
             job.pack.share_card = share_card;
-            let mut recipe = builtin_presets().remove(0);
+            let mut recipe = builtin_presets()
+                .into_iter()
+                .find(|recipe| recipe.id == "standard-zip")
+                .unwrap();
             recipe.id = "prompt".into();
             recipe.builtin = false;
             let secret = "card-password";
@@ -2171,12 +2381,13 @@ mod tests {
                 save_to_vault: false,
             }]);
             assert_eq!(job.run(&mut ui), EXIT_OK, "{:?}", ui.phases);
+            let expected_remember = prompt == PasswordPrompt::CreateNew;
             assert!(
                 ui.phases.iter().any(|phase| matches!(
                     phase,
                     ProgressPhase::NeedsPassword {
-                        prompt: actual, show_remember: false, ..
-                    } if *actual == prompt
+                        prompt: actual, show_remember, ..
+                    } if *actual == prompt && *show_remember == expected_remember
                 )),
                 "{:?}",
                 ui.phases
@@ -2199,7 +2410,10 @@ mod tests {
         fs::write(&path, b"hello").unwrap();
         let data = tmp.join("data");
         fs::create_dir_all(&data).unwrap();
-        let mut recipe = builtin_presets().remove(0);
+        let mut recipe = builtin_presets()
+            .into_iter()
+            .find(|recipe| recipe.id == "standard-zip")
+            .unwrap();
         recipe.id = "gen-save".into();
         recipe.name = "Generate".into();
         recipe.builtin = false;
@@ -2225,5 +2439,1080 @@ mod tests {
         assert!(data.join("vault.json").is_dir());
         let hold = completion_hold(ui.phases.last().unwrap()).unwrap();
         assert!(hold.show_secret);
+    }
+
+    fn zip_generate(length: u8) -> crate::recipes::RecipeStage {
+        use crate::recipes::*;
+        RecipeStage::Compress {
+            enabled: true,
+            format: PackFormat::Zip,
+            level: CompressionLevel::Store,
+            encrypt_headers: false,
+            exclude_globs: vec![],
+            strip_metadata: false,
+            rar_recovery_pct: None,
+            password_policy: Some(PasswordPolicy::GenerateAndSave { length }),
+        }
+    }
+
+    fn unsaved_secret_for(id: &str, stages: Vec<crate::recipes::RecipeStage>) -> String {
+        use crate::recipes::{builtin_presets, PasswordPolicy, RecipeStore};
+        let tmp = Temp::new(id);
+        let path = tmp.join("notes.txt");
+        fs::write(&path, b"hello").unwrap();
+        let data = tmp.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let mut recipe = builtin_presets()
+            .into_iter()
+            .find(|recipe| recipe.id == "standard-zip")
+            .unwrap();
+        recipe.id = id.into();
+        recipe.name = "Generate".into();
+        recipe.builtin = false;
+        recipe.password_policy = PasswordPolicy::None;
+        recipe.stages = stages;
+        RecipeStore::open(&data.join("recipes.json"))
+            .upsert(recipe)
+            .unwrap();
+        fs::create_dir(data.join("vault.json")).unwrap();
+        let job = runner(&tmp, ShellAction::PackRecipe(id.into()), vec![path]);
+        let mut ui = Script::new(vec![]);
+        assert_eq!(job.run(&mut ui), 0, "{:?}", ui.phases);
+        assert!(tmp.join("notes.zip").is_file(), "pack did not promote");
+        assert!(data.join("vault.json").is_dir());
+        let secret = ui.phases.iter().rev().find_map(|phase| match phase {
+            ProgressPhase::Completed {
+                unsaved_secret: Some((_, secret)),
+                ..
+            } => Some(secret.clone()),
+            _ => None,
+        });
+        let secret = secret.expect("add_checked failure did not surface the secret");
+        let hold = completion_hold(ui.phases.last().unwrap()).unwrap();
+        assert!(hold.show_secret);
+        secret
+    }
+
+    #[test]
+    fn phase6_layer_generate_surfaces_secret_when_vault_save_fails() {
+        let secret = unsaved_secret_for("layer-gen", vec![zip_generate(12)]);
+        let rest = secret.strip_prefix("L1: ").expect(&secret);
+        assert_eq!(rest.len(), 12, "{secret}");
+        assert!(!secret.contains('\n'), "{secret}");
+    }
+
+    #[test]
+    fn phase6_two_layer_generate_surfaces_both_secrets() {
+        let secret = unsaved_secret_for("two-gen", vec![zip_generate(12), zip_generate(16)]);
+        let mut lines = secret.lines();
+        let first = lines.next().expect(&secret);
+        let second = lines.next().expect(&secret);
+        assert!(lines.next().is_none(), "{secret}");
+        let inner = first.strip_prefix("L1: ").expect(first);
+        let outer = second.strip_prefix("L2: ").expect(second);
+        assert_eq!(inner.len(), 12, "{secret}");
+        assert_eq!(outer.len(), 16, "{secret}");
+        assert_ne!(inner, outer);
+    }
+
+    #[test]
+    fn explicit_prompt_layer_packs_with_cli_password_and_skips_gui() {
+        use crate::recipes::{builtin_presets, PasswordPolicy, RecipeStage, RecipeStore};
+        use std::io::Read;
+        let tmp = Temp::new("cli-layer");
+        let path = tmp.join("notes.txt");
+        fs::write(&path, b"hello").unwrap();
+        let data = tmp.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let mut recipe = builtin_presets()
+            .into_iter()
+            .find(|recipe| recipe.id == "standard-zip")
+            .unwrap();
+        recipe.id = "cli-layer".into();
+        recipe.builtin = false;
+        recipe.password_policy = PasswordPolicy::None;
+        recipe.stages = vec![RecipeStage::Compress {
+            enabled: true,
+            format: crate::recipes::PackFormat::Zip,
+            level: crate::recipes::CompressionLevel::Store,
+            encrypt_headers: false,
+            exclude_globs: vec![],
+            strip_metadata: false,
+            rar_recovery_pct: None,
+            password_policy: Some(PasswordPolicy::PromptEachTime),
+        }];
+        RecipeStore::open(&data.join("recipes.json"))
+            .upsert(recipe)
+            .unwrap();
+        let spawned = Arc::new(std::sync::Mutex::new(0u32));
+        let mut job = runner(
+            &tmp,
+            ShellAction::PackRecipe("cli-layer".into()),
+            vec![path],
+        );
+        job.pack.password = Some("cli-secret".into());
+        let hits = Arc::clone(&spawned);
+        job.spawn_gui = Box::new(move |_, _| {
+            *hits.lock().unwrap() += 1;
+        });
+        let mut ui = Script::new(vec![]);
+        assert_eq!(job.run(&mut ui), EXIT_OK, "{:?}", ui.phases);
+        assert_eq!(*spawned.lock().unwrap(), 0);
+        assert!(
+            ui.phases
+                .iter()
+                .all(|phase| !matches!(phase, ProgressPhase::NeedsPassword { .. })),
+            "{:?}",
+            ui.phases
+        );
+        let archive = tmp.join("notes.zip");
+        assert!(archive.is_file(), "cli password did not create the archive");
+        let mut zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
+        let mut member = zip
+            .by_index_decrypt(0, b"cli-secret")
+            .expect("archive must open with the cli password");
+        let mut buf = Vec::new();
+        member.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, b"hello");
+    }
+
+    #[test]
+    fn explicit_prompt_layer_saves_submitted_password() {
+        use crate::recipes::{builtin_presets, PasswordPolicy, RecipeStage, RecipeStore};
+        let tmp = Temp::new("explicit-save");
+        let path = tmp.join("notes.txt");
+        fs::write(&path, b"hello").unwrap();
+        let data = tmp.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let mut recipe = builtin_presets()
+            .into_iter()
+            .find(|recipe| recipe.id == "standard-zip")
+            .unwrap();
+        recipe.id = "explicit-save".into();
+        recipe.name = "Explicit".into();
+        recipe.builtin = false;
+        recipe.password_policy = PasswordPolicy::None;
+        recipe.stages = vec![RecipeStage::Compress {
+            enabled: true,
+            format: crate::recipes::PackFormat::Zip,
+            level: crate::recipes::CompressionLevel::Store,
+            encrypt_headers: false,
+            exclude_globs: vec![],
+            strip_metadata: false,
+            rar_recovery_pct: None,
+            password_policy: Some(PasswordPolicy::PromptEachTime),
+        }];
+        RecipeStore::open(&data.join("recipes.json"))
+            .upsert(recipe)
+            .unwrap();
+        let spawned = Arc::new(std::sync::Mutex::new(0u32));
+        let mut job = runner(
+            &tmp,
+            ShellAction::PackRecipe("explicit-save".into()),
+            vec![path],
+        );
+        let hits = Arc::clone(&spawned);
+        job.spawn_gui = Box::new(move |_, _| {
+            *hits.lock().unwrap() += 1;
+        });
+        let mut ui = Script::new(vec![UserDecision::SubmitPassword {
+            password: "dialog-secret".into(),
+            save_to_vault: true,
+        }]);
+        assert_eq!(job.run(&mut ui), EXIT_OK, "{:?}", ui.phases);
+        assert_eq!(*spawned.lock().unwrap(), 0);
+        assert!(tmp.join("notes.zip").is_file());
+        assert!(data.join("vault.json").is_file());
+        let vault = PasswordVault::open(&data.join("vault.json"));
+        assert!(
+            vault
+                .entries
+                .iter()
+                .any(|entry| entry.secret == "dialog-secret"),
+            "{:?}",
+            vault
+                .entries
+                .iter()
+                .map(|entry| entry.secret.clone())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn prompted_password_is_saved_when_generated_layer_exists() {
+        use crate::recipes::{builtin_presets, PasswordPolicy, RecipeStage, RecipeStore};
+        let tmp = Temp::new("save-prompt");
+        let path = tmp.join("notes.txt");
+        fs::write(&path, b"hello").unwrap();
+        let data = tmp.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let mut recipe = builtin_presets()
+            .into_iter()
+            .find(|recipe| recipe.id == "standard-zip")
+            .unwrap();
+        recipe.id = "save-prompt".into();
+        recipe.name = "Prompted".into();
+        recipe.builtin = false;
+        recipe.password_policy = PasswordPolicy::PromptEachTime;
+        recipe.stages = vec![
+            RecipeStage::Compress {
+                enabled: true,
+                format: crate::recipes::PackFormat::Zip,
+                level: crate::recipes::CompressionLevel::Store,
+                encrypt_headers: false,
+                exclude_globs: vec![],
+                strip_metadata: false,
+                rar_recovery_pct: None,
+                password_policy: None,
+            },
+            zip_generate(12),
+        ];
+        RecipeStore::open(&data.join("recipes.json"))
+            .upsert(recipe)
+            .unwrap();
+        let mut job = runner(
+            &tmp,
+            ShellAction::PackRecipe("save-prompt".into()),
+            vec![path],
+        );
+        job.pack.password = Some("prompted-secret".into());
+        job.pack.save_password = true;
+        let mut ui = Script::new(vec![]);
+        assert_eq!(job.run(&mut ui), EXIT_OK, "{:?}", ui.phases);
+        assert!(tmp.join("notes.zip").is_file());
+        assert!(
+            data.join("vault.json").is_file(),
+            "expected a real vault file"
+        );
+        let vault = PasswordVault::open(&data.join("vault.json"));
+        assert!(
+            vault
+                .entries
+                .iter()
+                .any(|entry| entry.secret == "prompted-secret"),
+            "{:?}",
+            vault
+                .entries
+                .iter()
+                .map(|entry| entry.secret.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(vault
+            .entries
+            .iter()
+            .any(|entry| entry.secret != "prompted-secret" && entry.secret.len() == 12));
+    }
+
+    #[test]
+    fn remask_skips_first_explicit_prompt_and_uses_cli_password_for_second() {
+        use crate::recipes::{
+            builtin_presets, CompressionLevel, PackFormat, PasswordPolicy, RecipeStage,
+            RecipeStore, RenamePattern,
+        };
+        use std::io::{Read, Write};
+        let tmp = Temp::new("remask-cli-layer");
+        let src_zip = tmp.join("source.zip");
+        {
+            let file = fs::File::create(&src_zip).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file(
+                "inside.txt",
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+            zip.write_all(b"inner-payload").unwrap();
+            zip.finish().unwrap();
+        }
+        let source_bytes = fs::read(&src_zip).unwrap();
+        let data = tmp.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let dest = tmp.join("out");
+        fs::create_dir_all(&dest).unwrap();
+        let mut recipe = builtin_presets()
+            .into_iter()
+            .find(|recipe| recipe.id == "standard-zip")
+            .unwrap();
+        recipe.id = "remask-two-prompt".into();
+        recipe.builtin = false;
+        recipe.password_policy = PasswordPolicy::None;
+        recipe.stages = vec![
+            RecipeStage::Compress {
+                enabled: true,
+                format: PackFormat::Zip,
+                level: CompressionLevel::Store,
+                encrypt_headers: false,
+                exclude_globs: vec![],
+                strip_metadata: false,
+                rar_recovery_pct: None,
+                password_policy: Some(PasswordPolicy::PromptEachTime),
+            },
+            RecipeStage::Compress {
+                enabled: true,
+                format: PackFormat::Zip,
+                level: CompressionLevel::Store,
+                encrypt_headers: false,
+                exclude_globs: vec![],
+                strip_metadata: false,
+                rar_recovery_pct: None,
+                password_policy: Some(PasswordPolicy::PromptEachTime),
+            },
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::KeepStem,
+                suffix: None,
+            },
+        ];
+        RecipeStore::open(&data.join("recipes.json"))
+            .upsert(recipe)
+            .unwrap();
+        let spawned = Arc::new(std::sync::Mutex::new(0u32));
+        let mut job = runner(
+            &tmp,
+            ShellAction::PackRecipe("remask-two-prompt".into()),
+            vec![src_zip],
+        );
+        job.pack.output = Some(dest.clone());
+        job.pack.re_mask = true;
+        job.pack.password = Some("cli-remask-secret".into());
+        let hits = Arc::clone(&spawned);
+        job.spawn_gui = Box::new(move |_, _| {
+            *hits.lock().unwrap() += 1;
+        });
+        let mut ui = Script::new(vec![]);
+        assert_eq!(job.run(&mut ui), EXIT_OK, "{:?}", ui.phases);
+        assert_eq!(*spawned.lock().unwrap(), 0);
+        assert!(
+            ui.phases
+                .iter()
+                .all(|phase| !matches!(phase, ProgressPhase::NeedsPassword { .. })),
+            "{:?}",
+            ui.phases
+        );
+        let archive = dest.join("source.zip");
+        assert!(archive.is_file(), "remask did not create the archive");
+        let mut zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
+        let mut member = zip
+            .by_index_decrypt(0, b"cli-remask-secret")
+            .expect("archive must open with the CLI password");
+        let mut buf = Vec::new();
+        member.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, source_bytes);
+    }
+
+    #[test]
+    fn shared_inherited_generated_secret_stored_and_extracted_once_in_shell() {
+        use crate::recipes::{
+            builtin_presets, CompressionLevel, PackFormat, PasswordPolicy, RecipeStage, RecipeStore,
+        };
+        use crate::vault::extract_passwords_from_text;
+        let tmp = Temp::new("shared-gen-shell");
+        let path = tmp.join("notes.txt");
+        fs::write(&path, b"hello").unwrap();
+        let data = tmp.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let mut recipe = builtin_presets()
+            .into_iter()
+            .find(|recipe| recipe.id == "standard-zip")
+            .unwrap();
+        recipe.id = "shared-gen".into();
+        recipe.name = "Shared Gen".into();
+        recipe.builtin = false;
+        recipe.password_policy = PasswordPolicy::GenerateAndSave { length: 12 };
+        let inherit = || RecipeStage::Compress {
+            enabled: true,
+            format: PackFormat::Zip,
+            level: CompressionLevel::Store,
+            encrypt_headers: false,
+            exclude_globs: vec![],
+            strip_metadata: false,
+            rar_recovery_pct: None,
+            password_policy: None,
+        };
+        recipe.stages = vec![inherit(), inherit()];
+        RecipeStore::open(&data.join("recipes.json"))
+            .upsert(recipe)
+            .unwrap();
+        let mut job = runner(
+            &tmp,
+            ShellAction::PackRecipe("shared-gen".into()),
+            vec![path],
+        );
+        job.pack.share_card = true;
+        let mut ui = Script::new(vec![]);
+        assert_eq!(job.run(&mut ui), EXIT_OK, "{:?}", ui.phases);
+        let vault = PasswordVault::open(&data.join("vault.json"));
+        assert_eq!(vault.entries.len(), 1, "{:?}", vault.entries);
+        assert_eq!(vault.entries[0].label, "Shared Gen");
+        let hold = completion_hold(ui.phases.last().unwrap()).unwrap();
+        let card = hold.clipboard_text.expect("expected share card");
+        let extracted = extract_passwords_from_text(&card);
+        assert_eq!(extracted, vec![vault.entries[0].secret.clone()], "{card}");
+        assert_eq!(
+            card.lines()
+                .filter(|line| line.contains(&vault.entries[0].secret))
+                .count(),
+            1,
+            "{card}"
+        );
+    }
+
+    #[test]
+    fn cli_password_not_saved_when_every_compress_is_explicit_none() {
+        use crate::recipes::{
+            builtin_presets, CompressionLevel, PackFormat, PasswordPolicy, RecipeStage, RecipeStore,
+        };
+        use std::io::Read;
+        let tmp = Temp::new("unused-cli-save");
+        let path = tmp.join("notes.txt");
+        fs::write(&path, b"hello").unwrap();
+        let data = tmp.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let mut recipe = builtin_presets()
+            .into_iter()
+            .find(|recipe| recipe.id == "standard-zip")
+            .unwrap();
+        recipe.id = "explicit-none".into();
+        recipe.name = "Plain".into();
+        recipe.builtin = false;
+        recipe.password_policy = PasswordPolicy::PromptEachTime;
+        recipe.stages = vec![RecipeStage::Compress {
+            enabled: true,
+            format: PackFormat::Zip,
+            level: CompressionLevel::Store,
+            encrypt_headers: false,
+            exclude_globs: vec![],
+            strip_metadata: false,
+            rar_recovery_pct: None,
+            password_policy: Some(PasswordPolicy::None),
+        }];
+        RecipeStore::open(&data.join("recipes.json"))
+            .upsert(recipe)
+            .unwrap();
+        let mut job = runner(
+            &tmp,
+            ShellAction::PackRecipe("explicit-none".into()),
+            vec![path],
+        );
+        job.pack.password = Some("unused".into());
+        job.pack.save_password = true;
+        let mut ui = Script::new(vec![]);
+        assert_eq!(job.run(&mut ui), EXIT_OK, "{:?}", ui.phases);
+        let archive = tmp.join("notes.zip");
+        assert!(archive.is_file());
+        let mut zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
+        let mut member = zip.by_index(0).expect("archive must be unencrypted");
+        let mut buf = Vec::new();
+        member.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, b"hello");
+        let vault = PasswordVault::open(&data.join("vault.json"));
+        assert!(
+            vault.entries.iter().all(|entry| entry.secret != "unused"),
+            "unused CLI password must not be stored: {:?}",
+            vault.entries
+        );
+    }
+
+    #[test]
+    fn prompted_password_surfaces_when_vault_is_unwritable() {
+        use crate::recipes::{
+            builtin_presets, CompressionLevel, PackFormat, PasswordPolicy, RecipeStage, RecipeStore,
+        };
+        for explicit in [false, true] {
+            let tmp = Temp::new(if explicit {
+                "unwritable-explicit"
+            } else {
+                "unwritable-recipe"
+            });
+            let path = tmp.join("notes.txt");
+            fs::write(&path, b"hello").unwrap();
+            let data = tmp.join("data");
+            fs::create_dir_all(&data).unwrap();
+            let mut recipe = builtin_presets()
+                .into_iter()
+                .find(|recipe| recipe.id == "standard-zip")
+                .unwrap();
+            recipe.id = "prompt-unwritable".into();
+            recipe.name = "Prompt Unwritable".into();
+            recipe.builtin = false;
+            recipe.password_policy = if explicit {
+                PasswordPolicy::None
+            } else {
+                PasswordPolicy::PromptEachTime
+            };
+            recipe.stages = vec![RecipeStage::Compress {
+                enabled: true,
+                format: PackFormat::Zip,
+                level: CompressionLevel::Store,
+                encrypt_headers: false,
+                exclude_globs: vec![],
+                strip_metadata: false,
+                rar_recovery_pct: None,
+                password_policy: if explicit {
+                    Some(PasswordPolicy::PromptEachTime)
+                } else {
+                    None
+                },
+            }];
+            RecipeStore::open(&data.join("recipes.json"))
+                .upsert(recipe)
+                .unwrap();
+            fs::create_dir(data.join("vault.json")).unwrap();
+            let job = runner(
+                &tmp,
+                ShellAction::PackRecipe("prompt-unwritable".into()),
+                vec![path],
+            );
+            let submitted = if explicit {
+                "explicit-unsaved-secret"
+            } else {
+                "recipe-unsaved-secret"
+            };
+            let mut ui = Script::new(vec![UserDecision::SubmitPassword {
+                password: submitted.into(),
+                save_to_vault: true,
+            }]);
+            assert_eq!(job.run(&mut ui), EXIT_OK, "{:?}", ui.phases);
+            assert!(tmp.join("notes.zip").is_file(), "pack did not promote");
+            assert!(data.join("vault.json").is_dir());
+            let unsaved = ui.phases.iter().rev().find_map(|phase| match phase {
+                ProgressPhase::Completed {
+                    unsaved_secret: Some((_, secret)),
+                    ..
+                } => Some(secret.clone()),
+                _ => None,
+            });
+            assert_eq!(
+                unsaved.as_deref(),
+                Some(submitted),
+                "unwritable vault must surface prompted secret: {:?}",
+                ui.phases
+            );
+            let hold = completion_hold(ui.phases.last().unwrap()).unwrap();
+            assert!(hold.show_secret);
+        }
+    }
+
+    #[test]
+    fn shell_remask_skips_inherited_prompt_on_first_compress() {
+        use crate::recipes::{
+            builtin_presets, CompressionLevel, PackFormat, PasswordPolicy, RecipeStage,
+            RecipeStore, RenamePattern,
+        };
+        use std::io::Read;
+        for cli_pw in [Some("cli-unused-secret"), None] {
+            let tmp = Temp::new(if cli_pw.is_some() {
+                "remask-skip-inherit-cli"
+            } else {
+                "remask-skip-inherit-none"
+            });
+            let src_zip = tmp.join("source.zip");
+            {
+                let file = fs::File::create(&src_zip).unwrap();
+                let mut zip = zip::ZipWriter::new(file);
+                zip.start_file(
+                    "inside.txt",
+                    zip::write::SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Stored),
+                )
+                .unwrap();
+                zip.write_all(b"plain-remask-payload").unwrap();
+                zip.finish().unwrap();
+            }
+            let source_bytes = fs::read(&src_zip).unwrap();
+            let data = tmp.join("data");
+            fs::create_dir_all(&data).unwrap();
+            let dest = tmp.join("out");
+            fs::create_dir_all(&dest).unwrap();
+            let mut recipe = builtin_presets()
+                .into_iter()
+                .find(|recipe| recipe.id == "standard-zip")
+                .unwrap();
+            recipe.id = "remask-skip-inherit".into();
+            recipe.builtin = false;
+            recipe.password_policy = PasswordPolicy::PromptEachTime;
+            recipe.stages = vec![
+                RecipeStage::Compress {
+                    enabled: true,
+                    format: PackFormat::Zip,
+                    level: CompressionLevel::Store,
+                    encrypt_headers: false,
+                    exclude_globs: vec![],
+                    strip_metadata: false,
+                    rar_recovery_pct: None,
+                    password_policy: None,
+                },
+                RecipeStage::Compress {
+                    enabled: true,
+                    format: PackFormat::Zip,
+                    level: CompressionLevel::Store,
+                    encrypt_headers: false,
+                    exclude_globs: vec![],
+                    strip_metadata: false,
+                    rar_recovery_pct: None,
+                    password_policy: Some(PasswordPolicy::None),
+                },
+                RecipeStage::Rename {
+                    enabled: true,
+                    pattern: RenamePattern::KeepStem,
+                    suffix: None,
+                },
+            ];
+            RecipeStore::open(&data.join("recipes.json"))
+                .upsert(recipe)
+                .unwrap();
+            let spawned = Arc::new(std::sync::Mutex::new(0u32));
+            let mut job = runner(
+                &tmp,
+                ShellAction::PackRecipe("remask-skip-inherit".into()),
+                vec![src_zip],
+            );
+            job.pack.output = Some(dest.clone());
+            job.pack.re_mask = true;
+            job.pack.password = cli_pw.map(str::to_string);
+            let hits = Arc::clone(&spawned);
+            job.spawn_gui = Box::new(move |_, _| {
+                *hits.lock().unwrap() += 1;
+            });
+            let mut ui = Script::new(vec![]);
+            assert_eq!(job.run(&mut ui), EXIT_OK, "{:?}", ui.phases);
+            assert_eq!(*spawned.lock().unwrap(), 0);
+            assert!(
+                ui.phases
+                    .iter()
+                    .all(|phase| !matches!(phase, ProgressPhase::NeedsPassword { .. })),
+                "shell must not ask for a password: {:?}",
+                ui.phases
+            );
+            let archive = dest.join("source.zip");
+            assert!(archive.is_file(), "remask did not create the archive");
+            let mut zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
+            let mut member = zip.by_index(0).expect("archive must be unencrypted");
+            let mut buf = Vec::new();
+            member.read_to_end(&mut buf).unwrap();
+            assert_eq!(buf, source_bytes);
+        }
+    }
+
+    #[test]
+    fn headless_progress_redacts_unsaved_secret_while_phase_surfaces_it() {
+        use crate::recipes::{
+            builtin_presets, CompressionLevel, PackFormat, PasswordPolicy, RecipeStage, RecipeStore,
+        };
+        let secret = "cli-unwritable-vault-secret";
+        let make_env = |tag: &str| {
+            let tmp = Temp::new(tag);
+            let path = tmp.join("notes.txt");
+            fs::write(&path, b"hello").unwrap();
+            let data = tmp.join("data");
+            fs::create_dir_all(&data).unwrap();
+            let mut recipe = builtin_presets()
+                .into_iter()
+                .find(|recipe| recipe.id == "standard-zip")
+                .unwrap();
+            recipe.id = "cli-unwritable".into();
+            recipe.name = "CLI Unwritable".into();
+            recipe.builtin = false;
+            recipe.password_policy = PasswordPolicy::PromptEachTime;
+            recipe.stages = vec![RecipeStage::Compress {
+                enabled: true,
+                format: PackFormat::Zip,
+                level: CompressionLevel::Store,
+                encrypt_headers: false,
+                exclude_globs: vec![],
+                strip_metadata: false,
+                rar_recovery_pct: None,
+                password_policy: None,
+            }];
+            RecipeStore::open(&data.join("recipes.json"))
+                .upsert(recipe)
+                .unwrap();
+            fs::create_dir(data.join("vault.json")).unwrap();
+            let mut job = runner(
+                &tmp,
+                ShellAction::PackRecipe("cli-unwritable".into()),
+                vec![path],
+            );
+            job.pack.password = Some(secret.into());
+            job.pack.save_password = true;
+            job.pack.share_card = true;
+            (tmp, job)
+        };
+
+        let (_tmp_script, job_script) = make_env("headless-redact-script");
+        let mut script_ui = Script::new(vec![]);
+        assert_eq!(
+            job_script.run(&mut script_ui),
+            EXIT_OK,
+            "{:?}",
+            script_ui.phases
+        );
+        let unsaved = script_ui.phases.iter().rev().find_map(|phase| match phase {
+            ProgressPhase::Completed {
+                unsaved_secret: Some((_, value)),
+                ..
+            } => Some(value.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            unsaved.as_deref(),
+            Some(secret),
+            "in-process progress phase must still surface the unsaved secret"
+        );
+
+        let (_tmp_headless, job_headless) = make_env("headless-redact-log");
+        let mut headless = HeadlessProgress::default();
+        assert_eq!(job_headless.run(&mut headless), EXIT_FAIL);
+        assert!(
+            headless.lines.iter().any(|line| line.contains("Completed")),
+            "expected a Completed progress line: {:?}",
+            headless.lines
+        );
+        assert!(
+            headless.lines.iter().all(|line| !line.contains(secret)),
+            "headless presenter leaked secret material: {:?}",
+            headless.lines
+        );
+        assert!(
+            headless
+                .lines
+                .iter()
+                .any(|line| line.contains("[redacted]")),
+            "expected redacted marker in headless log: {:?}",
+            headless.lines
+        );
+        assert_eq!(
+            headless.stdout_lines,
+            vec![secret.to_string()],
+            "headless presenter must write unsaved secret once to stdout"
+        );
+    }
+
+    #[test]
+    fn shell_pack_explicit_missing_vault_entry_reports_missing_vault() {
+        use crate::pack_verify::StageDiagnostic;
+        use crate::recipes::{
+            builtin_presets, CompressionLevel, PackFormat, PasswordPolicy, RecipeStage, RecipeStore,
+        };
+        let tmp = Temp::new("explicit-missing-vault");
+        let path = tmp.join("notes.txt");
+        fs::write(&path, b"hello").unwrap();
+        let data = tmp.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let mut recipe = builtin_presets()
+            .into_iter()
+            .find(|recipe| recipe.id == "standard-zip")
+            .unwrap();
+        recipe.id = "explicit-deleted-vault".into();
+        recipe.name = "Explicit Deleted Vault".into();
+        recipe.builtin = false;
+        recipe.password_policy = PasswordPolicy::None;
+        recipe.stages = vec![RecipeStage::Compress {
+            enabled: true,
+            format: PackFormat::Zip,
+            level: CompressionLevel::Store,
+            encrypt_headers: false,
+            exclude_globs: vec![],
+            strip_metadata: false,
+            rar_recovery_pct: None,
+            password_policy: Some(PasswordPolicy::VaultEntry {
+                id: "deleted-entry".into(),
+            }),
+        }];
+        RecipeStore::open(&data.join("recipes.json"))
+            .upsert(recipe)
+            .unwrap();
+        let job = runner(
+            &tmp,
+            ShellAction::PackRecipe("explicit-deleted-vault".into()),
+            vec![path],
+        );
+        let mut ui = Script::new(vec![UserDecision::Cancel]);
+        assert_eq!(job.run(&mut ui), EXIT_FAIL, "{:?}", ui.phases);
+        let failed = ui.phases.iter().rev().find_map(|phase| match phase {
+            ProgressPhase::Failed { message, .. } => Some(message.key.clone()),
+            _ => None,
+        });
+        assert_eq!(failed.as_deref(), Some("msg.missingVault"));
+
+        let diag = |code: &'static str| StageDiagnostic {
+            stage_index: None,
+            severity: DiagSeverity::Error,
+            code,
+            message: ui_msg(code),
+            quick_fix: None,
+        };
+        assert_eq!(
+            pack_fail_message(&PackError::Diagnostics(vec![diag("pack.vaultMissing")])).key,
+            "msg.missingVault"
+        );
+        assert_eq!(
+            pack_fail_message(&PackError::Diagnostics(vec![diag("pack.vaultEmpty")])).key,
+            "msg.missingVault"
+        );
+        assert_eq!(
+            pack_fail_message(&PackError::Diagnostics(vec![diag("pack.vaultLocked")])).key,
+            "dialog.shellUnlockVault"
+        );
+        assert_eq!(
+            pack_fail_message(&PackError::Diagnostics(vec![diag("pack.missingRar")])).key,
+            "msg.missingRecipe"
+        );
+    }
+
+    #[test]
+    fn headless_generate_and_save_vault_failure_recovers_secret_on_stdout_and_exits_nonzero() {
+        use crate::recipes::{
+            builtin_presets, CompressionLevel, PackFormat, PasswordPolicy, RecipeStage, RecipeStore,
+        };
+        use std::io::Read;
+        let tmp = Temp::new("headless-gen-unsaved");
+        let payload = b"secret-payload-for-recovery";
+        let path = tmp.join("notes.txt");
+        fs::write(&path, payload).unwrap();
+        let dest = tmp.join("out");
+        fs::create_dir_all(&dest).unwrap();
+        let data = tmp.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let mut recipe = builtin_presets()
+            .into_iter()
+            .find(|recipe| recipe.id == "standard-zip")
+            .unwrap();
+        recipe.id = "gen-unwritable".into();
+        recipe.name = "Gen Unwritable".into();
+        recipe.builtin = false;
+        recipe.password_policy = PasswordPolicy::GenerateAndSave { length: 16 };
+        recipe.stages = vec![RecipeStage::Compress {
+            enabled: true,
+            format: PackFormat::Zip,
+            level: CompressionLevel::Store,
+            encrypt_headers: false,
+            exclude_globs: vec![],
+            strip_metadata: false,
+            rar_recovery_pct: None,
+            password_policy: None,
+        }];
+        RecipeStore::open(&data.join("recipes.json"))
+            .upsert(recipe)
+            .unwrap();
+        fs::create_dir(data.join("vault.json")).unwrap();
+
+        let mut job = runner(
+            &tmp,
+            ShellAction::PackRecipe("gen-unwritable".into()),
+            vec![path],
+        );
+        job.pack.output = Some(dest.clone());
+        let mut headless = HeadlessProgress::default();
+        let code = job.run(&mut headless);
+        assert_ne!(
+            code, EXIT_OK,
+            "headless pack must exit non-zero when vault save fails"
+        );
+        assert_eq!(code, EXIT_FAIL);
+        assert_eq!(
+            headless.stdout_lines.len(),
+            1,
+            "expected one stdout recovery line: {:?}",
+            headless.stdout_lines
+        );
+        let recovery = &headless.stdout_lines[0];
+        let secret = recovery.strip_prefix("L1: ").unwrap_or(recovery).trim();
+        assert!(!secret.is_empty(), "empty recovery secret: {recovery:?}");
+        assert!(
+            headless.lines.iter().all(|line| !line.contains(secret)),
+            "stderr log leaked generated secret: {:?}",
+            headless.lines
+        );
+        assert!(
+            headless
+                .lines
+                .iter()
+                .any(|line| line.contains("[redacted]")),
+            "expected redacted marker on stderr: {:?}",
+            headless.lines
+        );
+
+        let mut probe = HeadlessProgress::default();
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        let phase = ProgressPhase::Completed {
+            clipboard_text: Some(format!("pw: {secret}")),
+            toast_message: None,
+            toast_ms: None,
+            unsaved_secret: Some((ui_msg("dialog.shellUnsaved"), recovery.clone())),
+        };
+        probe.write_phase(&phase, &mut out_buf, &mut err_buf);
+        probe.write_phase(&phase, &mut out_buf, &mut err_buf);
+        let out_str = String::from_utf8(out_buf).unwrap();
+        let err_str = String::from_utf8(err_buf).unwrap();
+        assert_eq!(out_str, format!("{recovery}\n"));
+        assert!(!err_str.contains(secret), "stderr leaked secret: {err_str}");
+        assert!(err_str.contains("[redacted]"));
+
+        let archive = dest.join("notes.zip");
+        assert!(archive.is_file(), "expected created archive at {archive:?}");
+        let mut zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
+        let mut member = zip
+            .by_index_decrypt(0, secret.as_bytes())
+            .expect("recovered secret must decrypt the created archive");
+        let mut got = Vec::new();
+        member.read_to_end(&mut got).unwrap();
+        assert_eq!(got, payload);
+    }
+
+    #[test]
+    fn shell_pack_inner_inherit_prompt_before_outer_explicit_prompt() {
+        use crate::recipes::{
+            builtin_presets, CompressionLevel, PackFormat, PasswordPolicy, RecipeStage, RecipeStore,
+        };
+        use std::io::Read;
+        let tmp = Temp::new("inner-inherit-outer-explicit");
+        let payload = b"nested-prompt-order-check";
+        let path = tmp.join("doc.txt");
+        fs::write(&path, payload).unwrap();
+        let dest = tmp.join("out");
+        fs::create_dir_all(&dest).unwrap();
+        let data = tmp.join("data");
+        fs::create_dir_all(&data).unwrap();
+
+        let mut recipe = builtin_presets()
+            .into_iter()
+            .find(|recipe| recipe.id == "standard-zip")
+            .unwrap();
+        recipe.id = "inner-inherit-outer-explicit".into();
+        recipe.name = "Inner Inherit Outer Explicit".into();
+        recipe.builtin = false;
+        recipe.password_policy = PasswordPolicy::PromptEachTime;
+        recipe.stages = vec![
+            RecipeStage::Compress {
+                enabled: true,
+                format: PackFormat::Zip,
+                level: CompressionLevel::Store,
+                encrypt_headers: false,
+                exclude_globs: vec![],
+                strip_metadata: false,
+                rar_recovery_pct: None,
+                password_policy: None,
+            },
+            RecipeStage::Compress {
+                enabled: true,
+                format: PackFormat::Zip,
+                level: CompressionLevel::Store,
+                encrypt_headers: false,
+                exclude_globs: vec![],
+                strip_metadata: false,
+                rar_recovery_pct: None,
+                password_policy: Some(PasswordPolicy::PromptEachTime),
+            },
+        ];
+        RecipeStore::open(&data.join("recipes.json"))
+            .upsert(recipe)
+            .unwrap();
+
+        let mut job = runner(
+            &tmp,
+            ShellAction::PackRecipe("inner-inherit-outer-explicit".into()),
+            vec![path],
+        );
+        job.pack.output = Some(dest.clone());
+        let mut ui = Script::new(vec![
+            UserDecision::SubmitPassword {
+                password: "first-inner-pw".into(),
+                save_to_vault: false,
+            },
+            UserDecision::SubmitPassword {
+                password: "second-outer-pw".into(),
+                save_to_vault: false,
+            },
+        ]);
+        assert_eq!(job.run(&mut ui), EXIT_OK, "{:?}", ui.phases);
+
+        let outer_path = dest.join("doc.zip");
+        assert!(outer_path.is_file(), "expected outer zip at {outer_path:?}");
+        let mut outer = zip::ZipArchive::new(fs::File::open(&outer_path).unwrap()).unwrap();
+        assert!(
+            outer.by_index_decrypt(0, b"first-inner-pw").is_err(),
+            "outer archive must not open with the first (inner) password"
+        );
+        let mut inner_bytes = Vec::new();
+        outer
+            .by_index_decrypt(0, b"second-outer-pw")
+            .expect("outer archive must open with the second password")
+            .read_to_end(&mut inner_bytes)
+            .unwrap();
+
+        let mut inner = zip::ZipArchive::new(Cursor::new(inner_bytes)).unwrap();
+        assert!(
+            inner.by_index_decrypt(0, b"second-outer-pw").is_err(),
+            "inner archive must not open with the second (outer) password"
+        );
+        let mut got = Vec::new();
+        inner
+            .by_index_decrypt(0, b"first-inner-pw")
+            .expect("inner archive must open with the first password")
+            .read_to_end(&mut got)
+            .unwrap();
+        assert_eq!(got, payload);
+    }
+
+    #[test]
+    fn headless_write_phase_falls_back_to_stderr_and_retries_after_double_failure() {
+        struct FailWriter;
+        impl std::io::Write for FailWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "closed",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "closed",
+                ))
+            }
+        }
+
+        let secret = "recov-secret-9482";
+        let recovery = format!("L1: {secret}");
+        let phase = ProgressPhase::Completed {
+            clipboard_text: Some(format!("pw: {secret}")),
+            toast_message: None,
+            toast_ms: None,
+            unsaved_secret: Some((ui_msg("dialog.shellUnsaved"), recovery.clone())),
+        };
+
+        let mut fallback = HeadlessProgress::default();
+        let mut err_buf = Vec::new();
+        fallback.write_phase(&phase, &mut FailWriter, &mut err_buf);
+        fallback.write_phase(&phase, &mut FailWriter, &mut err_buf);
+        let mut late_out = Vec::new();
+        fallback.write_phase(&phase, &mut late_out, &mut err_buf);
+        let err_str = String::from_utf8(err_buf).unwrap();
+        assert_eq!(
+            err_str.matches(&recovery).count(),
+            1,
+            "stderr must receive recovery secret exactly once: {err_str}"
+        );
+        assert!(
+            late_out.is_empty(),
+            "subsequent phase must not rewrite secret after stderr fallback"
+        );
+
+        let mut retry = HeadlessProgress::default();
+        retry.write_phase(&phase, &mut FailWriter, &mut FailWriter);
+        let mut retry_out = Vec::new();
+        let mut retry_err = Vec::new();
+        retry.write_phase(&phase, &mut retry_out, &mut retry_err);
+        retry.write_phase(&phase, &mut retry_out, &mut retry_err);
+        let retry_out_str = String::from_utf8(retry_out).unwrap();
+        let retry_err_str = String::from_utf8(retry_err).unwrap();
+        assert_eq!(retry_out_str, format!("{recovery}\n"));
+        assert!(
+            !retry_err_str.contains(secret),
+            "stderr must remain redacted when stdout succeeds: {retry_err_str}"
+        );
+        assert!(retry_err_str.contains("[redacted]"));
     }
 }

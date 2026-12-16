@@ -61,6 +61,7 @@ pub enum RenamePattern {
     Sequential { prefix: String, pad: u8 },
     RandomHex { bytes: u8 },
     Uuid,
+    Custom { name: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -74,6 +75,8 @@ pub enum RecipeStage {
         exclude_globs: Vec<String>,
         strip_metadata: bool,
         rar_recovery_pct: Option<u8>,
+        #[serde(default)]
+        password_policy: Option<PasswordPolicy>,
     },
     Split {
         enabled: bool,
@@ -113,6 +116,110 @@ impl RecipeStage {
             | Self::ParityPar2 { enabled, .. } => *enabled,
         }
     }
+}
+
+pub fn compress_inherits_recipe_password(recipe: &Recipe, re_mask: bool) -> bool {
+    let mut skip_compress = re_mask;
+    recipe
+        .stages
+        .iter()
+        .filter(|stage| stage.enabled())
+        .any(|stage| match stage {
+            RecipeStage::Compress {
+                password_policy, ..
+            } => {
+                if skip_compress {
+                    skip_compress = false;
+                    return false;
+                }
+                password_policy.is_none()
+            }
+            _ => false,
+        })
+}
+
+pub fn enabled_compress_policies(recipe: &Recipe) -> Vec<PasswordPolicy> {
+    recipe
+        .stages
+        .iter()
+        .filter(|stage| stage.enabled())
+        .filter_map(|stage| match stage {
+            RecipeStage::Compress {
+                password_policy, ..
+            } => Some(
+                password_policy
+                    .clone()
+                    .unwrap_or_else(|| recipe.password_policy.clone()),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn generated_layer_secrets(
+    recipe: &Recipe,
+    layer_passwords: &[Option<String>],
+) -> Vec<(usize, String)> {
+    let mut seen = std::collections::HashSet::new();
+    enabled_compress_policies(recipe)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, policy)| match policy {
+            PasswordPolicy::GenerateAndSave { .. } => layer_passwords
+                .get(idx)
+                .and_then(|secret| secret.clone())
+                .filter(|secret| seen.insert(secret.clone()))
+                .map(|secret| (idx, secret)),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn any_explicit_layer_prompt(recipe: &Recipe) -> bool {
+    recipe
+        .stages
+        .iter()
+        .filter(|stage| stage.enabled())
+        .any(|stage| {
+            matches!(
+                stage,
+                RecipeStage::Compress {
+                    password_policy: Some(PasswordPolicy::PromptEachTime),
+                    ..
+                }
+            )
+        })
+}
+
+pub fn pack_needs_unlocked_vault(recipe: &Recipe, re_mask: bool) -> bool {
+    let mut skip_compress = re_mask;
+    let explicit = recipe
+        .stages
+        .iter()
+        .filter(|stage| stage.enabled())
+        .any(|stage| match stage {
+            RecipeStage::Compress {
+                password_policy, ..
+            } => {
+                if skip_compress {
+                    skip_compress = false;
+                    return false;
+                }
+                matches!(
+                    password_policy,
+                    Some(
+                        PasswordPolicy::VaultEntry { .. } | PasswordPolicy::GenerateAndSave { .. }
+                    )
+                )
+            }
+            _ => false,
+        });
+    explicit
+        || (compress_inherits_recipe_password(recipe, re_mask)
+            && matches!(
+                recipe.password_policy,
+                PasswordPolicy::VaultEntry { .. } | PasswordPolicy::GenerateAndSave { .. }
+            ))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -214,11 +321,15 @@ impl RecipeStore {
         if self.recipes[pos].builtin {
             return Err("builtin recipe is immutable".to_string());
         }
-        self.recipes.remove(pos);
-        self.save()
+        let removed = self.recipes.remove(pos);
+        if let Err(err) = self.save() {
+            self.recipes.insert(pos, removed);
+            return Err(err);
+        }
+        Ok(())
     }
 
-    pub fn duplicate(&mut self, id: &str) -> Result<Recipe, String> {
+    pub fn duplicate(&mut self, id: &str, reserved: &[String]) -> Result<Recipe, String> {
         let Some(src) = self.get(id).cloned() else {
             return Err("missing recipe".to_string());
         };
@@ -229,7 +340,10 @@ impl RecipeStore {
             } else {
                 format!("copy-{n}")
             };
-            if valid_slug(&candidate) && self.get(&candidate).is_none() {
+            if valid_slug(&candidate)
+                && self.get(&candidate).is_none()
+                && !reserved.contains(&candidate)
+            {
                 break candidate;
             }
             n += 1;
@@ -265,6 +379,42 @@ impl RecipeStore {
 pub fn builtin_presets() -> Vec<Recipe> {
     vec![
         preset(
+            "nested-split-wrap",
+            "Nested Split & Wrap",
+            PasswordPolicy::None,
+            vec![
+                RecipeStage::Compress {
+                    enabled: true,
+                    format: PackFormat::Zip,
+                    level: CompressionLevel::Normal,
+                    encrypt_headers: false,
+                    exclude_globs: Vec::new(),
+                    strip_metadata: true,
+                    rar_recovery_pct: None,
+                    password_policy: None,
+                },
+                RecipeStage::Split {
+                    enabled: true,
+                    mode: SplitMode::RawPartCount { count: 2 },
+                },
+                RecipeStage::Compress {
+                    enabled: true,
+                    format: PackFormat::Zip,
+                    level: CompressionLevel::Store,
+                    encrypt_headers: false,
+                    exclude_globs: Vec::new(),
+                    strip_metadata: false,
+                    rar_recovery_pct: None,
+                    password_policy: None,
+                },
+                RecipeStage::Rename {
+                    enabled: true,
+                    pattern: RenamePattern::KeepStem,
+                    suffix: Some("jpg".to_string()),
+                },
+            ],
+        ),
+        preset(
             "standard-zip",
             "Standard ZIP",
             PasswordPolicy::None,
@@ -276,6 +426,7 @@ pub fn builtin_presets() -> Vec<Recipe> {
                 exclude_globs: Vec::new(),
                 strip_metadata: false,
                 rar_recovery_pct: None,
+                password_policy: None,
             }],
         ),
         preset(
@@ -291,6 +442,7 @@ pub fn builtin_presets() -> Vec<Recipe> {
                     exclude_globs: Vec::new(),
                     strip_metadata: true,
                     rar_recovery_pct: None,
+                    password_policy: None,
                 },
                 RecipeStage::Rename {
                     enabled: true,
@@ -312,6 +464,7 @@ pub fn builtin_presets() -> Vec<Recipe> {
                     exclude_globs: Vec::new(),
                     strip_metadata: true,
                     rar_recovery_pct: None,
+                    password_policy: None,
                 },
                 RecipeStage::Split {
                     enabled: true,
@@ -334,6 +487,7 @@ pub fn builtin_presets() -> Vec<Recipe> {
                     exclude_globs: Vec::new(),
                     strip_metadata: true,
                     rar_recovery_pct: None,
+                    password_policy: None,
                 },
                 RecipeStage::CarrierPrepend {
                     enabled: true,
@@ -428,12 +582,22 @@ pub fn validate_recipe_shape(recipe: &Recipe) -> Result<(), String> {
     }
     for stage in &recipe.stages {
         if let RecipeStage::Rename {
-            pattern, suffix, ..
+            enabled,
+            pattern,
+            suffix,
         } = stage
         {
+            if !*enabled {
+                continue;
+            }
             if let RenamePattern::Sequential { prefix, .. } = pattern {
                 if !rename_token_ok(prefix) {
                     return Err("rename prefix".to_string());
+                }
+            }
+            if let RenamePattern::Custom { name } = pattern {
+                if name.trim().is_empty() || !rename_token_ok(name) {
+                    return Err("rename custom".to_string());
                 }
             }
             if let Some(suffix) = suffix {
@@ -455,6 +619,15 @@ pub fn export_portable(recipe: &Recipe) -> PortableRecipe {
                 carrier_required = true;
             }
             carrier_path.clear();
+        }
+        if let RecipeStage::Compress {
+            password_policy: Some(pw),
+            ..
+        } = stage
+        {
+            if matches!(pw, PasswordPolicy::VaultEntry { .. }) {
+                *pw = PasswordPolicy::PromptEachTime;
+            }
         }
     }
     let password_policy = match &recipe.password_policy {

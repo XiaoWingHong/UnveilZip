@@ -485,6 +485,11 @@ async function show(state) {
     ui.packRecipeTold = null;
     ui.packPreview = null;
     ui.packResult = null;
+    ui.packPreviewSnap = null;
+    ui.packResultSnap = null;
+    ui.packDraftBody = null;
+    ui.packDraftDirty = false;
+    ui.packPreviewPending = 0;
     ui.packInsp = "check";
     ui.packPrompt = "";
     window.__packCalls = 0;
@@ -961,7 +966,7 @@ for (const locale of ["zh_TW", "zh_CN", "en_US"]) {
   await click("#orbModeBtn");
   await click("#orbModeBtn");
   await evalJson(`(() => {
-    ui.packPreview = { diagnostics: [{ severity: "warning", message: { key: "pack.failed", vars: {} } }] };
+    rememberPackPreview({ diagnostics: [{ severity: "warning", message: { key: "pack.failed", vars: {} } }] }, packInputSnapshot(ensurePackDraft()), packSourcesKey());
     renderAll();
     return true;
   })()`);

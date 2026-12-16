@@ -64,17 +64,12 @@ pub fn pins_from_recipes(recipes: &[Recipe]) -> Vec<PinnedRecipe> {
     pins
 }
 
-/// Pin subkeys that are not in the current 3-slot set and must be removed.
-pub fn stale_pin_subkeys(pins: &[PinnedRecipe]) -> Vec<&'static str> {
-    PIN_KEYS
-        .iter()
-        .filter(|(slot, _)| !pins.iter().any(|pin| pin.slot == *slot))
-        .map(|(_, key)| *key)
-        .collect()
+pub fn stale_pin_subkeys() -> Vec<&'static str> {
+    PIN_KEYS.iter().map(|(_, key)| *key).collect()
 }
 
 pub fn menu_verbs(locale: &str, pins: &[PinnedRecipe]) -> Vec<MenuVerb> {
-    let mut verbs = vec![
+    let verbs = vec![
         MenuVerb {
             subkey: "1_here",
             label: escape_menu_label(&t(locale, "menu.extractHere")),
@@ -106,17 +101,7 @@ pub fn menu_verbs(locale: &str, pins: &[PinnedRecipe]) -> Vec<MenuVerb> {
             arguments: "--action pack-default \"%1\"".to_string(),
         },
     ];
-    for pin in pins.iter().take(3) {
-        let Some((_, subkey)) = PIN_KEYS.iter().find(|(slot, _)| *slot == pin.slot) else {
-            continue;
-        };
-        verbs.push(MenuVerb {
-            subkey,
-            label: escape_menu_label(&pin.name),
-            command_flags: None,
-            arguments: format!("--action pack-recipe --recipe \"{}\" \"%1\"", pin.id),
-        });
-    }
+    let _ = pins;
     verbs
 }
 
@@ -246,7 +231,7 @@ fn load_settings(data_dir: &Path) -> crate::models::EngineSettings {
 fn write_menu(exe: &Path, locale: &str, recipes: &[Recipe]) -> Result<(), String> {
     let pins = pins_from_recipes(recipes);
     let verbs = menu_verbs(locale, &pins);
-    let stale = stale_pin_subkeys(&pins);
+    let stale = stale_pin_subkeys();
     let icon = format!("\"{}\",0", exe.display());
     for root in [ROOT_FILE, ROOT_DIR] {
         let key = create_key(HKEY_CURRENT_USER, root)?;
@@ -457,36 +442,8 @@ mod tests {
 
     #[test]
     fn stale_pin_keys_cover_the_empty_slots() {
-        assert_eq!(
-            stale_pin_subkeys(&[]),
-            vec!["6_pack_pin_1", "7_pack_pin_2", "8_pack_pin_3"]
-        );
-        let one = [PinnedRecipe {
-            slot: 2,
-            id: "quick-suffix".to_string(),
-            name: "A & B\n".to_string(),
-        }];
-        assert_eq!(
-            stale_pin_subkeys(&one),
-            vec!["6_pack_pin_1", "8_pack_pin_3"]
-        );
-        let verbs = menu_verbs("en_US", &one);
-        let pin = verbs
-            .iter()
-            .find(|verb| verb.subkey == "7_pack_pin_2")
-            .expect("pinned slot");
-        assert_eq!(pin.label, "A && B");
-        assert!(pin.arguments.contains("--recipe \"quick-suffix\""));
-        assert!(pin.command_flags.is_none());
-        let dialog = verbs
-            .iter()
-            .find(|verb| verb.subkey == "4_pack_dialog")
-            .expect("pack dialog");
-        assert_eq!(dialog.command_flags, Some(0x20));
-        assert!(verbs
-            .iter()
-            .filter(|verb| verb.subkey != "4_pack_dialog")
-            .all(|verb| verb.command_flags.is_none()));
+        let legacy = ["6_pack_pin_1", "7_pack_pin_2", "8_pack_pin_3"];
+        assert_eq!(stale_pin_subkeys(), legacy);
         let full = [
             PinnedRecipe {
                 slot: 1,
@@ -504,16 +461,23 @@ mod tests {
                 name: "C".into(),
             },
         ];
-        assert!(stale_pin_subkeys(&full).is_empty());
-        assert_eq!(
-            menu_verbs("en_US", &full)
-                .iter()
-                .filter(|verb| verb.subkey.starts_with('6')
-                    || verb.subkey.starts_with('7')
-                    || verb.subkey.starts_with('8'))
-                .count(),
-            3
-        );
+        let verbs = menu_verbs("en_US", &full);
+        assert!(verbs.iter().any(|verb| verb.subkey == "4_pack_dialog"));
+        assert!(verbs.iter().any(|verb| verb.subkey == "5_pack_default"));
+        assert!(verbs.iter().all(|verb| {
+            !verb.subkey.starts_with("6_")
+                && !verb.subkey.starts_with("7_")
+                && !verb.subkey.starts_with("8_")
+        }));
+        let dialog = verbs
+            .iter()
+            .find(|verb| verb.subkey == "4_pack_dialog")
+            .expect("pack dialog");
+        assert_eq!(dialog.command_flags, Some(0x20));
+        assert!(verbs
+            .iter()
+            .filter(|verb| verb.subkey != "4_pack_dialog")
+            .all(|verb| verb.command_flags.is_none()));
     }
 
     #[cfg(not(windows))]

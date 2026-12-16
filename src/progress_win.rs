@@ -39,6 +39,8 @@ const ID_CLOSE: usize = 5;
 const ID_REMEMBER: usize = 6;
 const TIMER_MARQUEE: usize = 1;
 const TIMER_TOAST_CLOSE: usize = 2;
+const BM_SETCHECK: u32 = 0x00F1;
+const BST_UNCHECKED: usize = 0;
 
 const COL_BG: u32 = 0x00fcf9f7;
 const COL_TEXT: u32 = 0x002a170f;
@@ -263,7 +265,21 @@ pub fn run_shell_window(
     EXIT_CODE.load(Ordering::Relaxed)
 }
 
+fn clear_password_controls(controls: &Controls) {
+    set_text(controls.password, "");
+    set_text(controls.confirm, "");
+    unsafe {
+        SendMessageW(controls.remember, BM_SETCHECK, BST_UNCHECKED, 0);
+    }
+}
+
 fn paint(phase: &ProgressPhase) {
+    if matches!(phase, ProgressPhase::NeedsPassword { .. }) {
+        let controls = STATE.with(|slot| slot.borrow().as_ref().map(|state| state.controls));
+        if let Some(controls) = controls {
+            clear_password_controls(&controls);
+        }
+    }
     let layout = STATE.with(|slot| {
         let mut guard = slot.borrow_mut();
         let state = guard.as_mut()?;
@@ -372,7 +388,7 @@ fn layout_of(state: &WindowState) -> Layout {
             layout.show_panel = true;
             layout.show_password = true;
             layout.show_confirm = *prompt == PasswordPrompt::CreateNew;
-            layout.show_remember = *show_remember && *prompt != PasswordPrompt::CreateNew;
+            layout.show_remember = *show_remember;
             layout.panel_title = match prompt {
                 PasswordPrompt::CreateNew => t(locale, "dialog.shellCreatePw"),
                 PasswordPrompt::UnlockVault => t(locale, "dialog.shellUnlockVault"),
@@ -387,7 +403,13 @@ fn layout_of(state: &WindowState) -> Layout {
                 PasswordPrompt::Needed => t(locale, "dialog.shellPwHint"),
             };
             layout.buttons = ButtonRow::Unlock;
-            layout.client_h = if layout.show_confirm { s(340) } else { s(300) };
+            layout.client_h = if layout.show_confirm && layout.show_remember {
+                s(352)
+            } else if layout.show_confirm {
+                s(340)
+            } else {
+                s(300)
+            };
         }
         ProgressPhase::NeedsSafetyConfirm {
             archive,
@@ -693,7 +715,9 @@ fn apply_layout(layout: &Layout) {
         y += s(16);
     }
     y += s(10);
-    let panel_h = if layout.show_confirm {
+    let panel_h = if layout.show_confirm && layout.show_remember {
+        s(160)
+    } else if layout.show_confirm {
         s(150)
     } else if layout.show_password {
         s(118)
@@ -733,10 +757,15 @@ fn apply_layout(layout: &Layout) {
         s(24),
         layout.show_confirm,
     );
+    let remember_y = if layout.show_confirm {
+        y + s(124)
+    } else {
+        y + s(94)
+    };
     place(
         c.remember,
         pad + s(12),
-        y + s(94),
+        remember_y,
         width - s(24),
         s(18),
         layout.show_password && layout.show_remember,
