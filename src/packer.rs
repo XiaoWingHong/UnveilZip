@@ -51,6 +51,7 @@ pub struct PackOutcome {
     pub created: Vec<PathBuf>,
     pub digests: Vec<FileDigest>,
     pub password: Option<String>,
+    pub layer_passwords: Vec<Option<String>>,
     /// True only after a destination file was actually replaced.
     pub overwrote: bool,
 }
@@ -62,6 +63,7 @@ pub struct PackRequest<'a> {
     pub dest_dir: &'a Path,
     pub base_stem: &'a str,
     pub password: Option<String>,
+    pub layer_passwords: Vec<Option<String>>,
     pub settings: &'a crate::models::EngineSettings,
     pub data_dir: &'a Path,
     pub vault: Option<&'a PasswordVault>,
@@ -90,7 +92,14 @@ pub fn execute_pack(req: PackRequest<'_>) -> Result<PackOutcome, PackError> {
     if has_error(&diags) {
         return Err(PackError::Diagnostics(diags));
     }
-    let password = resolve_password(req.recipe, req.vault, req.password.clone())?;
+    let password = if crate::recipes::compress_inherits_recipe_password(
+        req.recipe,
+        req.start_mode == StartMode::ReMaskOnly,
+    ) {
+        resolve_password(req.recipe, req.vault, req.password.clone())?
+    } else {
+        None
+    };
     if req.cancel.load(Ordering::Relaxed) {
         return Err(PackError::Cancelled);
     }
@@ -152,6 +161,36 @@ fn resolve_password(
     }
 }
 
+fn resolve_stage_password(
+    policy: &PasswordPolicy,
+    vault: Option<&PasswordVault>,
+    prompted: Option<String>,
+) -> Result<Option<String>, PackError> {
+    match policy {
+        PasswordPolicy::None => Ok(None),
+        PasswordPolicy::PromptEachTime => match prompted {
+            Some(secret) if !secret.is_empty() => Ok(Some(secret)),
+            _ => Err(PackError::Message("password required".into())),
+        },
+        PasswordPolicy::VaultEntry { id } => {
+            let vault = vault.ok_or(PackError::VaultLocked)?;
+            match vault.resolve_entry(id) {
+                Ok(secret) => Ok(Some(secret.to_string())),
+                Err(VaultResolveError::Locked) => Err(PackError::VaultLocked),
+                Err(VaultResolveError::Missing) => Err(PackError::Message("vault missing".into())),
+                Err(VaultResolveError::Empty) => Err(PackError::Message("vault empty".into())),
+            }
+        }
+        PasswordPolicy::GenerateAndSave { length } => {
+            let vault = vault.ok_or(PackError::VaultLocked)?;
+            if vault.is_locked {
+                return Err(PackError::VaultLocked);
+            }
+            Ok(Some(generate_safe_password(*length as usize)))
+        }
+    }
+}
+
 struct FusePlan {
     raw_part: Option<u64>,
     raw_count: Option<u32>,
@@ -182,6 +221,22 @@ fn run_layers(
     let mut i = 0usize;
     let mut parity: Option<u8> = None;
     let mut encrypt_headers = false;
+    let mut produced_ext = if req.start_mode == StartMode::ReMaskOnly {
+        match req.payload_format {
+            Some(PackFormat::SevenZ) => "7z",
+            Some(PackFormat::Rar) => "rar",
+            _ => "zip",
+        }
+    } else {
+        "zip"
+    };
+    let mut compress_layer_idx = 0usize;
+    let mut resolved_layer_passwords: Vec<Option<String>> = Vec::new();
+    let mut last_layer_password: Option<String> = if req.start_mode == StartMode::ReMaskOnly {
+        None
+    } else {
+        password.map(|s| s.to_string())
+    };
     while i < stages.len() {
         if req.cancel.load(Ordering::Relaxed) {
             return Err(PackError::Cancelled);
@@ -193,13 +248,35 @@ fn run_layers(
                 encrypt_headers: headers,
                 strip_metadata,
                 rar_recovery_pct,
+                password_policy: stage_pw_policy,
                 ..
             } => {
                 if skip_compress {
                     skip_compress = false;
+                    compress_layer_idx += 1;
+                    resolved_layer_passwords.push(None);
                     i += 1;
                     continue;
                 }
+                let layer_pw_owned: Option<String> = if let Some(policy) = stage_pw_policy {
+                    let prompted_for_layer = req
+                        .layer_passwords
+                        .get(compress_layer_idx)
+                        .cloned()
+                        .flatten();
+                    resolve_stage_password(policy, req.vault, prompted_for_layer)?
+                } else {
+                    password.map(|s| s.to_string())
+                };
+                compress_layer_idx += 1;
+                resolved_layer_passwords.push(layer_pw_owned.clone());
+                last_layer_password = layer_pw_owned.clone();
+                let layer_pw = layer_pw_owned.as_deref();
+                produced_ext = match format {
+                    PackFormat::Zip => "zip",
+                    PackFormat::SevenZ => "7z",
+                    PackFormat::Rar => "rar",
+                };
                 encrypt_headers = *headers && *format != PackFormat::Zip;
                 let mut plan = fuse_after(&stages[i + 1..]);
                 if *format == PackFormat::SevenZ
@@ -221,7 +298,7 @@ fn run_layers(
                         &layer_dir,
                         &current,
                         *level,
-                        password,
+                        layer_pw,
                         *strip_metadata,
                         plan.strip,
                         carrier,
@@ -233,7 +310,7 @@ fn run_layers(
                         &layer_dir,
                         &current,
                         *level,
-                        password,
+                        layer_pw,
                         *headers,
                         carrier,
                         plan.raw_part,
@@ -244,7 +321,7 @@ fn run_layers(
                         &layer_dir,
                         &current,
                         *level,
-                        password,
+                        layer_pw,
                         *headers,
                         *rar_recovery_pct,
                         plan.rar_volume,
@@ -258,7 +335,7 @@ fn run_layers(
                         &req.cancel,
                     )?;
                 }
-                verify_produced(req, &layer_dir, &produced, password, encrypt_headers)?;
+                verify_produced(req, &layer_dir, &produced, layer_pw, encrypt_headers)?;
                 current = produced;
                 renamed = false;
                 layer += 1;
@@ -291,7 +368,13 @@ fn run_layers(
                 }
                 let layer_dir = make_layer(stage_dir, layer)?;
                 current = stream_layer(&layer_dir, sole_file(&current)?, &plan, &req.cancel)?;
-                verify_produced(req, &layer_dir, &current, password, false)?;
+                verify_produced(
+                    req,
+                    &layer_dir,
+                    &current,
+                    last_layer_password.as_deref(),
+                    false,
+                )?;
                 renamed = false;
                 layer += 1;
             }
@@ -309,8 +392,14 @@ fn run_layers(
                     });
                 let mut first = 1;
                 loop {
-                    let planned =
-                        plan_rename(&current, pattern, suffix.as_deref(), req.base_stem, first)?;
+                    let planned = plan_rename(
+                        &current,
+                        pattern,
+                        suffix.as_deref(),
+                        req.base_stem,
+                        first,
+                        produced_ext,
+                    )?;
                     if !numbered
                         || planned
                             .iter()
@@ -353,12 +442,18 @@ fn run_layers(
     let Some(dir) = archives.first().and_then(|path| path.parent()) else {
         return Err(PackError::Message("no output".into()));
     };
-    verify_produced(req, dir, &archives, password, encrypt_headers)?;
+    verify_produced(
+        req,
+        dir,
+        &archives,
+        last_layer_password.as_deref(),
+        encrypt_headers,
+    )?;
     let reveal = matches!(
         req.recipe.password_policy,
         PasswordPolicy::GenerateAndSave { .. }
     );
-    promote_pack_layer(
+    let mut outcome = promote_pack_layer(
         req,
         stage_dir,
         &archives,
@@ -368,7 +463,9 @@ fn run_layers(
         } else {
             None
         },
-    )
+    )?;
+    outcome.layer_passwords = resolved_layer_passwords;
+    Ok(outcome)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -733,6 +830,7 @@ fn plan_rename(
     suffix: Option<&str>,
     base_stem: &str,
     first: usize,
+    fallback_ext: &str,
 ) -> Result<Vec<(PathBuf, String)>, PackError> {
     let mut planned = Vec::new();
     let mut seen_names = HashSet::new();
@@ -773,10 +871,27 @@ fn plan_rename(
                     }
                 }
                 RenamePattern::Uuid => new_id("name"),
+                RenamePattern::Custom { name } => {
+                    let cleaned = clean_output_stem(name);
+                    let base = if cleaned.is_empty() {
+                        "archive".to_string()
+                    } else {
+                        cleaned
+                    };
+                    if files.len() == 1 {
+                        base
+                    } else {
+                        format!("{base}_{:02}", i + first)
+                    }
+                }
             };
             match suffix {
                 None => {
-                    let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("bin");
+                    let ext = src
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .filter(|ext| !ext.is_empty())
+                        .unwrap_or(fallback_ext);
                     format!("{stem}.{ext}")
                 }
                 Some("") => stem,
@@ -869,13 +984,29 @@ fn sniff_ext(path: &Path) -> &'static str {
 
 fn retarget_stem(file_name: &str, old_stem: Option<&str>, new_stem: &str) -> String {
     let tail = match old_stem {
-        Some(stem) => file_name.strip_prefix(stem),
+        Some(stem) => file_name
+            .strip_prefix(stem)
+            .filter(|rest| rest.is_empty() || rest.starts_with('.')),
         None => fixed_parity_tail(file_name),
     };
     match tail {
         Some(rest) => format!("{new_stem}{rest}"),
         None => file_name.to_string(),
     }
+}
+
+fn suffix_own_stem(file_name: &str, n: u32) -> String {
+    let (stem, ext) = match file_name.rfind('.') {
+        Some(dot) if dot > 0 => (&file_name[..dot], &file_name[dot..]),
+        _ => (file_name, ""),
+    };
+    if let Some(under) = stem.rfind('_') {
+        let tail = &stem[under + 1..];
+        if under > 0 && !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            return format!("{} ({n}){}{ext}", &stem[..under], &stem[under..]);
+        }
+    }
+    format!("{stem} ({n}){ext}")
 }
 
 fn fixed_parity_tail(file_name: &str) -> Option<&str> {
@@ -901,16 +1032,20 @@ fn output_names(
     sidecars: &[String],
     policy: ConflictPolicy,
 ) -> Result<Vec<String>, PackError> {
-    let candidates =
-        std::iter::once(stem.to_string()).chain((2..=10_000).map(|n| format!("{stem} ({n})")));
-    for candidate in candidates {
+    let candidates = std::iter::once((None, stem.to_string()))
+        .chain((2..=10_000u32).map(|n| (Some(n), format!("{stem} ({n})"))));
+    for (suffix_n, candidate) in candidates {
         let mut names: Vec<_> = archives
             .iter()
-            .map(|name| retarget_stem(name, Some(stem), &candidate))
+            .map(|name| {
+                let retargeted = retarget_stem(name, Some(stem), &candidate);
+                match suffix_n {
+                    Some(n) if retargeted == *name => suffix_own_stem(name, n),
+                    _ => retargeted,
+                }
+            })
             .collect();
         let mut seen: HashSet<_> = names.iter().map(|name| name.to_lowercase()).collect();
-        // A renamed archive can itself be called report.par2. Keep all
-        // recovery volumes together under a distinct basename in that case.
         let parity_stem = if sidecars
             .iter()
             .any(|name| seen.contains(&retarget_stem(name, None, &candidate).to_lowercase()))
@@ -1022,6 +1157,7 @@ fn promote_pack_layer(
         created: placed,
         digests,
         password,
+        layer_passwords: Vec::new(),
         overwrote,
     })
 }
@@ -1489,6 +1625,7 @@ mod tests {
             dest_dir: &dest,
             base_stem: "clip",
             password: None,
+            layer_passwords: Vec::new(),
             settings: &settings,
             data_dir: &data,
             vault: None,

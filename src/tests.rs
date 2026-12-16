@@ -5310,6 +5310,7 @@ fn fail_closed_recipe_rules() {
                 exclude_globs: vec![],
                 strip_metadata: false,
                 rar_recovery_pct: None,
+                password_policy: None,
             },
             RecipeStage::Split {
                 enabled: true,
@@ -5331,6 +5332,7 @@ fn fail_closed_recipe_rules() {
             exclude_globs: vec![],
             strip_metadata: false,
             rar_recovery_pct: None,
+            password_policy: None,
         }],
         ..base.clone()
     };
@@ -5781,7 +5783,6 @@ fn property_uniform_splits_group_ready() {
 fn execute_pack_stages_and_cleans_up() {
     use crate::pack_verify::StartMode;
     use crate::packer::{execute_pack, PackRequest};
-    use crate::recipes::*;
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
     let tmp = TempDir::new("exec");
@@ -5791,7 +5792,7 @@ fn execute_pack_stages_and_cleans_up() {
     fs::create_dir(&data).unwrap();
     let dest = tmp.join("dest");
     fs::create_dir(&dest).unwrap();
-    let recipe = builtin_presets().remove(0);
+    let recipe = standard_zip_preset();
     let settings = EngineSettings::default();
     let cancel = Arc::new(AtomicBool::new(false));
     let out = execute_pack(PackRequest {
@@ -5801,6 +5802,7 @@ fn execute_pack_stages_and_cleans_up() {
         dest_dir: &dest,
         base_stem: "clip",
         password: None,
+        layer_passwords: Vec::new(),
         settings: &settings,
         data_dir: &data,
         vault: None,
@@ -5851,6 +5853,7 @@ fn run_execute(
         dest_dir: dest,
         base_stem: stem,
         password,
+        layer_passwords: Vec::new(),
         settings: &settings,
         data_dir: &data,
         vault,
@@ -5883,7 +5886,7 @@ fn blocking_pack_layouts_round_trip() {
 
     let tmp = TempDir::new("block");
     let settings = EngineSettings::default();
-    let preset = builtin_presets().remove(0);
+    let preset = standard_zip_preset();
 
     let src = tmp.join("note.bin");
     fs::write(&src, vec![3u8; 600_000]).unwrap();
@@ -5899,6 +5902,7 @@ fn blocking_pack_layouts_round_trip() {
                 exclude_globs: vec![],
                 strip_metadata: true,
                 rar_recovery_pct: None,
+                password_policy: None,
             },
             RecipeStage::Split {
                 enabled: true,
@@ -5982,6 +5986,7 @@ fn blocking_pack_layouts_round_trip() {
                     exclude_globs: vec![],
                     strip_metadata: true,
                     rar_recovery_pct: None,
+                    password_policy: None,
                 },
                 RecipeStage::CarrierPrepend {
                     enabled: true,
@@ -6004,6 +6009,7 @@ fn blocking_pack_layouts_round_trip() {
                     exclude_globs: vec![],
                     strip_metadata: true,
                     rar_recovery_pct: None,
+                    password_policy: None,
                 },
                 RecipeStage::Split {
                     enabled: true,
@@ -6061,6 +6067,7 @@ fn blocking_pack_layouts_round_trip() {
                 exclude_globs: vec![],
                 strip_metadata: true,
                 rar_recovery_pct: None,
+                password_policy: None,
             },
             RecipeStage::Split {
                 enabled: true,
@@ -6106,6 +6113,7 @@ fn blocking_pack_layouts_round_trip() {
                 exclude_globs: vec![],
                 strip_metadata: true,
                 rar_recovery_pct: None,
+                password_policy: None,
             },
             RecipeStage::Rename {
                 enabled: true,
@@ -6144,6 +6152,7 @@ fn blocking_pack_layouts_round_trip() {
             exclude_globs: vec![],
             strip_metadata: true,
             rar_recovery_pct: None,
+            password_policy: None,
         }],
         ..preset.clone()
     };
@@ -6213,6 +6222,7 @@ fn blocking_pack_layouts_round_trip() {
         dest_dir: &slip_dest,
         base_stem: "clip",
         password: None,
+        layer_passwords: Vec::new(),
         settings: &settings,
         data_dir: &data,
         vault: None,
@@ -6307,6 +6317,7 @@ fn blocking_pack_layouts_round_trip() {
                 exclude_globs: vec![],
                 strip_metadata: true,
                 rar_recovery_pct: None,
+                password_policy: None,
             },
             RecipeStage::CarrierPrepend {
                 enabled: true,
@@ -6520,7 +6531,7 @@ fn promotion_containment_and_verify_order() {
     use crate::recipes::*;
     let tmp = TempDir::new("promote");
     let settings = EngineSettings::default();
-    let preset = builtin_presets().remove(0);
+    let preset = standard_zip_preset();
     let src = tmp.join("note.txt");
     fs::write(&src, b"packed-once").unwrap();
 
@@ -6668,6 +6679,7 @@ fn promotion_containment_and_verify_order() {
                 exclude_globs: vec![],
                 strip_metadata: true,
                 rar_recovery_pct: None,
+                password_policy: None,
             },
             RecipeStage::Split {
                 enabled: false,
@@ -6734,6 +6746,7 @@ fn execute_pack_requires_recipe_id() {
             dest_dir: &dest,
             base_stem: "clip",
             password: None,
+            layer_passwords: Vec::new(),
             settings: &settings,
             data_dir: &data,
             vault: None,
@@ -6848,6 +6861,7 @@ fn par2_suffix_split_does_not_promote_needs_order() {
                 exclude_globs: vec![],
                 strip_metadata: true,
                 rar_recovery_pct: None,
+                password_policy: None,
             },
             RecipeStage::Split {
                 enabled: true,
@@ -6899,6 +6913,7 @@ fn par2_suffix_split_does_not_promote_needs_order() {
                 exclude_globs: vec![],
                 strip_metadata: true,
                 rar_recovery_pct: None,
+                password_policy: None,
             },
             RecipeStage::Split {
                 enabled: true,
@@ -6957,6 +6972,7 @@ fn encrypted_jpg_sequential_names_group_ready() {
                 exclude_globs: vec![],
                 strip_metadata: true,
                 rar_recovery_pct: None,
+                password_policy: None,
             },
             RecipeStage::Split {
                 enabled: true,
@@ -7024,6 +7040,7 @@ fn sequential_rename_does_not_clobber_slices() {
                 exclude_globs: vec![],
                 strip_metadata: true,
                 rar_recovery_pct: None,
+                password_policy: None,
             },
             RecipeStage::Split {
                 enabled: true,
@@ -7352,9 +7369,7 @@ fn remask_encrypted_7z_carrier_leaves_source() {
     let source_name = source.file_name().unwrap().to_os_string();
     let dest = tmp.join("dest");
     fs::create_dir(&dest).unwrap();
-    // ReMask skips the 7z stage, so verification rejects the unencrypted source.
-    // That error must still leave the caller's file in place.
-    let err = run_execute(
+    let outcome = run_execute(
         &tmp,
         &recipe,
         std::slice::from_ref(&source),
@@ -7364,11 +7379,12 @@ fn remask_encrypted_7z_carrier_leaves_source() {
         StartMode::ReMaskOnly,
         Some(crate::recipes::PackFormat::SevenZ),
         None,
-    );
-    assert!(err.is_err(), "{err:?}");
+    )
+    .expect("remask with skipped 7z compress must succeed without requiring skipped password");
+    assert_eq!(outcome.created, vec![dest.join("clip.zip")]);
     assert_eq!(fs::read(&source).unwrap(), original);
     assert_eq!(source.file_name().unwrap(), source_name.as_os_str());
-    assert!(fs::read_dir(&dest).unwrap().next().is_none());
+    assert_eq!(fs::read(&outcome.created[0]).unwrap(), original);
 }
 
 #[test]
@@ -7476,6 +7492,7 @@ exit 0\n",
                 exclude_globs: vec![],
                 strip_metadata: true,
                 rar_recovery_pct: None,
+                password_policy: None,
             },
             RecipeStage::ParityPar2 {
                 enabled: true,
@@ -7502,6 +7519,7 @@ exit 0\n",
             dest_dir: &dest,
             base_stem: stem,
             password: None,
+            layer_passwords: Vec::new(),
             settings: &settings,
             data_dir: &data,
             vault: None,
@@ -7764,6 +7782,14 @@ fn pack_bridge_locked_vault_and_missing_recipe_write_nothing() {
             .any(|ent| { ent.path().extension().and_then(|ext| ext.to_str()) == Some("zip") }),
         "a recipe with no password did not pack while the vault was locked"
     );
+    bridge
+        .dispatch(
+            "add_pack_sources",
+            vec![Value::Array(vec![Value::String(
+                src.to_string_lossy().into_owned(),
+            )])],
+        )
+        .unwrap();
     assert_eq!(
         pack_id("ask-locked", Some("correct horse"))["status"],
         "started"
@@ -7843,6 +7869,19 @@ fn pack_history_records_sources_and_overwrote_only_when_replaced() {
         src.to_string_lossy().as_ref()
     );
     assert_eq!(rec["recipe_id"], "recycle-zip");
+    assert!(st["packSources"].as_array().unwrap().is_empty());
+    assert_eq!(st["canRestorePackSources"], Value::Bool(true));
+    let restored = bridge.dispatch("restore_pack_sources", vec![]).unwrap();
+    let paths = restored["state"]["packSources"].as_array().unwrap();
+    assert_eq!(paths.len(), 1);
+    assert_eq!(
+        paths[0]["path"].as_str().unwrap(),
+        src.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        restored["state"]["canRestorePackSources"],
+        Value::Bool(false)
+    );
 }
 
 #[test]
@@ -7909,6 +7948,7 @@ fn pack_folder_includes_nested_files_and_skips_symlink_dirs() {
             exclude_globs: vec![],
             strip_metadata: true,
             rar_recovery_pct: None,
+            password_policy: None,
         }],
         ..preset.clone()
     };
@@ -7922,6 +7962,7 @@ fn pack_folder_includes_nested_files_and_skips_symlink_dirs() {
             exclude_globs: vec![],
             strip_metadata: true,
             rar_recovery_pct: None,
+            password_policy: None,
         }],
         ..preset
     };
@@ -8054,6 +8095,7 @@ fn pack_in_time(
             dest_dir: &dest,
             base_stem: &stem,
             password,
+            layer_passwords: Vec::new(),
             settings: &settings,
             data_dir: &data_dir,
             vault: None,
@@ -8171,6 +8213,7 @@ fn zip_store_recipe(id: &str) -> crate::recipes::Recipe {
             exclude_globs: vec![],
             strip_metadata: true,
             rar_recovery_pct: None,
+            password_policy: None,
         }],
         ..preset
     }
@@ -8242,6 +8285,14 @@ fn default_empty_dest_packs_folder_beside_source() {
     assert_tree_unchanged(&tree);
     assert_no_stage_left(&tree.photos);
 
+    bridge
+        .dispatch(
+            "add_pack_sources",
+            vec![Value::Array(vec![Value::String(
+                tree.photos.to_string_lossy().into_owned(),
+            )])],
+        )
+        .unwrap();
     let encrypted = bridge
         .dispatch(
             "pack_jobs_async",
@@ -8349,6 +8400,7 @@ fn dest_inside_source_skips_live_stage_and_finishes() {
                 exclude_globs: vec![],
                 strip_metadata: true,
                 rar_recovery_pct: None,
+                password_policy: None,
             },
             RecipeStage::CarrierPrepend {
                 enabled: true,
@@ -8542,6 +8594,7 @@ PY
             exclude_globs: vec![],
             strip_metadata: true,
             rar_recovery_pct: None,
+            password_policy: None,
         }],
         ..preset
     };
@@ -8654,6 +8707,13 @@ fn auto_drop_walks_nested_files_without_symlinks_or_stage() {
     }
 }
 
+fn standard_zip_preset() -> crate::recipes::Recipe {
+    crate::recipes::builtin_presets()
+        .into_iter()
+        .find(|recipe| recipe.id == "standard-zip")
+        .expect("standard-zip preset")
+}
+
 fn store_stage(format: crate::recipes::PackFormat) -> crate::recipes::RecipeStage {
     use crate::recipes::*;
     RecipeStage::Compress {
@@ -8664,6 +8724,7 @@ fn store_stage(format: crate::recipes::PackFormat) -> crate::recipes::RecipeStag
         exclude_globs: vec![],
         strip_metadata: true,
         rar_recovery_pct: None,
+        password_policy: None,
     }
 }
 
@@ -9780,6 +9841,7 @@ fn phase6_validate_strip_carrier_rename_rar_par2_order() {
                 exclude_globs: vec![],
                 strip_metadata: true,
                 rar_recovery_pct: None,
+                password_policy: None,
             },
             RecipeStage::StripPk { enabled: true },
             RecipeStage::CarrierPrepend {
@@ -9805,6 +9867,7 @@ fn phase6_validate_strip_carrier_rename_rar_par2_order() {
                 exclude_globs: vec![],
                 strip_metadata: false,
                 rar_recovery_pct: None,
+                password_policy: None,
             },
             RecipeStage::Split {
                 enabled: true,
@@ -9841,6 +9904,7 @@ fn phase6_validate_strip_carrier_rename_rar_par2_order() {
                 exclude_globs: vec![],
                 strip_metadata: true,
                 rar_recovery_pct: None,
+                password_policy: None,
             },
         ],
         ..base
@@ -10157,7 +10221,7 @@ fn phase6_share_card_round_trips_in_three_locales() {
             lang,
             &["clip.mp4".into()],
             std::slice::from_ref(&digest),
-            Some(&password),
+            std::slice::from_ref(&password),
         );
         assert!(
             card.lines()
@@ -10167,6 +10231,46 @@ fn phase6_share_card_round_trips_in_three_locales() {
         assert_eq!(
             extract_passwords_from_text(&card),
             vec![password.clone()],
+            "{lang}\n{card}"
+        );
+    }
+}
+
+#[test]
+fn share_card_extracts_every_generated_secret() {
+    use crate::models::FileDigest;
+    use crate::pack_verify::format_share_card;
+    let digest = FileDigest {
+        path: "clip.zip".into(),
+        size: 4,
+        sha256: "ab".into(),
+    };
+    let secrets = ["alpha-secret".to_string(), "beta-secret".to_string()];
+    for (lang, label) in [
+        ("en_US", "pass: "),
+        ("zh_CN", "解压密码："),
+        ("zh_TW", "解壓密碼："),
+    ] {
+        let card = format_share_card(
+            lang,
+            &["clip.zip".into()],
+            std::slice::from_ref(&digest),
+            &secrets,
+        );
+        assert!(
+            card.lines()
+                .any(|line| line == format!("{label}alpha-secret")),
+            "{card}"
+        );
+        assert!(
+            card.lines()
+                .any(|line| line == format!("{label}beta-secret")),
+            "{card}"
+        );
+        assert!(!card.contains("L1:"), "{card}");
+        assert_eq!(
+            extract_passwords_from_text(&card),
+            secrets.to_vec(),
             "{lang}\n{card}"
         );
     }
@@ -10422,7 +10526,7 @@ fn phase6_cancel_pack_removes_stage_and_sibling_lock() {
     fs::create_dir(&dest).unwrap();
     fs::create_dir(&data).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
-    let recipe = crate::recipes::builtin_presets().remove(0);
+    let recipe = standard_zip_preset();
     let result = std::thread::scope(|scope| {
         let worker = scope.spawn(|| {
             execute_pack(PackRequest {
@@ -10432,6 +10536,7 @@ fn phase6_cancel_pack_removes_stage_and_sibling_lock() {
                 dest_dir: &dest,
                 base_stem: "clip",
                 password: None,
+                layer_passwords: Vec::new(),
                 settings: &EngineSettings::default(),
                 data_dir: &data,
                 vault: None,
@@ -10694,7 +10799,7 @@ fn packing_20001_files_keeps_every_member() {
     }
     let out = run_execute(
         &tmp,
-        &crate::recipes::builtin_presets().remove(0),
+        &standard_zip_preset(),
         &[folder],
         &tmp.join("out"),
         "many",
@@ -10732,7 +10837,7 @@ printf 'VOL' > "${4%.par2}.vol000+01.par2"
     )
     .unwrap();
     fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
-    let mut recipe = builtin_presets().remove(0);
+    let mut recipe = standard_zip_preset();
     recipe.stages.push(RecipeStage::ParityPar2 {
         enabled: true,
         redundancy_pct: 5,
@@ -10840,7 +10945,7 @@ fn zip_part_count_uses_finished_archive_for_file_and_folder() {
     use crate::pack_verify::StartMode;
     use crate::recipes::*;
     let tmp = TempDir::new("count-file-folder");
-    let mut recipe = builtin_presets().remove(0);
+    let mut recipe = standard_zip_preset();
     if let RecipeStage::Compress { level, .. } = &mut recipe.stages[0] {
         *level = CompressionLevel::Store;
     }
@@ -10892,7 +10997,7 @@ fn numbered_rename_auto_suffix_finds_next_free_name() {
     use crate::pack_verify::StartMode;
     use crate::recipes::*;
     let tmp = TempDir::new("numbered-rename");
-    let mut recipe = builtin_presets().remove(0);
+    let mut recipe = standard_zip_preset();
     recipe.stages.push(RecipeStage::Rename {
         enabled: true,
         pattern: RenamePattern::Sequential {
@@ -10942,7 +11047,7 @@ fn random_comment_replaces_existing_note_on_remask_and_after_rename() {
         (StartMode::ReMaskOnly, "zip"),
         (StartMode::FullPipeline, "jpg"),
     ] {
-        let mut recipe = builtin_presets().remove(0);
+        let mut recipe = standard_zip_preset();
         if mode == StartMode::FullPipeline {
             recipe.stages.push(RecipeStage::Rename {
                 enabled: true,
@@ -10980,4 +11085,3448 @@ fn random_comment_replaces_existing_note_on_remask_and_after_rename() {
         }
     }
     assert_eq!(lengths, [32, 32]);
+}
+
+#[test]
+fn nested_split_then_outer_zip_renamed_to_jpg() {
+    use crate::pack_verify::StartMode;
+    use crate::recipes::*;
+    let tmp = TempDir::new("nested-jpg");
+    let src = tmp.join("note.bin");
+    let mut payload = vec![0u8; 96 * 1024];
+    let mut state = 0xA5A5_1234u32;
+    for byte in &mut payload {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        *byte = (state >> 16) as u8;
+    }
+    fs::write(&src, &payload).unwrap();
+    let dest = tmp.join("dest");
+    fs::create_dir(&dest).unwrap();
+    let recipe = recipe_stages(
+        "nested-jpg",
+        vec![
+            RecipeStage::Compress {
+                enabled: true,
+                format: PackFormat::Zip,
+                level: CompressionLevel::Normal,
+                encrypt_headers: false,
+                exclude_globs: vec![],
+                strip_metadata: true,
+                rar_recovery_pct: None,
+                password_policy: None,
+            },
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawPartCount { count: 2 },
+            },
+            store_stage(PackFormat::Zip),
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::KeepStem,
+                suffix: Some("jpg".into()),
+            },
+        ],
+    );
+    let outcome = run_execute(
+        &tmp,
+        &recipe,
+        &[src],
+        &dest,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(outcome.created.len(), 1, "{:?}", outcome.created);
+    let promoted = &outcome.created[0];
+    let name = promoted.file_name().and_then(|name| name.to_str()).unwrap();
+    assert!(name.ends_with(".jpg"), "{name}");
+    let file = fs::File::open(promoted).unwrap();
+    let mut archive = zip::ZipArchive::new(file).unwrap();
+    assert_eq!(archive.len(), 2);
+    for index in 0..archive.len() {
+        let mut member = archive.by_index(index).unwrap();
+        let mut buf = Vec::new();
+        member.read_to_end(&mut buf).unwrap();
+        assert!(!buf.is_empty(), "member {index} is empty");
+    }
+}
+
+#[test]
+fn explicit_none_layer_ignores_recipe_prompt() {
+    use crate::packer::{execute_pack, PackRequest};
+    use crate::recipes::*;
+    use std::io::Read;
+    let tmp = TempDir::new("layer-none");
+    let src = tmp.join("note.txt");
+    fs::write(&src, b"plain-text").unwrap();
+    let mut recipe = recipe_stages(
+        "layer-none",
+        vec![RecipeStage::Compress {
+            enabled: true,
+            format: PackFormat::Zip,
+            level: CompressionLevel::Store,
+            encrypt_headers: false,
+            exclude_globs: vec![],
+            strip_metadata: true,
+            rar_recovery_pct: None,
+            password_policy: Some(PasswordPolicy::None),
+        }],
+    );
+    recipe.password_policy = PasswordPolicy::PromptEachTime;
+    let settings = EngineSettings::default();
+    let data = tmp.join("data");
+    fs::create_dir(&data).unwrap();
+    for (folder, password) in [
+        ("with-password", Some("should-not-stick".to_string())),
+        ("no-password", None),
+    ] {
+        let dest = tmp.join(folder);
+        fs::create_dir(&dest).unwrap();
+        let outcome = execute_pack(PackRequest {
+            recipe_id: Some(recipe.id.as_str()),
+            recipe: &recipe,
+            sources: std::slice::from_ref(&src),
+            dest_dir: &dest,
+            base_stem: "clip",
+            password,
+            layer_passwords: vec![],
+            settings: &settings,
+            data_dir: &data,
+            vault: None,
+            start_mode: crate::pack_verify::StartMode::FullPipeline,
+            payload_format: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        })
+        .expect("an explicit no-password layer must not require the recipe password");
+        assert_eq!(outcome.created.len(), 1);
+        let file = fs::File::open(&outcome.created[0]).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut member = archive.by_index(0).unwrap();
+        let mut buf = Vec::new();
+        member.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, b"plain-text");
+    }
+}
+
+fn zip_store(policy: Option<crate::recipes::PasswordPolicy>) -> crate::recipes::RecipeStage {
+    use crate::recipes::*;
+    RecipeStage::Compress {
+        enabled: true,
+        format: PackFormat::Zip,
+        level: CompressionLevel::Store,
+        encrypt_headers: false,
+        exclude_globs: vec![],
+        strip_metadata: true,
+        rar_recovery_pct: None,
+        password_policy: policy,
+    }
+}
+
+#[test]
+fn inner_prompt_outer_inherit_none_keeps_outer_open() {
+    use crate::packer::{execute_pack, PackRequest};
+    use crate::recipes::*;
+    let tmp = TempDir::new("mixed-pw");
+    let src = tmp.join("note.txt");
+    let source = b"nested-source";
+    fs::write(&src, source).unwrap();
+    let dest = tmp.join("dest");
+    let data = tmp.join("data");
+    fs::create_dir(&dest).unwrap();
+    fs::create_dir(&data).unwrap();
+    let recipe = recipe_stages(
+        "mixed-pw",
+        vec![
+            zip_store(Some(PasswordPolicy::PromptEachTime)),
+            zip_store(None),
+        ],
+    );
+    assert!(matches!(recipe.password_policy, PasswordPolicy::None));
+    let settings = EngineSettings::default();
+    let outcome = execute_pack(PackRequest {
+        recipe_id: Some(recipe.id.as_str()),
+        recipe: &recipe,
+        sources: &[src],
+        dest_dir: &dest,
+        base_stem: "clip",
+        password: None,
+        layer_passwords: vec![Some("inner-secret".into()), None],
+        settings: &settings,
+        data_dir: &data,
+        vault: None,
+        start_mode: crate::pack_verify::StartMode::FullPipeline,
+        payload_format: None,
+        cancel: Arc::new(AtomicBool::new(false)),
+    })
+    .expect("outer inherit of PasswordPolicy::None must pack without a request password");
+    assert_eq!(outcome.created.len(), 1);
+    let mut outer = zip::ZipArchive::new(fs::File::open(&outcome.created[0]).unwrap()).unwrap();
+    assert_eq!(outer.len(), 1);
+    let mut inner_bytes = Vec::new();
+    {
+        let mut member = outer.by_index(0).unwrap();
+        assert!(
+            !member.encrypted(),
+            "outer zip opened only with the inner secret"
+        );
+        member
+            .read_to_end(&mut inner_bytes)
+            .expect("outer member should read without a password");
+    }
+    let mut inner = zip::ZipArchive::new(Cursor::new(inner_bytes)).unwrap();
+    if let Ok(mut locked) = inner.by_index(0) {
+        assert!(
+            locked.encrypted(),
+            "inner archive opened as a plaintext zip"
+        );
+        let mut plain = Vec::new();
+        let read = locked.read_to_end(&mut plain);
+        assert!(
+            read.is_err() || plain.as_slice() != source,
+            "inner member reads as the source without a password"
+        );
+    }
+    let mut opened = inner
+        .by_index_decrypt(0, b"inner-secret")
+        .expect("inner archive stays encrypted with the layer password");
+    let mut plain = Vec::new();
+    opened.read_to_end(&mut plain).unwrap();
+    assert_eq!(plain, source);
+}
+
+#[test]
+fn inheriting_compress_uses_recipe_password_not_the_layer_slot() {
+    use crate::packer::{execute_pack, PackRequest};
+    use crate::recipes::*;
+    let tmp = TempDir::new("inherit-slot");
+    let src = tmp.join("note.txt");
+    let source = b"plain-text";
+    fs::write(&src, source).unwrap();
+    let dest = tmp.join("dest");
+    let data = tmp.join("data");
+    fs::create_dir(&dest).unwrap();
+    fs::create_dir(&data).unwrap();
+    let mut recipe = recipe_stages("inherit-slot", vec![store_stage(PackFormat::Zip)]);
+    recipe.password_policy = PasswordPolicy::PromptEachTime;
+    let settings = EngineSettings::default();
+    let outcome = execute_pack(PackRequest {
+        recipe_id: Some(recipe.id.as_str()),
+        recipe: &recipe,
+        sources: &[src],
+        dest_dir: &dest,
+        base_stem: "clip",
+        password: Some("recipe-secret".into()),
+        layer_passwords: vec![Some("layer-secret".into())],
+        settings: &settings,
+        data_dir: &data,
+        vault: None,
+        start_mode: crate::pack_verify::StartMode::FullPipeline,
+        payload_format: None,
+        cancel: Arc::new(AtomicBool::new(false)),
+    })
+    .expect("an inheriting compress uses the recipe password");
+    assert_eq!(outcome.created.len(), 1);
+    let mut archive = zip::ZipArchive::new(fs::File::open(&outcome.created[0]).unwrap()).unwrap();
+    if let Ok(mut wrong) = archive.by_index_decrypt(0, b"layer-secret") {
+        let mut buf = Vec::new();
+        let read = wrong.read_to_end(&mut buf);
+        assert!(
+            read.is_err() || buf.as_slice() != source,
+            "layer slot opened the inheriting archive"
+        );
+    }
+    let mut right = archive
+        .by_index_decrypt(0, b"recipe-secret")
+        .expect("recipe password");
+    let mut buf = Vec::new();
+    right.read_to_end(&mut buf).unwrap();
+    assert_eq!(buf, source);
+}
+
+#[test]
+fn custom_rename_uses_compress_extension() {
+    use crate::pack_verify::StartMode;
+    use crate::recipes::*;
+    let tmp = TempDir::new("holiday-name");
+    let src = tmp.join("note.txt");
+    fs::write(&src, b"plain-text").unwrap();
+    let dest = tmp.join("dest");
+    fs::create_dir(&dest).unwrap();
+    let recipe = recipe_stages(
+        "holiday-name",
+        vec![
+            store_stage(PackFormat::Zip),
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::Custom {
+                    name: "holiday".into(),
+                },
+                suffix: None,
+            },
+        ],
+    );
+    let outcome = run_execute(
+        &tmp,
+        &recipe,
+        &[src],
+        &dest,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(outcome.created, vec![dest.join("holiday.zip")]);
+}
+
+#[test]
+fn rename_after_split_promotes_holiday_part_names() {
+    use crate::pack_verify::StartMode;
+    use crate::recipes::*;
+    let tmp = TempDir::new("holiday-parts");
+    let src = tmp.join("note.txt");
+    fs::write(&src, vec![9u8; 200_000]).unwrap();
+    let dest = tmp.join("dest");
+    fs::create_dir(&dest).unwrap();
+    let recipe = recipe_stages(
+        "holiday-parts",
+        vec![
+            store_stage(PackFormat::Zip),
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawPartCount { count: 2 },
+            },
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::Custom {
+                    name: "holiday".into(),
+                },
+                suffix: None,
+            },
+        ],
+    );
+    let outcome = run_execute(
+        &tmp,
+        &recipe,
+        &[src],
+        &dest,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .unwrap();
+    let mut names: Vec<_> = outcome
+        .created
+        .iter()
+        .map(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["holiday_01.zip".to_string(), "holiday_02.zip".to_string()]
+    );
+    assert!(names.iter().all(|name| !name.contains("part_")));
+}
+
+#[test]
+fn remask_skip_aligns_second_layer_password() {
+    use crate::packer::{execute_pack, PackRequest};
+    use crate::recipes::*;
+    let tmp = TempDir::new("remask-pw");
+    let src = tmp.join("note.txt");
+    let source = b"plain-text";
+    fs::write(&src, source).unwrap();
+    let dest = tmp.join("dest");
+    let data = tmp.join("data");
+    fs::create_dir(&dest).unwrap();
+    fs::create_dir(&data).unwrap();
+    let recipe = recipe_stages(
+        "remask-pw",
+        vec![
+            zip_store(Some(PasswordPolicy::PromptEachTime)),
+            zip_store(Some(PasswordPolicy::PromptEachTime)),
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::KeepStem,
+                suffix: None,
+            },
+        ],
+    );
+    let settings = EngineSettings::default();
+    let outcome = execute_pack(PackRequest {
+        recipe_id: Some(recipe.id.as_str()),
+        recipe: &recipe,
+        sources: &[src],
+        dest_dir: &dest,
+        base_stem: "clip",
+        password: None,
+        layer_passwords: vec![Some("skipped-secret".into()), Some("outer-secret".into())],
+        settings: &settings,
+        data_dir: &data,
+        vault: None,
+        start_mode: crate::pack_verify::StartMode::ReMaskOnly,
+        payload_format: Some(PackFormat::Zip),
+        cancel: Arc::new(AtomicBool::new(false)),
+    })
+    .expect("re-mask should wrap the source once with the second layer password");
+    assert_eq!(outcome.created, vec![dest.join("clip.zip")]);
+    let mut archive = zip::ZipArchive::new(fs::File::open(&outcome.created[0]).unwrap()).unwrap();
+    if let Ok(mut member) = archive.by_index_decrypt(0, b"skipped-secret") {
+        let mut buf = Vec::new();
+        assert!(
+            member.read_to_end(&mut buf).is_err(),
+            "first-layer password opened the surviving compress"
+        );
+    }
+    let mut member = archive
+        .by_index_decrypt(0, b"outer-secret")
+        .expect("second layer password");
+    let mut buf = Vec::new();
+    member.read_to_end(&mut buf).unwrap();
+    assert_eq!(buf, source);
+}
+
+#[test]
+fn split_after_rename_verifies_inner_password() {
+    use crate::packer::{execute_pack, PackRequest};
+    use crate::recipes::*;
+    let tmp = TempDir::new("split-verify");
+    let src = tmp.join("note.txt");
+    let source = b"nested-source-bytes";
+    fs::write(&src, vec![4u8; 200_000]).unwrap();
+    let dest = tmp.join("dest");
+    let data = tmp.join("data");
+    fs::create_dir(&dest).unwrap();
+    fs::create_dir(&data).unwrap();
+    let mut recipe = recipe_stages(
+        "split-verify",
+        vec![
+            zip_store(Some(PasswordPolicy::PromptEachTime)),
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::KeepStem,
+                suffix: None,
+            },
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawPartCount { count: 2 },
+            },
+            zip_store(None),
+        ],
+    );
+    recipe.password_policy = PasswordPolicy::PromptEachTime;
+    recipe.verify_before_promote = true;
+    let settings = EngineSettings::default();
+    let outcome = execute_pack(PackRequest {
+        recipe_id: Some(recipe.id.as_str()),
+        recipe: &recipe,
+        sources: &[src],
+        dest_dir: &dest,
+        base_stem: "clip",
+        password: Some("recipe-secret-b".into()),
+        layer_passwords: vec![Some("inner-secret-a".into()), None],
+        settings: &settings,
+        data_dir: &data,
+        vault: None,
+        start_mode: crate::pack_verify::StartMode::FullPipeline,
+        payload_format: None,
+        cancel: Arc::new(AtomicBool::new(false)),
+    })
+    .expect("inner split must verify with the inner password");
+    assert_eq!(outcome.created.len(), 1);
+    let mut outer = zip::ZipArchive::new(fs::File::open(&outcome.created[0]).unwrap()).unwrap();
+    if let Ok(mut wrong) = outer.by_index_decrypt(0, b"inner-secret-a") {
+        let mut buf = Vec::new();
+        assert!(
+            wrong.read_to_end(&mut buf).is_err() || !buf.windows(source.len()).any(|w| w == source),
+            "inner password opened the outer archive"
+        );
+    }
+    let mut member = outer
+        .by_index_decrypt(0, b"recipe-secret-b")
+        .expect("outer archive uses the inherited recipe password");
+    let mut buf = Vec::new();
+    member.read_to_end(&mut buf).unwrap();
+    assert!(!buf.is_empty());
+}
+
+#[test]
+fn validate_recipe_skips_vault_when_no_layer_needs_it() {
+    use crate::pack_verify::{has_error, validate_recipe, ValidateCtx};
+    use crate::recipes::*;
+    let tmp = TempDir::new("vault-scope");
+    let settings = EngineSettings::default();
+    let mut locked = PasswordVault::open(&tmp.join("vault.json"));
+    locked.is_locked = true;
+    let locked_ctx = ValidateCtx {
+        vault: Some(&locked),
+        ..ValidateCtx::bare(&settings)
+    };
+    let missing_ctx = ValidateCtx::bare(&settings);
+    let scoped = |recipe_pw, stage_pw| {
+        let mut recipe = recipe_stages("vault-scope", vec![zip_store(stage_pw)]);
+        recipe.password_policy = recipe_pw;
+        recipe
+    };
+    let assert_no_vault = |recipe: &Recipe, ctx: &ValidateCtx<'_>| {
+        let diags = validate_recipe(recipe, ctx);
+        assert!(
+            diags.iter().all(|d| !d.code.starts_with("pack.vault")),
+            "{diags:?}"
+        );
+        assert!(!has_error(&diags), "{diags:?}");
+    };
+    for ctx in [&locked_ctx, &missing_ctx] {
+        assert_no_vault(
+            &scoped(
+                PasswordPolicy::GenerateAndSave { length: 12 },
+                Some(PasswordPolicy::None),
+            ),
+            ctx,
+        );
+        assert_no_vault(
+            &scoped(
+                PasswordPolicy::VaultEntry {
+                    id: "missing".into(),
+                },
+                Some(PasswordPolicy::PromptEachTime),
+            ),
+            ctx,
+        );
+    }
+    let mut disabled_inherit = scoped(
+        PasswordPolicy::GenerateAndSave { length: 12 },
+        Some(PasswordPolicy::None),
+    );
+    disabled_inherit.stages.insert(
+        0,
+        RecipeStage::Compress {
+            enabled: false,
+            format: PackFormat::Zip,
+            level: CompressionLevel::Store,
+            encrypt_headers: false,
+            exclude_globs: vec![],
+            strip_metadata: true,
+            rar_recovery_pct: None,
+            password_policy: None,
+        },
+    );
+    assert_no_vault(&disabled_inherit, &locked_ctx);
+    assert_no_vault(&disabled_inherit, &missing_ctx);
+
+    let rename_only = |policy| {
+        let mut recipe = recipe_stages(
+            "vault-scope",
+            vec![RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::KeepStem,
+                suffix: Some("jpg".into()),
+            }],
+        );
+        recipe.password_policy = policy;
+        recipe
+    };
+    for ctx in [&locked_ctx, &missing_ctx] {
+        assert_no_vault(
+            &rename_only(PasswordPolicy::GenerateAndSave { length: 12 }),
+            ctx,
+        );
+        assert_no_vault(
+            &rename_only(PasswordPolicy::VaultEntry {
+                id: "missing".into(),
+            }),
+            ctx,
+        );
+    }
+
+    let vault_entry = Some(PasswordPolicy::VaultEntry { id: "x".into() });
+    let generate = Some(PasswordPolicy::GenerateAndSave { length: 12 });
+    let locked_entry = validate_recipe(
+        &scoped(PasswordPolicy::None, vault_entry.clone()),
+        &locked_ctx,
+    );
+    assert!(
+        locked_entry.iter().any(|d| d.code == "pack.vaultLocked"),
+        "{locked_entry:?}"
+    );
+    let missing_entry = validate_recipe(&scoped(PasswordPolicy::None, vault_entry), &missing_ctx);
+    assert!(
+        missing_entry.iter().any(|d| d.code == "pack.vaultMissing"),
+        "{missing_entry:?}"
+    );
+    let locked_gen = validate_recipe(&scoped(PasswordPolicy::None, generate.clone()), &locked_ctx);
+    assert!(
+        locked_gen.iter().any(|d| d.code == "pack.vaultLocked"),
+        "{locked_gen:?}"
+    );
+    let missing_gen = validate_recipe(&scoped(PasswordPolicy::None, generate), &missing_ctx);
+    assert!(
+        missing_gen.iter().any(|d| d.code == "pack.vaultLocked"),
+        "{missing_gen:?}"
+    );
+    let inherited = validate_recipe(
+        &scoped(PasswordPolicy::GenerateAndSave { length: 12 }, None),
+        &locked_ctx,
+    );
+    assert!(
+        inherited.iter().any(|d| d.code == "pack.vaultLocked"),
+        "{inherited:?}"
+    );
+}
+
+#[test]
+fn disguise_warning_uses_effective_compress_password() {
+    use crate::pack_verify::{validate_recipe, ValidateCtx};
+    use crate::recipes::*;
+    let settings = EngineSettings::default();
+    let ctx = ValidateCtx::bare(&settings);
+    let rename = RecipeStage::Rename {
+        enabled: true,
+        pattern: RenamePattern::KeepStem,
+        suffix: Some("jpg".into()),
+    };
+    let warns = |recipe: &Recipe| {
+        validate_recipe(recipe, &ctx)
+            .iter()
+            .any(|diag| diag.code == "pack.disguiseNoPassword")
+    };
+    let mut encrypted = recipe_stages(
+        "disguise-enc",
+        vec![
+            zip_store(Some(PasswordPolicy::PromptEachTime)),
+            rename.clone(),
+        ],
+    );
+    encrypted.password_policy = PasswordPolicy::None;
+    assert!(
+        !warns(&encrypted),
+        "an explicit encrypted compress must not warn"
+    );
+    let mut explicit_none = recipe_stages(
+        "disguise-none",
+        vec![zip_store(Some(PasswordPolicy::None)), rename],
+    );
+    explicit_none.password_policy = PasswordPolicy::GenerateAndSave { length: 16 };
+    assert!(
+        warns(&explicit_none),
+        "explicit PasswordPolicy::None must warn"
+    );
+    explicit_none.password_policy = PasswordPolicy::VaultEntry {
+        id: "unused".into(),
+    };
+    let diags = validate_recipe(&explicit_none, &ctx);
+    assert!(
+        diags
+            .iter()
+            .any(|diag| diag.code == "pack.disguiseNoPassword"),
+        "{diags:?}"
+    );
+    assert!(
+        diags
+            .iter()
+            .all(|diag| !diag.code.starts_with("pack.vault")),
+        "{diags:?}"
+    );
+}
+
+#[test]
+fn duplicate_recipe_skips_reserved_and_stored_ids() {
+    let tmp = TempDir::new("duplicate-reserved");
+    let bridge = AppBridge::new(&tmp.join("data"));
+    let source = serde_json::json!("standard-zip");
+    let first = bridge
+        .dispatch("duplicate_recipe", vec![source.clone()])
+        .unwrap();
+    assert_eq!(first["id"], "standard-zip-2");
+    let next = bridge
+        .dispatch(
+            "duplicate_recipe",
+            vec![source, serde_json::json!(["standard-zip-3"])],
+        )
+        .unwrap();
+    assert_eq!(next["id"], "standard-zip-4");
+}
+
+#[test]
+fn deleting_default_recipe_resets_to_standard_zip() {
+    let tmp = TempDir::new("del-default");
+    let data = tmp.join("data");
+    let bridge = AppBridge::new(&data);
+    let saved = bridge
+        .dispatch(
+            "save_recipe",
+            vec![serde_json::json!({
+                "schema_version": 1,
+                "id": "custom-default",
+                "name": "Custom",
+                "builtin": false,
+                "pinned_slot": null,
+                "bundle_mode": "single_bundle",
+                "conflict_policy": "auto_suffix",
+                "password_policy": {"type": "none"},
+                "verify_before_promote": true,
+                "auto_copy_share_card": false,
+                "stages": [{
+                    "type": "compress",
+                    "enabled": true,
+                    "format": "zip",
+                    "level": "store",
+                    "encrypt_headers": false,
+                    "exclude_globs": [],
+                    "strip_metadata": false,
+                    "rar_recovery_pct": null
+                }]
+            })],
+        )
+        .unwrap();
+    assert_eq!(saved["ok"], Value::Bool(true));
+    let updated = bridge
+        .dispatch(
+            "update_settings",
+            vec![serde_json::json!({ "default_recipe_id": "custom-default" })],
+        )
+        .unwrap();
+    assert_eq!(updated["ok"], Value::Bool(true));
+    assert_eq!(
+        bridge.get_bootstrap_state(false)["settings"]["default_recipe_id"],
+        "custom-default"
+    );
+    let deleted = bridge
+        .dispatch(
+            "delete_recipe",
+            vec![Value::String("custom-default".into())],
+        )
+        .unwrap();
+    assert_eq!(deleted["ok"], Value::Bool(true));
+    assert_eq!(
+        deleted["state"]["settings"]["default_recipe_id"],
+        "standard-zip"
+    );
+    let persisted: EngineSettings =
+        serde_json::from_str(&fs::read_to_string(data.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(persisted.default_recipe_id, "standard-zip");
+}
+
+#[test]
+fn update_settings_rejects_missing_default_recipe() {
+    let tmp = TempDir::new("missing-default");
+    let bridge = AppBridge::new(&tmp.join("data"));
+    let reject = |id: &str| {
+        let before = bridge.get_bootstrap_state(false);
+        let patch = serde_json::json!({ "default_recipe_id": id, "language": "fr" });
+        let res = bridge.update_settings(patch.as_object().unwrap());
+        assert_eq!(res["ok"], false);
+        assert_eq!(res["error"], "missing recipe");
+        assert_eq!(
+            res["state"]["settings"]["default_recipe_id"],
+            "standard-zip"
+        );
+        assert_eq!(res["state"]["stateRev"], before["stateRev"]);
+        let after = bridge.get_bootstrap_state(false);
+        assert_eq!(after["settings"], before["settings"]);
+        assert_eq!(after["stateRev"], before["stateRev"]);
+    };
+    reject("missing-recipe");
+    reject("bad slug");
+
+    let mut recipe = bridge.get_bootstrap_state(false)["recipes"][0].clone();
+    recipe["id"] = "deleted-recipe".into();
+    recipe["builtin"] = false.into();
+    let saved = bridge.dispatch("save_recipe", vec![recipe]).unwrap();
+    assert_eq!(saved["ok"], true);
+    let deleted = bridge
+        .dispatch("delete_recipe", vec!["deleted-recipe".into()])
+        .unwrap();
+    assert_eq!(deleted["ok"], true);
+    reject("deleted-recipe");
+}
+
+#[test]
+fn unwritable_settings_path_rejects_default_recipe() {
+    let tmp = TempDir::new("settings-dir");
+    let data = tmp.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let bridge = AppBridge::new(&data);
+    fs::create_dir(data.join("settings.json")).unwrap();
+    let patch = serde_json::json!({ "default_recipe_id": "quick-suffix" });
+    let res = bridge.update_settings(patch.as_object().unwrap());
+    assert_eq!(res["ok"], Value::Bool(false));
+    assert_eq!(
+        res["state"]["settings"]["default_recipe_id"],
+        "standard-zip"
+    );
+    assert_eq!(
+        bridge.get_bootstrap_state(false)["settings"]["default_recipe_id"],
+        "standard-zip"
+    );
+}
+
+#[test]
+fn pack_sources_added_during_pack_survive_finish() {
+    let tmp = TempDir::new("pack_late");
+    let data = tmp.join("data");
+    let dest = tmp.join("out");
+    fs::create_dir_all(&dest).unwrap();
+    let src = tmp.join("note.txt");
+    fs::write(&src, vec![7u8; 8 * 1024 * 1024]).unwrap();
+    let extra = tmp.join("later.txt");
+    fs::write(&extra, b"later").unwrap();
+    let src_str = src.to_string_lossy().into_owned();
+    let extra_str = extra.to_string_lossy().into_owned();
+    let bridge = AppBridge::new(&data);
+    let saved = bridge
+        .dispatch(
+            "save_recipe",
+            vec![serde_json::json!({
+                "schema_version": 1,
+                "id": "recycle-zip",
+                "name": "Recycle",
+                "builtin": false,
+                "pinned_slot": null,
+                "bundle_mode": "single_bundle",
+                "conflict_policy": "recycle_and_replace",
+                "password_policy": {"type": "none"},
+                "verify_before_promote": true,
+                "auto_copy_share_card": true,
+                "stages": [{
+                    "type": "compress",
+                    "enabled": true,
+                    "format": "zip",
+                    "level": "store",
+                    "encrypt_headers": false,
+                    "exclude_globs": [],
+                    "strip_metadata": false,
+                    "rar_recovery_pct": null
+                }]
+            })],
+        )
+        .unwrap();
+    assert_eq!(saved["ok"], Value::Bool(true));
+    bridge
+        .dispatch(
+            "add_pack_sources",
+            vec![Value::Array(vec![Value::String(src_str.clone())])],
+        )
+        .unwrap();
+    let started = bridge
+        .dispatch(
+            "pack_jobs_async",
+            vec![
+                Value::String("recycle-zip".into()),
+                Value::String(dest.to_string_lossy().into_owned()),
+                Value::String("clip".into()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(started["status"], "started");
+    bridge.dispatch("clear_pack_sources", vec![]).unwrap();
+    let added = bridge
+        .dispatch(
+            "add_pack_sources",
+            vec![Value::Array(vec![Value::String(extra_str.clone())])],
+        )
+        .unwrap();
+    assert_eq!(
+        added["state"]["packBusy"],
+        Value::Bool(true),
+        "late source was added after the pack finished"
+    );
+    let start = std::time::Instant::now();
+    while bridge.get_bootstrap_state(false)["packBusy"] == Value::Bool(true) {
+        if start.elapsed().as_secs() > 20 {
+            panic!("pack did not finish");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let st = bridge.get_bootstrap_state(false);
+    let rec = &st["history"][0];
+    assert_eq!(rec["overwrote_existing"], Value::Bool(false));
+    assert_eq!(rec["source_paths"][0].as_str().unwrap(), src_str);
+    assert_eq!(rec["recipe_id"], "recycle-zip");
+    let live: Vec<&str> = st["packSources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["path"].as_str())
+        .collect();
+    assert_eq!(live, vec![extra_str.as_str()]);
+    assert_eq!(st["canRestorePackSources"], Value::Bool(true));
+    let restored = bridge.dispatch("restore_pack_sources", vec![]).unwrap();
+    let paths: Vec<&str> = restored["state"]["packSources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["path"].as_str())
+        .collect();
+    assert!(paths.contains(&extra_str.as_str()), "{paths:?}");
+    assert!(paths.contains(&src_str.as_str()), "{paths:?}");
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    assert_eq!(
+        restored["state"]["canRestorePackSources"],
+        Value::Bool(false)
+    );
+}
+
+#[test]
+fn validate_recipe_rejects_huge_part_count_before_rename_projection() {
+    use crate::pack_verify::{has_error, validate_recipe, ValidateCtx};
+    use crate::recipes::*;
+    let settings = EngineSettings::default();
+    let ctx = ValidateCtx::bare(&settings);
+    let recipe = recipe_stages(
+        "huge-parts",
+        vec![
+            store_stage(PackFormat::Zip),
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawPartCount { count: u32::MAX },
+            },
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::Custom {
+                    name: "holiday".into(),
+                },
+                suffix: None,
+            },
+        ],
+    );
+    let diags = validate_recipe(&recipe, &ctx);
+    assert!(has_error(&diags), "{diags:?}");
+    assert!(
+        diags.iter().any(|diag| diag.code == "pack.partCount"),
+        "{diags:?}"
+    );
+}
+
+#[test]
+fn disguise_warning_ignores_remask_skipped_encrypted_compress() {
+    use crate::pack_verify::{validate_recipe, StartMode, ValidateCtx};
+    use crate::recipes::*;
+    let settings = EngineSettings::default();
+    let ctx = ValidateCtx {
+        start_mode: StartMode::ReMaskOnly,
+        payload_format: Some(PackFormat::Zip),
+        ..ValidateCtx::bare(&settings)
+    };
+    let rename = RecipeStage::Rename {
+        enabled: true,
+        pattern: RenamePattern::KeepStem,
+        suffix: Some("jpg".into()),
+    };
+    let mut skipped_only_encrypted = recipe_stages(
+        "remask-disguise-warn",
+        vec![
+            zip_store(Some(PasswordPolicy::PromptEachTime)),
+            zip_store(Some(PasswordPolicy::None)),
+            rename.clone(),
+        ],
+    );
+    skipped_only_encrypted.password_policy = PasswordPolicy::None;
+    let diags = validate_recipe(&skipped_only_encrypted, &ctx);
+    assert!(
+        diags
+            .iter()
+            .any(|diag| diag.code == "pack.disguiseNoPassword"),
+        "skipped encrypted first compress must not suppress disguise warning: {diags:?}"
+    );
+
+    let mut surviving_encrypted = recipe_stages(
+        "remask-disguise-ok",
+        vec![
+            zip_store(Some(PasswordPolicy::PromptEachTime)),
+            zip_store(Some(PasswordPolicy::PromptEachTime)),
+            rename,
+        ],
+    );
+    surviving_encrypted.password_policy = PasswordPolicy::None;
+    let ok_diags = validate_recipe(&surviving_encrypted, &ctx);
+    assert!(
+        ok_diags
+            .iter()
+            .all(|diag| diag.code != "pack.disguiseNoPassword"),
+        "encrypted surviving compress should satisfy disguise check: {ok_diags:?}"
+    );
+}
+
+#[test]
+fn bridge_pack_jobs_async_remask_skips_first_prompt_slot() {
+    let tmp = TempDir::new("bridge-remask-slot");
+    let data = tmp.join("data");
+    let dest = tmp.join("out");
+    fs::create_dir_all(&dest).unwrap();
+    let src = tmp.join("source.zip");
+    fs::write(&src, stored_zip("a.txt", b"hello-remask", "")).unwrap();
+    let bridge = AppBridge::new(&data);
+    let saved = bridge
+        .dispatch(
+            "save_recipe",
+            vec![serde_json::json!({
+                "schema_version": 1,
+                "id": "remask-two",
+                "name": "ReMask Two",
+                "builtin": false,
+                "pinned_slot": null,
+                "bundle_mode": "single_bundle",
+                "conflict_policy": "auto_suffix",
+                "password_policy": {"type": "none"},
+                "verify_before_promote": true,
+                "auto_copy_share_card": false,
+                "stages": [
+                    {
+                        "type": "compress",
+                        "enabled": true,
+                        "format": "zip",
+                        "level": "store",
+                        "encrypt_headers": false,
+                        "exclude_globs": [],
+                        "strip_metadata": false,
+                        "rar_recovery_pct": null,
+                        "password_policy": {"type": "prompt_each_time"}
+                    },
+                    {
+                        "type": "compress",
+                        "enabled": true,
+                        "format": "zip",
+                        "level": "store",
+                        "encrypt_headers": false,
+                        "exclude_globs": [],
+                        "strip_metadata": false,
+                        "rar_recovery_pct": null,
+                        "password_policy": {"type": "prompt_each_time"}
+                    },
+                    {
+                        "type": "rename",
+                        "enabled": true,
+                        "pattern": {"pattern": "keep_stem"},
+                        "suffix": null
+                    }
+                ]
+            })],
+        )
+        .unwrap();
+    assert_eq!(saved["ok"], Value::Bool(true));
+    bridge
+        .dispatch(
+            "add_pack_sources",
+            vec![Value::Array(vec![Value::String(
+                src.to_string_lossy().into_owned(),
+            )])],
+        )
+        .unwrap();
+    bridge
+        .dispatch("set_pack_re_mask", vec![Value::Bool(true)])
+        .unwrap();
+    let started = bridge
+        .dispatch(
+            "pack_jobs_async",
+            vec![
+                Value::String("remask-two".into()),
+                Value::String(dest.to_string_lossy().into_owned()),
+                Value::String("clip".into()),
+                Value::Null,
+                serde_json::json!([null, "outer-bridge-secret"]),
+            ],
+        )
+        .unwrap();
+    assert_eq!(started["status"], "started", "{started:?}");
+    let start = std::time::Instant::now();
+    while bridge.get_bootstrap_state(false)["packBusy"] == Value::Bool(true) {
+        if start.elapsed().as_secs() > 20 {
+            panic!("pack did not finish");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let archive = dest.join("clip.zip");
+    assert!(
+        archive.is_file(),
+        "re-mask bridge pack did not write archive"
+    );
+    let mut zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
+    let mut member = zip
+        .by_index_decrypt(0, b"outer-bridge-secret")
+        .expect("outer archive must open with layer 2 password");
+    let mut buf = Vec::new();
+    member.read_to_end(&mut buf).unwrap();
+    assert_eq!(buf, fs::read(&src).unwrap());
+}
+
+#[test]
+fn bridge_shared_inherited_generated_secret_stored_and_extracted_once() {
+    use crate::recipes::{generated_layer_secrets, PasswordPolicy};
+    let tmp = TempDir::new("bridge-shared-gen");
+    let data = tmp.join("data");
+    let dest = tmp.join("out");
+    fs::create_dir_all(&dest).unwrap();
+    let src = tmp.join("note.txt");
+    fs::write(&src, b"shared-secret-payload").unwrap();
+    let bridge = AppBridge::new(&data);
+    let saved = bridge
+        .dispatch(
+            "save_recipe",
+            vec![serde_json::json!({
+                "schema_version": 1,
+                "id": "shared-gen-bridge",
+                "name": "Shared Inherit",
+                "builtin": false,
+                "pinned_slot": null,
+                "bundle_mode": "single_bundle",
+                "conflict_policy": "auto_suffix",
+                "password_policy": {"type": "generate_and_save", "length": 14},
+                "verify_before_promote": true,
+                "auto_copy_share_card": true,
+                "stages": [
+                    {
+                        "type": "compress",
+                        "enabled": true,
+                        "format": "zip",
+                        "level": "store",
+                        "encrypt_headers": false,
+                        "exclude_globs": [],
+                        "strip_metadata": false,
+                        "rar_recovery_pct": null,
+                        "password_policy": null
+                    },
+                    {
+                        "type": "compress",
+                        "enabled": true,
+                        "format": "zip",
+                        "level": "store",
+                        "encrypt_headers": false,
+                        "exclude_globs": [],
+                        "strip_metadata": false,
+                        "rar_recovery_pct": null,
+                        "password_policy": null
+                    }
+                ]
+            })],
+        )
+        .unwrap();
+    assert_eq!(saved["ok"], Value::Bool(true));
+    bridge
+        .dispatch(
+            "add_pack_sources",
+            vec![Value::Array(vec![Value::String(
+                src.to_string_lossy().into_owned(),
+            )])],
+        )
+        .unwrap();
+    let started = bridge
+        .dispatch(
+            "pack_jobs_async",
+            vec![
+                Value::String("shared-gen-bridge".into()),
+                Value::String(dest.to_string_lossy().into_owned()),
+                Value::String("clip".into()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(started["status"], "started", "{started:?}");
+    let start = std::time::Instant::now();
+    while bridge.get_bootstrap_state(false)["packBusy"] == Value::Bool(true) {
+        if start.elapsed().as_secs() > 20 {
+            panic!("pack did not finish");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let vault = PasswordVault::open(&data.join("vault.json"));
+    assert_eq!(vault.entries.len(), 1, "{:?}", vault.entries);
+    assert_eq!(vault.entries[0].label, "Shared Inherit");
+    let st = bridge.get_bootstrap_state(false);
+    let card = st["packShare"]["text"]
+        .as_str()
+        .expect("expected share card");
+    let extracted = extract_passwords_from_text(card);
+    assert_eq!(extracted, vec![vault.entries[0].secret.clone()], "{card}");
+    assert_eq!(
+        card.lines()
+            .filter(|line| line.contains(&vault.entries[0].secret))
+            .count(),
+        1,
+        "{card}"
+    );
+    let mut distinct = recipe_stages(
+        "two-distinct-gen",
+        vec![
+            zip_store(Some(PasswordPolicy::GenerateAndSave { length: 12 })),
+            zip_store(Some(PasswordPolicy::GenerateAndSave { length: 12 })),
+        ],
+    );
+    distinct.password_policy = PasswordPolicy::None;
+    let secrets = generated_layer_secrets(
+        &distinct,
+        &[Some("alpha-secret".into()), Some("beta-secret".into())],
+    );
+    assert_eq!(
+        secrets,
+        vec![
+            (0, "alpha-secret".to_string()),
+            (1, "beta-secret".to_string())
+        ]
+    );
+}
+
+#[test]
+fn custom_rename_autosuffix_suffixes_own_stem_on_collision() {
+    use crate::pack_verify::StartMode;
+    use crate::recipes::*;
+    let tmp = TempDir::new("custom-autosuffix");
+    let src = tmp.join("note.txt");
+    fs::write(&src, b"holiday-data").unwrap();
+    let dest = tmp.join("dest");
+    fs::create_dir(&dest).unwrap();
+
+    fs::write(dest.join("holiday.zip"), b"existing").unwrap();
+    let mut custom = recipe_stages(
+        "holiday-suffix",
+        vec![
+            store_stage(PackFormat::Zip),
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::Custom {
+                    name: "holiday".into(),
+                },
+                suffix: None,
+            },
+        ],
+    );
+    custom.conflict_policy = ConflictPolicy::AutoSuffix;
+    let outcome = run_execute(
+        &tmp,
+        &custom,
+        std::slice::from_ref(&src),
+        &dest,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .expect("custom rename AutoSuffix must not fail on collision");
+    assert_eq!(outcome.created, vec![dest.join("holiday (2).zip")]);
+    assert_eq!(fs::read(dest.join("holiday.zip")).unwrap(), b"existing");
+
+    fs::write(dest.join("clip.zip"), b"existing-clip").unwrap();
+    let mut plain = recipe_stages("clip-suffix", vec![store_stage(PackFormat::Zip)]);
+    plain.conflict_policy = ConflictPolicy::AutoSuffix;
+    let plain_out = run_execute(
+        &tmp,
+        &plain,
+        std::slice::from_ref(&src),
+        &dest,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .expect("base stem AutoSuffix must still suffix clip.zip");
+    assert_eq!(plain_out.created, vec![dest.join("clip (2).zip")]);
+    assert_eq!(fs::read(dest.join("clip.zip")).unwrap(), b"existing-clip");
+}
+
+#[test]
+fn validate_recipe_remask_ignores_skipped_vault_policy() {
+    use crate::pack_verify::{validate_recipe, StartMode, ValidateCtx};
+    use crate::recipes::*;
+    let settings = EngineSettings::default();
+    let ctx = ValidateCtx {
+        start_mode: StartMode::ReMaskOnly,
+        payload_format: Some(PackFormat::Zip),
+        ..ValidateCtx::bare(&settings)
+    };
+    let rename = RecipeStage::Rename {
+        enabled: true,
+        pattern: RenamePattern::KeepStem,
+        suffix: Some("jpg".into()),
+    };
+
+    let mut inherited_skipped = recipe_stages(
+        "remask-vault-inherit",
+        vec![
+            zip_store(None),
+            zip_store(Some(PasswordPolicy::None)),
+            rename.clone(),
+        ],
+    );
+    inherited_skipped.password_policy = PasswordPolicy::VaultEntry {
+        id: "missing-entry".into(),
+    };
+    let diags = validate_recipe(&inherited_skipped, &ctx);
+    assert!(
+        diags.iter().all(|d| !d.code.starts_with("pack.vault")),
+        "skipped inherited vault entry must not emit pack.vault*: {diags:?}"
+    );
+    assert!(
+        diags.iter().any(|d| d.code == "pack.disguiseNoPassword"),
+        "disguise warning must still appear: {diags:?}"
+    );
+
+    let mut explicit_skipped = recipe_stages(
+        "remask-vault-explicit",
+        vec![
+            zip_store(Some(PasswordPolicy::VaultEntry {
+                id: "missing-entry".into(),
+            })),
+            zip_store(Some(PasswordPolicy::None)),
+            rename.clone(),
+        ],
+    );
+    explicit_skipped.password_policy = PasswordPolicy::None;
+    let explicit_diags = validate_recipe(&explicit_skipped, &ctx);
+    assert!(
+        explicit_diags
+            .iter()
+            .all(|d| !d.code.starts_with("pack.vault")),
+        "skipped explicit vault entry must not emit pack.vault*: {explicit_diags:?}"
+    );
+    assert!(
+        explicit_diags
+            .iter()
+            .any(|d| d.code == "pack.disguiseNoPassword"),
+        "disguise warning must still appear: {explicit_diags:?}"
+    );
+
+    let mut surviving_inherit = recipe_stages(
+        "remask-vault-surviving",
+        vec![zip_store(None), zip_store(None), rename],
+    );
+    surviving_inherit.password_policy = PasswordPolicy::VaultEntry {
+        id: "missing-entry".into(),
+    };
+    let surviving_diags = validate_recipe(&surviving_inherit, &ctx);
+    assert!(
+        surviving_diags
+            .iter()
+            .any(|d| d.code == "pack.vaultMissing"),
+        "surviving inheriting compress must still check vault: {surviving_diags:?}"
+    );
+}
+
+#[test]
+fn remask_split_before_outer_password_verifies_unencrypted_split() {
+    use crate::pack_verify::StartMode;
+    use crate::recipes::*;
+    use std::io::Read;
+    let tmp = TempDir::new("remask-split-outer-pw");
+    let src = tmp.join("source.zip");
+    fs::write(&src, stored_zip("a.txt", &vec![b'x'; 256 * 1024], "")).unwrap();
+    let dest = tmp.join("dest");
+    fs::create_dir(&dest).unwrap();
+
+    let mut recipe = recipe_stages(
+        "remask-split-outer",
+        vec![
+            zip_store(Some(PasswordPolicy::None)),
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawPartCount { count: 2 },
+            },
+            zip_store(None),
+        ],
+    );
+    recipe.password_policy = PasswordPolicy::PromptEachTime;
+    let outcome = run_execute(
+        &tmp,
+        &recipe,
+        std::slice::from_ref(&src),
+        &dest,
+        "clip",
+        Some("outer-secret".to_string()),
+        StartMode::ReMaskOnly,
+        Some(PackFormat::Zip),
+        None,
+    )
+    .expect("re-mask split before outer inheriting compress must succeed");
+    assert_eq!(outcome.created.len(), 1);
+    let mut outer = zip::ZipArchive::new(fs::File::open(&outcome.created[0]).unwrap()).unwrap();
+    assert_eq!(outer.len(), 2);
+    let mut part0 = outer
+        .by_index_decrypt(0, b"outer-secret")
+        .expect("outer archive must be encrypted with outer-secret");
+    let mut buf = Vec::new();
+    part0.read_to_end(&mut buf).unwrap();
+    assert!(!buf.is_empty());
+}
+
+#[test]
+fn custom_rename_autosuffix_keeps_trailing_part_index_groupable() {
+    use crate::grouper::split_trailing_number;
+    use crate::pack_verify::StartMode;
+    use crate::recipes::*;
+    let tmp = TempDir::new("custom-autosuffix-parts");
+    let src = tmp.join("note.txt");
+    fs::write(&src, vec![b'h'; 256 * 1024]).unwrap();
+    let dest = tmp.join("dest");
+    fs::create_dir(&dest).unwrap();
+
+    for idx in 1..=3 {
+        fs::write(dest.join(format!("holiday_{idx:02}.zip")), b"existing").unwrap();
+    }
+    let mut recipe = recipe_stages(
+        "holiday-parts-suffix",
+        vec![
+            store_stage(PackFormat::Zip),
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawPartCount { count: 3 },
+            },
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::Custom {
+                    name: "holiday".into(),
+                },
+                suffix: None,
+            },
+        ],
+    );
+    recipe.conflict_policy = ConflictPolicy::AutoSuffix;
+    let outcome = run_execute(
+        &tmp,
+        &recipe,
+        std::slice::from_ref(&src),
+        &dest,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .expect("custom rename multi-part AutoSuffix must succeed");
+    let names: Vec<String> = outcome
+        .created
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "holiday (2)_01.zip",
+            "holiday (2)_02.zip",
+            "holiday (2)_03.zip",
+        ]
+    );
+    let parsed: Vec<(String, u64, String)> = names
+        .iter()
+        .map(|name| {
+            split_trailing_number(&name.to_ascii_lowercase())
+                .expect("promoted part must parse with split_trailing_number")
+        })
+        .collect();
+    assert_eq!(parsed[0], ("holiday (2)_".into(), 1, ".zip".into()));
+    assert_eq!(parsed[1], ("holiday (2)_".into(), 2, ".zip".into()));
+    assert_eq!(parsed[2], ("holiday (2)_".into(), 3, ".zip".into()));
+}
+
+#[test]
+fn delete_recipe_keeps_recipe_and_default_when_settings_unwritable() {
+    let tmp = TempDir::new("delete-recipe-unwritable-settings");
+    let data = tmp.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let bridge = AppBridge::new(&data);
+    let saved = bridge
+        .dispatch(
+            "save_recipe",
+            vec![serde_json::json!({
+                "schema_version": 1,
+                "id": "custom-default-lock",
+                "name": "Custom Default Lock",
+                "builtin": false,
+                "pinned_slot": null,
+                "bundle_mode": "single_bundle",
+                "conflict_policy": "auto_suffix",
+                "password_policy": { "type": "none" },
+                "verify_before_promote": true,
+                "auto_copy_share_card": false,
+                "stages": [{
+                    "type": "compress",
+                    "enabled": true,
+                    "format": "zip",
+                    "level": "store",
+                    "encrypt_headers": false,
+                    "exclude_globs": [],
+                    "strip_metadata": false,
+                    "rar_recovery_pct": null,
+                    "password_policy": null
+                }]
+            })],
+        )
+        .unwrap();
+    assert_eq!(saved["ok"], Value::Bool(true));
+    let updated = bridge
+        .dispatch(
+            "update_settings",
+            vec![serde_json::json!({ "default_recipe_id": "custom-default-lock" })],
+        )
+        .unwrap();
+    assert_eq!(updated["ok"], Value::Bool(true));
+
+    let settings_path = data.join("settings.json");
+    fs::remove_file(&settings_path).unwrap();
+    fs::create_dir(&settings_path).unwrap();
+
+    let deleted = bridge
+        .dispatch(
+            "delete_recipe",
+            vec![Value::String("custom-default-lock".into())],
+        )
+        .unwrap();
+    assert_eq!(deleted["ok"], Value::Bool(false));
+    assert_eq!(
+        deleted["state"]["settings"]["default_recipe_id"],
+        "custom-default-lock"
+    );
+    assert!(
+        deleted["state"]["recipes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "custom-default-lock"),
+        "recipe must remain in state when settings write fails"
+    );
+    let on_disk = crate::recipes::RecipeStore::open(&data.join("recipes.json"));
+    assert!(
+        on_disk.get("custom-default-lock").is_some(),
+        "recipe must remain on disk when settings write fails"
+    );
+
+    fs::remove_dir(&settings_path).unwrap();
+    let recipes_path = data.join("recipes.json");
+    fs::remove_file(&recipes_path).unwrap();
+    fs::create_dir(&recipes_path).unwrap();
+
+    let undo_ok = bridge
+        .dispatch(
+            "delete_recipe",
+            vec![Value::String("custom-default-lock".into())],
+        )
+        .unwrap();
+    assert_eq!(undo_ok["ok"], Value::Bool(false));
+    assert_eq!(
+        undo_ok["state"]["settings"]["default_recipe_id"],
+        "custom-default-lock"
+    );
+    assert_eq!(
+        bridge.get_bootstrap_state(false)["settings"]["default_recipe_id"],
+        "custom-default-lock"
+    );
+    assert!(
+        undo_ok["state"]["recipes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "custom-default-lock"),
+        "recipe must remain in state when recipe removal fails"
+    );
+    let restored: EngineSettings =
+        serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(restored.default_recipe_id, "custom-default-lock");
+
+    let recipes_lock =
+        crate::win32::CrossProcessLock::acquire(&crate::win32::sibling_lock_path(&recipes_path))
+            .unwrap();
+    let settings_for_thread = settings_path.clone();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_for_thread = std::sync::Arc::clone(&done);
+    let saboteur = std::thread::spawn(move || {
+        let _recipes_lock = recipes_lock;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !done_for_thread.load(std::sync::atomic::Ordering::Acquire)
+            && std::time::Instant::now() < deadline
+        {
+            let switched = fs::read_to_string(&settings_for_thread)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<EngineSettings>(&raw).ok())
+                .is_some_and(|s| s.default_recipe_id == "standard-zip");
+            if switched {
+                let _settings_lock = crate::win32::CrossProcessLock::acquire(
+                    &crate::win32::sibling_lock_path(&settings_for_thread),
+                )
+                .unwrap();
+                fs::remove_file(&settings_for_thread).unwrap();
+                fs::create_dir(&settings_for_thread).unwrap();
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
+    });
+
+    let undo_failed = bridge
+        .dispatch(
+            "delete_recipe",
+            vec![Value::String("custom-default-lock".into())],
+        )
+        .unwrap();
+    done.store(true, std::sync::atomic::Ordering::Release);
+    assert!(
+        saboteur.join().unwrap(),
+        "settings.json must switch to standard-zip before recipes.json write proceeds"
+    );
+    assert_eq!(undo_failed["ok"], Value::Bool(false));
+    assert_eq!(
+        undo_failed["state"]["settings"]["default_recipe_id"],
+        "standard-zip"
+    );
+    assert_eq!(
+        bridge.get_bootstrap_state(false)["settings"]["default_recipe_id"],
+        "standard-zip"
+    );
+    assert!(
+        undo_failed["state"]["recipes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "custom-default-lock"),
+        "recipe must remain in state when recipe removal and undo write both fail"
+    );
+}
+
+#[test]
+fn validate_recipe_remask_skips_first_compress_checks() {
+    use crate::pack_verify::{validate_recipe, StartMode, ValidateCtx};
+    use crate::recipes::*;
+    let settings = EngineSettings::default();
+    let ctx = ValidateCtx {
+        start_mode: StartMode::ReMaskOnly,
+        payload_format: Some(PackFormat::Zip),
+        ..ValidateCtx::bare(&settings)
+    };
+    let rename = RecipeStage::Rename {
+        enabled: true,
+        pattern: RenamePattern::KeepStem,
+        suffix: Some("jpg".into()),
+    };
+    let mut skipped_7z = recipe_stages(
+        "remask-skip-7z",
+        vec![
+            RecipeStage::Compress {
+                enabled: true,
+                format: PackFormat::SevenZ,
+                level: CompressionLevel::Normal,
+                encrypt_headers: true,
+                exclude_globs: Vec::new(),
+                strip_metadata: false,
+                rar_recovery_pct: None,
+                password_policy: Some(PasswordPolicy::None),
+            },
+            rename.clone(),
+        ],
+    );
+    skipped_7z.password_policy = PasswordPolicy::None;
+    let diags = validate_recipe(&skipped_7z, &ctx);
+    assert!(
+        diags
+            .iter()
+            .all(|d| !matches!(d.code, "pack.headersNeedPassword" | "pack.missing7z")),
+        "re-mask must skip headers/7z checks on skipped first compress: {diags:?}"
+    );
+
+    let mut skipped_rar = recipe_stages(
+        "remask-skip-rar",
+        vec![
+            RecipeStage::Compress {
+                enabled: true,
+                format: PackFormat::Rar,
+                level: CompressionLevel::Normal,
+                encrypt_headers: true,
+                exclude_globs: Vec::new(),
+                strip_metadata: false,
+                rar_recovery_pct: None,
+                password_policy: Some(PasswordPolicy::None),
+            },
+            rename.clone(),
+        ],
+    );
+    skipped_rar.password_policy = PasswordPolicy::None;
+    let rar_diags = validate_recipe(&skipped_rar, &ctx);
+    assert!(
+        rar_diags
+            .iter()
+            .all(|d| !matches!(d.code, "pack.headersNeedPassword" | "pack.missingRar")),
+        "re-mask must skip rar/headers checks on skipped first compress: {rar_diags:?}"
+    );
+
+    let mut surviving_7z = recipe_stages(
+        "remask-surviving-7z",
+        vec![
+            zip_store(Some(PasswordPolicy::None)),
+            RecipeStage::Compress {
+                enabled: true,
+                format: PackFormat::SevenZ,
+                level: CompressionLevel::Store,
+                encrypt_headers: true,
+                exclude_globs: Vec::new(),
+                strip_metadata: false,
+                rar_recovery_pct: None,
+                password_policy: Some(PasswordPolicy::None),
+            },
+            rename,
+        ],
+    );
+    surviving_7z.password_policy = PasswordPolicy::None;
+    let surviving_diags = validate_recipe(&surviving_7z, &ctx);
+    assert!(
+        surviving_diags
+            .iter()
+            .any(|d| d.code == "pack.headersNeedPassword"),
+        "surviving 7z compress with encrypt_headers and no password must error: {surviving_diags:?}"
+    );
+}
+
+#[test]
+fn preview_plan_matches_promotion_names_counts_and_remask() {
+    use crate::pack_verify::{preview_plan, StartMode, ValidateCtx};
+    use crate::recipes::*;
+    let settings = EngineSettings::default();
+    let ctx = ValidateCtx::bare(&settings);
+
+    let two_part = recipe_stages(
+        "two-part-zip",
+        vec![
+            store_stage(PackFormat::Zip),
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawPartCount { count: 2 },
+            },
+        ],
+    );
+    let two_part_preview = preview_plan(&two_part, &ctx, &[], Path::new(""), "clip");
+    let two_part_names: Vec<&str> = two_part_preview
+        .names
+        .iter()
+        .map(|n| n.name.as_str())
+        .collect();
+    assert_eq!(two_part_preview.output_count, 2);
+    assert_eq!(two_part_names, vec!["clip.part_0000", "clip.part_0001"]);
+
+    let jpeg_carrier = recipe_stages(
+        "jpeg-carrier",
+        vec![
+            store_stage(PackFormat::Zip),
+            RecipeStage::CarrierPrepend {
+                enabled: true,
+                carrier_path: "cover.jpg".into(),
+            },
+        ],
+    );
+    let carrier_preview = preview_plan(&jpeg_carrier, &ctx, &[], Path::new(""), "clip");
+    let carrier_names: Vec<&str> = carrier_preview
+        .names
+        .iter()
+        .map(|n| n.name.as_str())
+        .collect();
+    assert_eq!(carrier_preview.output_count, 1);
+    assert_eq!(carrier_names, vec!["clip.bin"]);
+
+    let nested = builtin_presets()
+        .into_iter()
+        .find(|r| r.id == "nested-split-wrap")
+        .unwrap();
+    let nested_preview = preview_plan(&nested, &ctx, &[], Path::new(""), "clip");
+    let nested_names: Vec<&str> = nested_preview
+        .names
+        .iter()
+        .map(|n| n.name.as_str())
+        .collect();
+    assert_eq!(nested_preview.output_count, 1);
+    assert_eq!(nested_preview.layer_count, 2);
+    assert_eq!(nested_names, vec!["clip.jpg"]);
+
+    let remask_ctx = ValidateCtx {
+        start_mode: StartMode::ReMaskOnly,
+        payload_format: Some(PackFormat::Zip),
+        ..ValidateCtx::bare(&settings)
+    };
+    let remask_nested = preview_plan(&nested, &remask_ctx, &[], Path::new(""), "clip");
+    assert_eq!(remask_nested.output_count, 1);
+    assert_eq!(remask_nested.layer_count, 1);
+    assert_eq!(
+        remask_nested
+            .names
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["clip.jpg"]
+    );
+
+    let compress_only = recipe_stages("compress-only", vec![store_stage(PackFormat::Zip)]);
+    let remask_only_compress =
+        preview_plan(&compress_only, &remask_ctx, &[], Path::new(""), "clip");
+    assert_eq!(remask_only_compress.layer_count, 0);
+
+    let tmp = TempDir::new("preview_empty_raw_split");
+    let empty_file = tmp.join("empty.txt");
+    fs::write(&empty_file, b"").unwrap();
+    let empty_split = recipe_stages(
+        "empty-raw-split",
+        vec![
+            store_stage(PackFormat::Zip),
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawBytes { bytes: 65_536 },
+            },
+        ],
+    );
+    let empty_preview = preview_plan(
+        &empty_split,
+        &ctx,
+        std::slice::from_ref(&empty_file),
+        Path::new(""),
+        "clip",
+    );
+    assert_eq!(empty_preview.output_count, 1);
+    assert_eq!(
+        empty_preview
+            .names
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["clip.zip"]
+    );
+    let empty_out = tmp.join("out");
+    fs::create_dir_all(&empty_out).unwrap();
+    let empty_outcome = crate::packer::execute_pack(crate::packer::PackRequest {
+        recipe_id: Some(empty_split.id.as_str()),
+        recipe: &empty_split,
+        sources: std::slice::from_ref(&empty_file),
+        dest_dir: &empty_out,
+        base_stem: "clip",
+        password: None,
+        layer_passwords: vec![],
+        settings: &settings,
+        data_dir: &tmp.path,
+        vault: None,
+        start_mode: StartMode::FullPipeline,
+        payload_format: None,
+        cancel: Arc::new(AtomicBool::new(false)),
+    })
+    .unwrap();
+    let actual_names: Vec<String> = empty_outcome
+        .created
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(actual_names, vec!["clip.zip"]);
+}
+
+#[test]
+fn validate_recipe_shape_skips_disabled_rename_checks() {
+    use crate::recipes::*;
+    let disabled_custom = recipe_stages(
+        "disabled-custom-rename",
+        vec![
+            store_stage(PackFormat::Zip),
+            RecipeStage::Rename {
+                enabled: false,
+                pattern: RenamePattern::Custom { name: "".into() },
+                suffix: Some("bad/ext".into()),
+            },
+        ],
+    );
+    assert!(
+        validate_recipe_shape(&disabled_custom).is_ok(),
+        "disabled Custom rename with empty name must pass validate_recipe_shape"
+    );
+
+    let enabled_custom = recipe_stages(
+        "enabled-custom-rename",
+        vec![
+            store_stage(PackFormat::Zip),
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::Custom { name: "".into() },
+                suffix: None,
+            },
+        ],
+    );
+    assert!(
+        validate_recipe_shape(&enabled_custom).is_err(),
+        "enabled Custom rename with empty name must still fail validate_recipe_shape"
+    );
+}
+
+#[test]
+fn remask_7z_raw_split_keep_stem_uses_7z_extension_in_engine_and_preview() {
+    use crate::pack_verify::{preview_plan, StartMode, ValidateCtx};
+    use crate::recipes::*;
+    let tmp = TempDir::new("remask_7z_keep_stem");
+    let src_file = tmp.join("payload.bin");
+    fs::write(&src_file, vec![0x5Au8; 160 * 1024]).unwrap();
+    let stage_out = tmp.join("seed_7z");
+    fs::create_dir_all(&stage_out).unwrap();
+    let settings = EngineSettings::default();
+
+    let make_7z = recipe_stages("seed-7z", vec![store_stage(PackFormat::SevenZ)]);
+    let seed = crate::packer::execute_pack(crate::packer::PackRequest {
+        recipe_id: Some(make_7z.id.as_str()),
+        recipe: &make_7z,
+        sources: std::slice::from_ref(&src_file),
+        dest_dir: &stage_out,
+        base_stem: "clip",
+        password: None,
+        layer_passwords: vec![],
+        settings: &settings,
+        data_dir: &tmp.path,
+        vault: None,
+        start_mode: StartMode::FullPipeline,
+        payload_format: None,
+        cancel: Arc::new(AtomicBool::new(false)),
+    })
+    .expect("seed 7z pack must succeed");
+    let sevenz_archive = seed.created[0].clone();
+    assert_eq!(
+        sevenz_archive.extension().and_then(|e| e.to_str()),
+        Some("7z")
+    );
+
+    let recipe = recipe_stages(
+        "remask-7z-split-keep",
+        vec![
+            store_stage(PackFormat::Zip),
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawPartCount { count: 2 },
+            },
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::KeepStem,
+                suffix: None,
+            },
+        ],
+    );
+    let ctx = ValidateCtx {
+        start_mode: StartMode::ReMaskOnly,
+        payload_format: Some(PackFormat::SevenZ),
+        ..ValidateCtx::bare(&settings)
+    };
+    let preview = preview_plan(
+        &recipe,
+        &ctx,
+        std::slice::from_ref(&sevenz_archive),
+        Path::new(""),
+        "clip",
+    );
+    let preview_names: Vec<&str> = preview.names.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(preview_names, vec!["part_0000.7z", "part_0001.7z"]);
+
+    let dest = tmp.join("out");
+    fs::create_dir_all(&dest).unwrap();
+    let outcome = crate::packer::execute_pack(crate::packer::PackRequest {
+        recipe_id: Some(recipe.id.as_str()),
+        recipe: &recipe,
+        sources: std::slice::from_ref(&sevenz_archive),
+        dest_dir: &dest,
+        base_stem: "clip",
+        password: None,
+        layer_passwords: vec![],
+        settings: &settings,
+        data_dir: &tmp.path,
+        vault: None,
+        start_mode: StartMode::ReMaskOnly,
+        payload_format: Some(PackFormat::SevenZ),
+        cancel: Arc::new(AtomicBool::new(false)),
+    })
+    .expect("remask 7z split + KeepStem must succeed");
+    let promoted: Vec<String> = outcome
+        .created
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(promoted, vec!["part_0000.7z", "part_0001.7z"]);
+}
+
+#[test]
+fn bridge_pack_jobs_async_uses_explicit_snapshot_sources_and_remask() {
+    let tmp = TempDir::new("bridge_pack_snapshot");
+    let data = tmp.join("data");
+    let dest1 = tmp.join("out1");
+    let dest2 = tmp.join("out2");
+    fs::create_dir_all(&dest1).unwrap();
+    fs::create_dir_all(&dest2).unwrap();
+    let src_a = tmp.join("alpha.txt");
+    let src_b = tmp.join("beta.txt");
+    fs::write(&src_a, b"alpha-only").unwrap();
+    fs::write(&src_b, b"beta-should-not-pack").unwrap();
+
+    let bridge = AppBridge::new(&data);
+    let wait_pack = |b: &AppBridge| {
+        let start = std::time::Instant::now();
+        while b.get_bootstrap_state(false)["packBusy"] == Value::Bool(true) {
+            if start.elapsed().as_secs() > 20 {
+                panic!("pack did not finish");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+
+    bridge
+        .dispatch(
+            "add_pack_sources",
+            vec![Value::Array(vec![Value::String(
+                src_a.to_string_lossy().into_owned(),
+            )])],
+        )
+        .unwrap();
+    bridge
+        .dispatch(
+            "add_pack_sources",
+            vec![Value::Array(vec![Value::String(
+                src_b.to_string_lossy().into_owned(),
+            )])],
+        )
+        .unwrap();
+    bridge
+        .dispatch("set_pack_re_mask", vec![Value::Bool(true)])
+        .unwrap();
+
+    let zip_recipe = serde_json::json!({
+        "schema_version": 1,
+        "id": "snap-zip",
+        "name": "Snap Zip",
+        "builtin": false,
+        "pinned_slot": null,
+        "bundle_mode": "single_bundle",
+        "conflict_policy": "auto_suffix",
+        "password_policy": {"type": "none"},
+        "verify_before_promote": true,
+        "auto_copy_share_card": false,
+        "stages": [{
+            "type": "compress",
+            "enabled": true,
+            "format": "zip",
+            "level": "store",
+            "encrypt_headers": false,
+            "exclude_globs": [],
+            "strip_metadata": false,
+            "rar_recovery_pct": null
+        }]
+    });
+    let res = bridge
+        .dispatch(
+            "pack_jobs_async",
+            vec![
+                zip_recipe,
+                Value::String(dest1.to_string_lossy().into_owned()),
+                Value::String("clip".into()),
+                Value::Null,
+                Value::Array(vec![]),
+                Value::Array(vec![Value::String(src_a.to_string_lossy().into_owned())]),
+                Value::Bool(false),
+            ],
+        )
+        .unwrap();
+    assert_eq!(res["status"], "started");
+    wait_pack(&bridge);
+
+    let archive = dest1.join("clip.zip");
+    assert!(
+        archive.is_file(),
+        "expected compressed archive at {archive:?}"
+    );
+    let mut zf = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
+    let names: Vec<String> = (0..zf.len())
+        .map(|i| {
+            zf.by_index(i)
+                .unwrap()
+                .name()
+                .map(|n| n.into_owned())
+                .unwrap_or_default()
+        })
+        .collect();
+    assert_eq!(names, vec!["alpha.txt"]);
+    let remaining: Vec<String> = bridge.get_bootstrap_state(false)["packSources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["path"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(remaining, vec![src_b.to_string_lossy().into_owned()]);
+
+    let raw_zip_bytes = fs::read(&archive).unwrap();
+    bridge
+        .dispatch("set_pack_re_mask", vec![Value::Bool(false)])
+        .unwrap();
+    let remask_recipe = serde_json::json!({
+        "schema_version": 1,
+        "id": "snap-remask",
+        "name": "Snap Remask",
+        "builtin": false,
+        "pinned_slot": null,
+        "bundle_mode": "single_bundle",
+        "conflict_policy": "auto_suffix",
+        "password_policy": {"type": "none"},
+        "verify_before_promote": true,
+        "auto_copy_share_card": false,
+        "stages": [
+            {
+                "type": "compress",
+                "enabled": true,
+                "format": "zip",
+                "level": "store",
+                "encrypt_headers": false,
+                "exclude_globs": [],
+                "strip_metadata": false,
+                "rar_recovery_pct": null
+            },
+            {
+                "type": "rename",
+                "enabled": true,
+                "pattern": {"pattern": "keep_stem"},
+                "suffix": "jpg"
+            }
+        ]
+    });
+    let res2 = bridge
+        .dispatch(
+            "pack_jobs_async",
+            vec![
+                remask_recipe,
+                Value::String(dest2.to_string_lossy().into_owned()),
+                Value::String("remasked".into()),
+                Value::Null,
+                Value::Array(vec![]),
+                Value::Array(vec![Value::String(archive.to_string_lossy().into_owned())]),
+                Value::Bool(true),
+            ],
+        )
+        .unwrap();
+    assert_eq!(res2["status"], "started");
+    wait_pack(&bridge);
+
+    let masked = dest2.join("remasked.jpg");
+    assert!(masked.is_file(), "expected remasked output at {masked:?}");
+    assert_eq!(
+        fs::read(&masked).unwrap(),
+        raw_zip_bytes,
+        "re-mask snapshot must skip compress even when live pack_re_mask is false"
+    );
+}
+
+#[test]
+fn bridge_pack_sources_and_preview_size_folder_recursively() {
+    let tmp = TempDir::new("bridge_folder_size");
+    let data = tmp.join("data");
+    let folder = tmp.join("album");
+    let nested = folder.join("sub");
+    fs::create_dir_all(&nested).unwrap();
+    let five_mib = 5 * 1024 * 1024;
+    fs::write(folder.join("a.bin"), vec![0u8; five_mib]).unwrap();
+    fs::write(nested.join("b.bin"), vec![1u8; five_mib]).unwrap();
+    let expected_bytes = (five_mib * 2) as u64;
+
+    let bridge = AppBridge::new(&data);
+    let added = bridge
+        .dispatch(
+            "add_pack_sources",
+            vec![Value::Array(vec![Value::String(
+                folder.to_string_lossy().into_owned(),
+            )])],
+        )
+        .unwrap();
+    let source = &added["state"]["packSources"][0];
+    assert_eq!(source["isDir"], Value::Bool(true));
+    assert_eq!(
+        source["bytes"].as_u64(),
+        Some(expected_bytes),
+        "packSources must report recursive tree_bytes for directories, not metadata len"
+    );
+
+    let recipe = serde_json::json!({
+        "schema_version": 1,
+        "id": "folder-split",
+        "name": "Folder Split",
+        "builtin": false,
+        "pinned_slot": null,
+        "bundle_mode": "single_bundle",
+        "conflict_policy": "auto_suffix",
+        "password_policy": {"type": "none"},
+        "verify_before_promote": true,
+        "auto_copy_share_card": false,
+        "stages": [
+            {
+                "type": "compress",
+                "enabled": true,
+                "format": "zip",
+                "level": "store",
+                "encrypt_headers": false,
+                "exclude_globs": [],
+                "strip_metadata": false,
+                "rar_recovery_pct": null
+            },
+            {
+                "type": "split",
+                "enabled": true,
+                "mode": {"mode": "raw_bytes", "bytes": 4_194_304}
+            }
+        ]
+    });
+    let preview = bridge
+        .dispatch(
+            "preview_pack",
+            vec![
+                recipe,
+                Value::String(String::new()),
+                Value::String("album".into()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(preview["totalBytes"].as_u64(), Some(expected_bytes));
+    assert_eq!(preview["outputCount"].as_u64(), Some(3));
+}
+
+#[test]
+fn bridge_pack_secret_retention_and_dismiss() {
+    use std::sync::Mutex;
+
+    struct EventRecorder {
+        events: Mutex<Vec<(String, Value)>>,
+    }
+    impl UiHost for EventRecorder {
+        fn emit(&self, event: &str, payload: Value) {
+            self.events
+                .lock()
+                .unwrap()
+                .push((event.to_string(), payload));
+        }
+        fn set_mini_orb(&self, _enabled: bool) {}
+        fn pick_files(&self, _title: &str) -> Vec<PathBuf> {
+            Vec::new()
+        }
+        fn pick_folder(&self, _title: &str) -> Option<PathBuf> {
+            None
+        }
+        fn pick_seven_zip_file(&self, _title: &str) -> Option<PathBuf> {
+            None
+        }
+    }
+
+    assert_eq!(
+        crate::bridge::merge_unsaved_secrets(
+            Some("L1: alpha\nL2: beta"),
+            &["L1: alpha".to_string(), "L1: gamma".to_string()],
+        ),
+        Some("L1: alpha\nL2: beta\nL1: gamma".to_string())
+    );
+
+    let tmp = TempDir::new("bridge_secret_retention");
+    let data = tmp.join("data");
+    let dest = tmp.join("out");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&dest).unwrap();
+    fs::create_dir_all(data.join("vault.json")).unwrap();
+    let src = tmp.join("note.txt");
+    fs::write(&src, b"payload-secret-test").unwrap();
+
+    let bridge = AppBridge::new(&data);
+    let host = Arc::new(EventRecorder {
+        events: Mutex::new(Vec::new()),
+    });
+    bridge.set_host(host.clone());
+
+    let wait_finished = |b: &AppBridge, expected: usize| -> Value {
+        let start = Instant::now();
+        loop {
+            let busy = b.get_bootstrap_state(false)["packBusy"] == Value::Bool(true);
+            let finished: Vec<Value> = host
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(name, _)| name == "pack_finished")
+                .map(|(_, payload)| payload.clone())
+                .collect();
+            if !busy && finished.len() >= expected {
+                return finished.into_iter().last().expect("pack_finished event");
+            }
+            if start.elapsed().as_secs() > 20 {
+                panic!("pack did not finish");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+
+    let gen_recipe = serde_json::json!({
+        "schema_version": 1,
+        "id": "gen-unsaved",
+        "name": "Gen Unsaved",
+        "builtin": false,
+        "pinned_slot": null,
+        "bundle_mode": "single_bundle",
+        "conflict_policy": "auto_suffix",
+        "password_policy": {"type": "generate_and_save", "length": 16},
+        "verify_before_promote": true,
+        "auto_copy_share_card": false,
+        "stages": [{
+            "type": "compress",
+            "enabled": true,
+            "format": "zip",
+            "level": "store",
+            "encrypt_headers": false,
+            "exclude_globs": [],
+            "strip_metadata": false,
+            "rar_recovery_pct": null
+        }]
+    });
+    let plain_recipe = serde_json::json!({
+        "schema_version": 1,
+        "id": "plain-next",
+        "name": "Plain Next",
+        "builtin": false,
+        "pinned_slot": null,
+        "bundle_mode": "single_bundle",
+        "conflict_policy": "auto_suffix",
+        "password_policy": {"type": "none"},
+        "verify_before_promote": true,
+        "auto_copy_share_card": false,
+        "stages": [{
+            "type": "compress",
+            "enabled": true,
+            "format": "zip",
+            "level": "store",
+            "encrypt_headers": false,
+            "exclude_globs": [],
+            "strip_metadata": false,
+            "rar_recovery_pct": null
+        }]
+    });
+    let invalid_recipe = serde_json::json!({
+        "schema_version": 1,
+        "id": "bad-next",
+        "name": "Bad Next",
+        "builtin": false,
+        "pinned_slot": null,
+        "bundle_mode": "single_bundle",
+        "conflict_policy": "auto_suffix",
+        "password_policy": {"type": "none"},
+        "verify_before_promote": true,
+        "auto_copy_share_card": false,
+        "stages": [
+            {
+                "type": "compress",
+                "enabled": true,
+                "format": "zip",
+                "level": "store",
+                "encrypt_headers": false,
+                "exclude_globs": [],
+                "strip_metadata": false,
+                "rar_recovery_pct": null
+            },
+            {"type": "strip_pk", "enabled": true},
+            {"type": "split", "enabled": true, "mode": {"mode": "raw_part_count", "count": 2}}
+        ]
+    });
+
+    let mut expected_finishes = 0usize;
+    let mut start_pack = |recipe: Value, stem: &str| {
+        expected_finishes += 1;
+        let res = bridge
+            .dispatch(
+                "pack_jobs_async",
+                vec![
+                    recipe,
+                    Value::String(dest.to_string_lossy().into_owned()),
+                    Value::String(stem.into()),
+                    Value::Null,
+                    Value::Array(vec![]),
+                    Value::Array(vec![Value::String(src.to_string_lossy().into_owned())]),
+                    Value::Bool(false),
+                ],
+            )
+            .unwrap();
+        assert_eq!(res["started"], Value::Bool(true), "{res:?}");
+        wait_finished(&bridge, expected_finishes)
+    };
+
+    let fin1 = start_pack(gen_recipe.clone(), "one");
+    assert_eq!(fin1["status"], "ok");
+    let secret1 = fin1["secret"]
+        .as_str()
+        .expect("first unsaved secret")
+        .to_string();
+    assert!(secret1.starts_with("L1: "), "{secret1}");
+    assert_eq!(
+        bridge.get_bootstrap_state(false)["packShare"]["secret"].as_str(),
+        Some(secret1.as_str())
+    );
+
+    let fin2 = start_pack(gen_recipe, "two");
+    assert_eq!(fin2["status"], "ok");
+    let secret2 = fin2["secret"]
+        .as_str()
+        .expect("merged unsaved secret")
+        .to_string();
+    let lines2: Vec<&str> = secret2.lines().collect();
+    assert_eq!(lines2.len(), 2, "{secret2}");
+    assert_eq!(lines2[0], secret1);
+    assert!(lines2[1].starts_with("L1: "), "{secret2}");
+    assert_eq!(
+        bridge.get_bootstrap_state(false)["packShare"]["secret"].as_str(),
+        Some(secret2.as_str())
+    );
+
+    let fin3 = start_pack(plain_recipe, "three");
+    assert_eq!(fin3["status"], "ok");
+    assert_eq!(fin3["secret"].as_str(), Some(secret2.as_str()));
+    let state3 = bridge.get_bootstrap_state(false);
+    let card3 = state3["packShare"]["text"].as_str().unwrap().to_string();
+    assert!(card3.contains("three.zip"), "{card3}");
+    assert_eq!(
+        state3["packShare"]["secret"].as_str(),
+        Some(secret2.as_str())
+    );
+
+    let fin4 = start_pack(invalid_recipe, "four");
+    assert_eq!(fin4["status"], "invalid_recipe");
+    let state4 = bridge.get_bootstrap_state(false);
+    assert_eq!(state4["packShare"]["text"].as_str(), Some(card3.as_str()));
+    assert_eq!(
+        state4["packShare"]["secret"].as_str(),
+        Some(secret2.as_str())
+    );
+    assert!(state4["packShare"]["vaultSaveError"].is_string());
+
+    let dismissed = bridge.dispatch("dismiss_pack_secret", vec![]).unwrap();
+    assert_eq!(dismissed["ok"], Value::Bool(true));
+    assert!(dismissed["state"]["packShare"]["secret"].is_null());
+    assert!(dismissed["state"]["packShare"]["vaultSaveError"].is_null());
+    assert_eq!(
+        dismissed["state"]["packShare"]["text"].as_str(),
+        Some(card3.as_str())
+    );
+}
+
+#[test]
+fn bridge_pack_id_monotonic_and_echoed_on_finish() {
+    use std::sync::Mutex;
+
+    struct EventRecorder {
+        events: Mutex<Vec<(String, Value)>>,
+    }
+    impl UiHost for EventRecorder {
+        fn emit(&self, event: &str, payload: Value) {
+            self.events
+                .lock()
+                .unwrap()
+                .push((event.to_string(), payload));
+        }
+        fn set_mini_orb(&self, _enabled: bool) {}
+        fn pick_files(&self, _title: &str) -> Vec<PathBuf> {
+            Vec::new()
+        }
+        fn pick_folder(&self, _title: &str) -> Option<PathBuf> {
+            None
+        }
+        fn pick_seven_zip_file(&self, _title: &str) -> Option<PathBuf> {
+            None
+        }
+    }
+
+    let tmp = TempDir::new("bridge_pack_id");
+    let data = tmp.join("data");
+    let dest = tmp.join("out");
+    fs::create_dir_all(&dest).unwrap();
+    let src = tmp.join("item.txt");
+    fs::write(&src, b"pack-id-check").unwrap();
+
+    let bridge = AppBridge::new(&data);
+    let host = Arc::new(EventRecorder {
+        events: Mutex::new(Vec::new()),
+    });
+    bridge.set_host(host.clone());
+
+    let recipe = serde_json::json!({
+        "schema_version": 1,
+        "id": "id-zip",
+        "name": "Id Zip",
+        "builtin": false,
+        "pinned_slot": null,
+        "bundle_mode": "single_bundle",
+        "conflict_policy": "auto_suffix",
+        "password_policy": {"type": "none"},
+        "verify_before_promote": true,
+        "auto_copy_share_card": false,
+        "stages": [{
+            "type": "compress",
+            "enabled": true,
+            "format": "zip",
+            "level": "store",
+            "encrypt_headers": false,
+            "exclude_globs": [],
+            "strip_metadata": false,
+            "rar_recovery_pct": null
+        }]
+    });
+
+    let rejected = bridge
+        .dispatch(
+            "pack_jobs_async",
+            vec![
+                recipe.clone(),
+                Value::String(dest.to_string_lossy().into_owned()),
+                Value::String("empty".into()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(rejected["started"], Value::Bool(false));
+    assert!(rejected.get("packId").is_none(), "{rejected:?}");
+
+    let wait_pack = |b: &AppBridge, expected: usize| {
+        let start = Instant::now();
+        loop {
+            let busy = b.get_bootstrap_state(false)["packBusy"] == Value::Bool(true);
+            let count = host
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(name, _)| name == "pack_finished")
+                .count();
+            if !busy && count >= expected {
+                return;
+            }
+            if start.elapsed().as_secs() > 20 {
+                panic!("pack did not finish");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+
+    let start1 = bridge
+        .dispatch(
+            "pack_jobs_async",
+            vec![
+                recipe.clone(),
+                Value::String(dest.to_string_lossy().into_owned()),
+                Value::String("first".into()),
+                Value::Null,
+                Value::Array(vec![]),
+                Value::Array(vec![Value::String(src.to_string_lossy().into_owned())]),
+                Value::Bool(false),
+            ],
+        )
+        .unwrap();
+    assert_eq!(start1["started"], Value::Bool(true));
+    let id1 = start1["packId"].as_u64().expect("first packId");
+    wait_pack(&bridge, 1);
+
+    let start2 = bridge
+        .dispatch(
+            "pack_jobs_async",
+            vec![
+                recipe,
+                Value::String(dest.to_string_lossy().into_owned()),
+                Value::String("second".into()),
+                Value::Null,
+                Value::Array(vec![]),
+                Value::Array(vec![Value::String(src.to_string_lossy().into_owned())]),
+                Value::Bool(false),
+            ],
+        )
+        .unwrap();
+    assert_eq!(start2["started"], Value::Bool(true));
+    let id2 = start2["packId"].as_u64().expect("second packId");
+    assert!(id2 > id1, "packId must be monotonic: {id1} -> {id2}");
+    wait_pack(&bridge, 2);
+
+    let finished_ids: Vec<u64> = host
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(name, _)| name == "pack_finished")
+        .filter_map(|(_, payload)| payload["packId"].as_u64())
+        .collect();
+    assert_eq!(finished_ids, vec![id1, id2]);
+}
+
+#[test]
+fn bridge_preview_disguised_7z_reports_payload_format_and_names() {
+    use crate::pack_verify::StartMode;
+    use crate::recipes::*;
+
+    let tmp = TempDir::new("bridge_disguised_7z_preview");
+    let data = tmp.join("data");
+    let seed_dir = tmp.join("seed");
+    fs::create_dir_all(&seed_dir).unwrap();
+    let payload_file = tmp.join("raw.bin");
+    fs::write(&payload_file, vec![0x42u8; 4096]).unwrap();
+
+    let seed_recipe = Recipe {
+        schema_version: 1,
+        id: "seed-7z".into(),
+        name: "Seed 7z".into(),
+        builtin: false,
+        pinned_slot: None,
+        bundle_mode: BundleMode::SingleBundle,
+        conflict_policy: ConflictPolicy::AutoSuffix,
+        password_policy: PasswordPolicy::None,
+        verify_before_promote: true,
+        auto_copy_share_card: false,
+        stages: vec![RecipeStage::Compress {
+            enabled: true,
+            format: PackFormat::SevenZ,
+            level: CompressionLevel::Store,
+            encrypt_headers: false,
+            exclude_globs: vec![],
+            strip_metadata: false,
+            rar_recovery_pct: None,
+            password_policy: None,
+        }],
+    };
+    let settings = EngineSettings::default();
+    let seed = crate::packer::execute_pack(crate::packer::PackRequest {
+        recipe_id: Some("seed-7z"),
+        recipe: &seed_recipe,
+        sources: std::slice::from_ref(&payload_file),
+        dest_dir: &seed_dir,
+        base_stem: "clip",
+        password: None,
+        layer_passwords: vec![],
+        settings: &settings,
+        data_dir: &tmp.path,
+        vault: None,
+        start_mode: StartMode::FullPipeline,
+        payload_format: None,
+        cancel: Arc::new(AtomicBool::new(false)),
+    })
+    .expect("seed 7z pack must succeed");
+    let disguised = tmp.join("clip.jpg");
+    fs::rename(&seed.created[0], &disguised).unwrap();
+
+    let bridge = AppBridge::new(&data);
+    bridge
+        .dispatch(
+            "add_pack_sources",
+            vec![Value::Array(vec![Value::String(
+                disguised.to_string_lossy().into_owned(),
+            )])],
+        )
+        .unwrap();
+    bridge
+        .dispatch("set_pack_re_mask", vec![Value::Bool(true)])
+        .unwrap();
+
+    let recipe = serde_json::json!({
+        "schema_version": 1,
+        "id": "remask-7z-jpg",
+        "name": "Remask 7z",
+        "builtin": false,
+        "pinned_slot": null,
+        "bundle_mode": "single_bundle",
+        "conflict_policy": "auto_suffix",
+        "password_policy": {"type": "none"},
+        "verify_before_promote": true,
+        "auto_copy_share_card": false,
+        "stages": [
+            {
+                "type": "compress",
+                "enabled": true,
+                "format": "zip",
+                "level": "store",
+                "encrypt_headers": false,
+                "exclude_globs": [],
+                "strip_metadata": false,
+                "rar_recovery_pct": null
+            },
+            {
+                "type": "split",
+                "enabled": true,
+                "mode": {"mode": "raw_part_count", "count": 2}
+            },
+            {
+                "type": "rename",
+                "enabled": true,
+                "pattern": {"pattern": "keep_stem"},
+                "suffix": null
+            }
+        ]
+    });
+
+    let preview = bridge
+        .dispatch(
+            "preview_pack",
+            vec![
+                recipe.clone(),
+                Value::String(String::new()),
+                Value::String("clip".into()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(preview["payloadFormat"], Value::String("7z".into()));
+    let names: Vec<&str> = preview["names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["part_0000.7z", "part_0001.7z"]);
+
+    bridge
+        .dispatch("set_pack_re_mask", vec![Value::Bool(false)])
+        .unwrap();
+    let full_preview = bridge
+        .dispatch(
+            "preview_pack",
+            vec![
+                recipe,
+                Value::String(String::new()),
+                Value::String("clip".into()),
+            ],
+        )
+        .unwrap();
+    assert!(full_preview["payloadFormat"].is_null());
+}
+
+#[test]
+fn bridge_preview_deep_folder_depth_9_counts_bytes_and_skips_symlinks() {
+    let tmp = TempDir::new("bridge_depth9_size");
+    let data = tmp.join("data");
+    let root = tmp.join("deep_root");
+    let mut dir = root.clone();
+    for level in 1..=9 {
+        dir = dir.join(format!("d{level}"));
+    }
+    fs::create_dir_all(&dir).unwrap();
+    let ten_mib = 10 * 1024 * 1024;
+    let payload = dir.join("payload.bin");
+    fs::write(&payload, vec![0x11u8; ten_mib]).unwrap();
+
+    #[cfg(unix)]
+    {
+        let target = tmp.join("outside.bin");
+        fs::write(&target, vec![0x22u8; 2 * 1024 * 1024]).unwrap();
+        std::os::unix::fs::symlink(&target, root.join("link.bin")).unwrap();
+    }
+
+    let bridge = AppBridge::new(&data);
+    let added = bridge
+        .dispatch(
+            "add_pack_sources",
+            vec![Value::Array(vec![Value::String(
+                root.to_string_lossy().into_owned(),
+            )])],
+        )
+        .unwrap();
+    assert_eq!(
+        added["state"]["packSources"][0]["bytes"].as_u64(),
+        Some(ten_mib as u64)
+    );
+
+    let recipe = serde_json::json!({
+        "schema_version": 1,
+        "id": "deep-split",
+        "name": "Deep Split",
+        "builtin": false,
+        "pinned_slot": null,
+        "bundle_mode": "single_bundle",
+        "conflict_policy": "auto_suffix",
+        "password_policy": {"type": "none"},
+        "verify_before_promote": true,
+        "auto_copy_share_card": false,
+        "stages": [
+            {
+                "type": "compress",
+                "enabled": true,
+                "format": "zip",
+                "level": "store",
+                "encrypt_headers": false,
+                "exclude_globs": [],
+                "strip_metadata": false,
+                "rar_recovery_pct": null
+            },
+            {
+                "type": "split",
+                "enabled": true,
+                "mode": {"mode": "raw_bytes", "bytes": 4_194_304}
+            }
+        ]
+    });
+    let preview = bridge
+        .dispatch(
+            "preview_pack",
+            vec![
+                recipe,
+                Value::String(String::new()),
+                Value::String("deep_root".into()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(preview["totalBytes"].as_u64(), Some(ten_mib as u64));
+    assert_eq!(preview["outputCount"].as_u64(), Some(3));
+}
+
+#[test]
+fn preview_plan_keeps_earlier_rename_stems_and_extensions() {
+    use crate::pack_verify::{preview_plan, StartMode, ValidateCtx};
+    use crate::recipes::*;
+    let tmp = TempDir::new("preview_holiday_keep_stem");
+    let data = tmp.join("data");
+    let src_file = tmp.join("payload.bin");
+    fs::write(&src_file, vec![0x33u8; 160 * 1024]).unwrap();
+    let settings = EngineSettings::default();
+    let ctx = ValidateCtx::bare(&settings);
+
+    let mut disabled_compress = store_stage(PackFormat::Zip);
+    if let RecipeStage::Compress { enabled, .. } = &mut disabled_compress {
+        *enabled = false;
+    }
+    let recipe = recipe_stages(
+        "holiday-split-keep-stem",
+        vec![
+            store_stage(PackFormat::Zip),
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawPartCount { count: 2 },
+            },
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::Custom {
+                    name: "holiday".into(),
+                },
+                suffix: Some("jpg".into()),
+            },
+            disabled_compress,
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::KeepStem,
+                suffix: None,
+            },
+        ],
+    );
+
+    let preview = preview_plan(
+        &recipe,
+        &ctx,
+        std::slice::from_ref(&src_file),
+        Path::new(""),
+        "clip",
+    );
+    let preview_names: Vec<&str> = preview.names.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(preview_names, vec!["holiday_01.jpg", "holiday_02.jpg"]);
+
+    let bridge = AppBridge::new(&data);
+    bridge
+        .dispatch(
+            "add_pack_sources",
+            vec![Value::Array(vec![Value::String(
+                src_file.to_string_lossy().into_owned(),
+            )])],
+        )
+        .unwrap();
+    let bridge_preview = bridge
+        .dispatch(
+            "preview_pack",
+            vec![
+                serde_json::to_value(&recipe).unwrap(),
+                Value::String(String::new()),
+                Value::String("clip".into()),
+            ],
+        )
+        .unwrap();
+    let bridge_names: Vec<&str> = bridge_preview["names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["name"].as_str())
+        .collect();
+    assert_eq!(bridge_names, vec!["holiday_01.jpg", "holiday_02.jpg"]);
+
+    let dest = tmp.join("out");
+    fs::create_dir_all(&dest).unwrap();
+    let outcome = crate::packer::execute_pack(crate::packer::PackRequest {
+        recipe_id: Some(recipe.id.as_str()),
+        recipe: &recipe,
+        sources: std::slice::from_ref(&src_file),
+        dest_dir: &dest,
+        base_stem: "clip",
+        password: None,
+        layer_passwords: vec![],
+        settings: &settings,
+        data_dir: &tmp.path,
+        vault: None,
+        start_mode: StartMode::FullPipeline,
+        payload_format: None,
+        cancel: Arc::new(AtomicBool::new(false)),
+    })
+    .expect("holiday split + KeepStem pack must succeed");
+    let promoted: Vec<String> = outcome
+        .created
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(promoted, vec!["holiday_01.jpg", "holiday_02.jpg"]);
+}
+
+#[test]
+fn remask_disguised_7z_clip_jpg_keep_stem_and_split_preview() {
+    use crate::pack_verify::{preview_plan, StartMode, ValidateCtx};
+    use crate::recipes::*;
+    let tmp = TempDir::new("remask_clip_jpg_7z");
+    let src_file = tmp.join("payload.bin");
+    fs::write(&src_file, vec![0x44u8; 160 * 1024]).unwrap();
+    let seed_out = tmp.join("seed");
+    fs::create_dir_all(&seed_out).unwrap();
+    let settings = EngineSettings::default();
+
+    let make_7z = recipe_stages("seed-7z-disguised", vec![store_stage(PackFormat::SevenZ)]);
+    let seed = crate::packer::execute_pack(crate::packer::PackRequest {
+        recipe_id: Some(make_7z.id.as_str()),
+        recipe: &make_7z,
+        sources: std::slice::from_ref(&src_file),
+        dest_dir: &seed_out,
+        base_stem: "clip",
+        password: None,
+        layer_passwords: vec![],
+        settings: &settings,
+        data_dir: &tmp.path,
+        vault: None,
+        start_mode: StartMode::FullPipeline,
+        payload_format: None,
+        cancel: Arc::new(AtomicBool::new(false)),
+    })
+    .expect("seed 7z must succeed");
+    let disguised = tmp.join("clip.jpg");
+    fs::rename(&seed.created[0], &disguised).unwrap();
+
+    let ctx = ValidateCtx {
+        start_mode: StartMode::ReMaskOnly,
+        payload_format: Some(PackFormat::SevenZ),
+        ..ValidateCtx::bare(&settings)
+    };
+
+    let keep_null = recipe_stages(
+        "remask-keep-null",
+        vec![
+            store_stage(PackFormat::Zip),
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::KeepStem,
+                suffix: None,
+            },
+        ],
+    );
+    let preview_null = preview_plan(
+        &keep_null,
+        &ctx,
+        std::slice::from_ref(&disguised),
+        Path::new(""),
+        "clip",
+    );
+    let names_null: Vec<&str> = preview_null.names.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names_null, vec!["clip.jpg"]);
+
+    let out_null = tmp.join("out_null");
+    fs::create_dir_all(&out_null).unwrap();
+    let res_null = crate::packer::execute_pack(crate::packer::PackRequest {
+        recipe_id: Some(keep_null.id.as_str()),
+        recipe: &keep_null,
+        sources: std::slice::from_ref(&disguised),
+        dest_dir: &out_null,
+        base_stem: "clip",
+        password: None,
+        layer_passwords: vec![],
+        settings: &settings,
+        data_dir: &tmp.path,
+        vault: None,
+        start_mode: StartMode::ReMaskOnly,
+        payload_format: Some(PackFormat::SevenZ),
+        cancel: Arc::new(AtomicBool::new(false)),
+    })
+    .expect("remask clip.jpg KeepStem null suffix must succeed");
+    let created_null: Vec<String> = res_null
+        .created
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(created_null, vec!["clip.jpg"]);
+
+    let keep_png = recipe_stages(
+        "remask-keep-png",
+        vec![
+            store_stage(PackFormat::Zip),
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::KeepStem,
+                suffix: Some("png".into()),
+            },
+        ],
+    );
+    let preview_png = preview_plan(
+        &keep_png,
+        &ctx,
+        std::slice::from_ref(&disguised),
+        Path::new(""),
+        "clip",
+    );
+    let names_png: Vec<&str> = preview_png.names.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names_png, vec!["clip.png"]);
+
+    let keep_empty = recipe_stages(
+        "remask-keep-empty",
+        vec![
+            store_stage(PackFormat::Zip),
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::KeepStem,
+                suffix: Some(String::new()),
+            },
+        ],
+    );
+    let preview_empty = preview_plan(
+        &keep_empty,
+        &ctx,
+        std::slice::from_ref(&disguised),
+        Path::new(""),
+        "clip",
+    );
+    let names_empty: Vec<&str> = preview_empty
+        .names
+        .iter()
+        .map(|n| n.name.as_str())
+        .collect();
+    assert_eq!(names_empty, vec!["clip"]);
+
+    let split_keep = recipe_stages(
+        "remask-split-keep-7z",
+        vec![
+            store_stage(PackFormat::Zip),
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawPartCount { count: 2 },
+            },
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::KeepStem,
+                suffix: None,
+            },
+        ],
+    );
+    let preview_split = preview_plan(
+        &split_keep,
+        &ctx,
+        std::slice::from_ref(&disguised),
+        Path::new(""),
+        "clip",
+    );
+    let names_split: Vec<&str> = preview_split
+        .names
+        .iter()
+        .map(|n| n.name.as_str())
+        .collect();
+    assert_eq!(names_split, vec!["part_0000.7z", "part_0001.7z"]);
+
+    let out_split = tmp.join("out_split");
+    fs::create_dir_all(&out_split).unwrap();
+    let res_split = crate::packer::execute_pack(crate::packer::PackRequest {
+        recipe_id: Some(split_keep.id.as_str()),
+        recipe: &split_keep,
+        sources: std::slice::from_ref(&disguised),
+        dest_dir: &out_split,
+        base_stem: "clip",
+        password: None,
+        layer_passwords: vec![],
+        settings: &settings,
+        data_dir: &tmp.path,
+        vault: None,
+        start_mode: StartMode::ReMaskOnly,
+        payload_format: Some(PackFormat::SevenZ),
+        cancel: Arc::new(AtomicBool::new(false)),
+    })
+    .expect("remask clip.jpg split KeepStem must succeed");
+    let created_split: Vec<String> = res_split
+        .created
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(created_split, vec!["part_0000.7z", "part_0001.7z"]);
+}
+
+#[test]
+fn bridge_preview_pack_blank_stem_matches_execution_and_keeps_explicit_stem() {
+    use crate::pack_verify::StartMode;
+    use crate::recipes::{
+        BundleMode, CompressionLevel, ConflictPolicy, PackFormat, PasswordPolicy, Recipe,
+        RecipeStage,
+    };
+    use std::sync::Mutex;
+
+    struct EventRecorder {
+        events: Mutex<Vec<(String, Value)>>,
+    }
+    impl UiHost for EventRecorder {
+        fn emit(&self, event: &str, payload: Value) {
+            self.events
+                .lock()
+                .unwrap()
+                .push((event.to_string(), payload));
+        }
+        fn set_mini_orb(&self, _enabled: bool) {}
+        fn pick_files(&self, _title: &str) -> Vec<PathBuf> {
+            Vec::new()
+        }
+        fn pick_folder(&self, _title: &str) -> Option<PathBuf> {
+            None
+        }
+        fn pick_seven_zip_file(&self, _title: &str) -> Option<PathBuf> {
+            None
+        }
+    }
+
+    let tmp = TempDir::new("bridge_preview_blank_stem");
+    let data = tmp.join("data");
+    let seed_dir = tmp.join("seed");
+    let out_dir = tmp.join("out");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&seed_dir).unwrap();
+    fs::create_dir_all(&out_dir).unwrap();
+
+    let payload_file = tmp.join("raw.bin");
+    fs::write(&payload_file, vec![0x55u8; 2048]).unwrap();
+    let seed_recipe = Recipe {
+        schema_version: 1,
+        id: "seed-zip".into(),
+        name: "Seed Zip".into(),
+        builtin: false,
+        pinned_slot: None,
+        bundle_mode: BundleMode::SingleBundle,
+        conflict_policy: ConflictPolicy::AutoSuffix,
+        password_policy: PasswordPolicy::None,
+        verify_before_promote: true,
+        auto_copy_share_card: false,
+        stages: vec![RecipeStage::Compress {
+            enabled: true,
+            format: PackFormat::Zip,
+            level: CompressionLevel::Store,
+            encrypt_headers: false,
+            exclude_globs: vec![],
+            strip_metadata: false,
+            rar_recovery_pct: None,
+            password_policy: None,
+        }],
+    };
+    let settings = EngineSettings::default();
+    let seed = crate::packer::execute_pack(crate::packer::PackRequest {
+        recipe_id: Some("seed-zip"),
+        recipe: &seed_recipe,
+        sources: std::slice::from_ref(&payload_file),
+        dest_dir: &seed_dir,
+        base_stem: "seed",
+        password: None,
+        layer_passwords: vec![],
+        settings: &settings,
+        data_dir: &tmp.path,
+        vault: None,
+        start_mode: StartMode::FullPipeline,
+        payload_format: None,
+        cancel: Arc::new(AtomicBool::new(false)),
+    })
+    .expect("seed zip pack must succeed");
+    let disguised = tmp.join("clip.jpg");
+    fs::rename(&seed.created[0], &disguised).unwrap();
+
+    let bridge = AppBridge::new(&data);
+    let host = Arc::new(EventRecorder {
+        events: Mutex::new(Vec::new()),
+    });
+    bridge.set_host(host.clone());
+    bridge
+        .dispatch(
+            "add_pack_sources",
+            vec![Value::Array(vec![Value::String(
+                disguised.to_string_lossy().into_owned(),
+            )])],
+        )
+        .unwrap();
+    bridge
+        .dispatch("set_pack_re_mask", vec![Value::Bool(true)])
+        .unwrap();
+
+    let recipe = serde_json::json!({
+        "schema_version": 1,
+        "id": "remask-keep-blank-stem",
+        "name": "Remask Keep",
+        "builtin": false,
+        "pinned_slot": null,
+        "bundle_mode": "single_bundle",
+        "conflict_policy": "auto_suffix",
+        "password_policy": {"type": "none"},
+        "verify_before_promote": true,
+        "auto_copy_share_card": false,
+        "stages": [
+            {
+                "type": "compress",
+                "enabled": true,
+                "format": "zip",
+                "level": "store",
+                "encrypt_headers": false,
+                "exclude_globs": [],
+                "strip_metadata": false,
+                "rar_recovery_pct": null
+            },
+            {
+                "type": "rename",
+                "enabled": true,
+                "pattern": {"pattern": "keep_stem"},
+                "suffix": null
+            }
+        ]
+    });
+
+    let blank_preview = bridge
+        .dispatch(
+            "preview_pack",
+            vec![
+                recipe.clone(),
+                Value::String(out_dir.to_string_lossy().into_owned()),
+                Value::String(String::new()),
+            ],
+        )
+        .unwrap();
+    let blank_names: Vec<&str> = blank_preview["names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["name"].as_str())
+        .collect();
+    assert_eq!(blank_names, vec!["clip.jpg"]);
+
+    let space_preview = bridge
+        .dispatch(
+            "preview_pack",
+            vec![
+                recipe.clone(),
+                Value::String(out_dir.to_string_lossy().into_owned()),
+                Value::String("   ".into()),
+            ],
+        )
+        .unwrap();
+    let space_names: Vec<&str> = space_preview["names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["name"].as_str())
+        .collect();
+    assert_eq!(space_names, vec!["clip.jpg"]);
+
+    let explicit_preview = bridge
+        .dispatch(
+            "preview_pack",
+            vec![
+                recipe.clone(),
+                Value::String(out_dir.to_string_lossy().into_owned()),
+                Value::String("custom".into()),
+            ],
+        )
+        .unwrap();
+    let explicit_names: Vec<&str> = explicit_preview["names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["name"].as_str())
+        .collect();
+    assert_eq!(explicit_names, vec!["custom.jpg"]);
+
+    let started = bridge
+        .dispatch(
+            "pack_jobs_async",
+            vec![
+                recipe,
+                Value::String(out_dir.to_string_lossy().into_owned()),
+                Value::String(String::new()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(started["started"], Value::Bool(true));
+
+    let start = Instant::now();
+    let finished = loop {
+        let busy = bridge.get_bootstrap_state(false)["packBusy"] == Value::Bool(true);
+        let found = host
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "pack_finished")
+            .map(|(_, payload)| payload.clone());
+        if !busy {
+            if let Some(payload) = found {
+                break payload;
+            }
+        }
+        assert!(start.elapsed().as_secs() <= 20, "pack did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(finished["status"], Value::String("ok".into()));
+    let created: Vec<String> = finished["created"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p.as_str())
+        .map(|p| {
+            Path::new(p)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(created, vec!["clip.jpg"]);
+}
+
+#[test]
+fn bridge_pack_source_change_after_finish_has_higher_state_rev() {
+    use std::sync::Mutex;
+
+    struct EventRecorder {
+        events: Mutex<Vec<(String, Value)>>,
+    }
+    impl UiHost for EventRecorder {
+        fn emit(&self, event: &str, payload: Value) {
+            self.events
+                .lock()
+                .unwrap()
+                .push((event.to_string(), payload));
+        }
+        fn set_mini_orb(&self, _enabled: bool) {}
+        fn pick_files(&self, _title: &str) -> Vec<PathBuf> {
+            Vec::new()
+        }
+        fn pick_folder(&self, _title: &str) -> Option<PathBuf> {
+            None
+        }
+        fn pick_seven_zip_file(&self, _title: &str) -> Option<PathBuf> {
+            None
+        }
+    }
+
+    let tmp = TempDir::new("bridge_state_rev_pack");
+    let data = tmp.join("data");
+    let out_dir = tmp.join("out");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&out_dir).unwrap();
+
+    let src_a = tmp.join("a.txt");
+    let src_b = tmp.join("b.txt");
+    fs::write(&src_a, b"alpha").unwrap();
+    fs::write(&src_b, b"bravo").unwrap();
+
+    let bridge = AppBridge::new(&data);
+    let host = Arc::new(EventRecorder {
+        events: Mutex::new(Vec::new()),
+    });
+    bridge.set_host(host.clone());
+
+    let read_1 = bridge.get_bootstrap_state(false);
+    let read_2 = bridge.get_bootstrap_state(false);
+    let initial_rev = read_1["stateRev"].as_u64().expect("initial stateRev");
+    assert_eq!(read_2["stateRev"].as_u64(), Some(initial_rev));
+
+    let added_a = bridge
+        .dispatch(
+            "add_pack_sources",
+            vec![Value::Array(vec![Value::String(
+                src_a.to_string_lossy().into_owned(),
+            )])],
+        )
+        .unwrap();
+    let add_a_rev = added_a["state"]["stateRev"].as_u64().unwrap();
+    assert!(add_a_rev > initial_rev);
+
+    let recipe = serde_json::json!({
+        "schema_version": 1,
+        "id": "state-rev-zip",
+        "name": "State Rev Zip",
+        "builtin": false,
+        "pinned_slot": null,
+        "bundle_mode": "single_bundle",
+        "conflict_policy": "auto_suffix",
+        "password_policy": {"type": "none"},
+        "verify_before_promote": true,
+        "auto_copy_share_card": false,
+        "stages": [
+            {
+                "type": "compress",
+                "enabled": true,
+                "format": "zip",
+                "level": "store",
+                "encrypt_headers": false,
+                "exclude_globs": [],
+                "strip_metadata": false,
+                "rar_recovery_pct": null
+            }
+        ]
+    });
+
+    let started = bridge
+        .dispatch(
+            "pack_jobs_async",
+            vec![
+                recipe,
+                Value::String(out_dir.to_string_lossy().into_owned()),
+                Value::String("bundle".into()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(started["started"], Value::Bool(true));
+    let started_rev = started["state"]["stateRev"].as_u64().unwrap();
+    assert!(started_rev > add_a_rev);
+
+    let start = Instant::now();
+    let finished = loop {
+        let busy = bridge.get_bootstrap_state(false)["packBusy"] == Value::Bool(true);
+        let found = host
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "pack_finished")
+            .map(|(_, payload)| payload.clone());
+        if !busy {
+            if let Some(payload) = found {
+                break payload;
+            }
+        }
+        assert!(start.elapsed().as_secs() <= 20, "pack did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(finished["status"], Value::String("ok".into()));
+    let finish_rev = finished["state"]["stateRev"].as_u64().unwrap();
+    assert!(finish_rev > started_rev);
+
+    let read_after_finish = bridge.get_bootstrap_state(false);
+    assert_eq!(read_after_finish["stateRev"].as_u64(), Some(finish_rev));
+
+    let added_b = bridge
+        .dispatch(
+            "add_pack_sources",
+            vec![Value::Array(vec![Value::String(
+                src_b.to_string_lossy().into_owned(),
+            )])],
+        )
+        .unwrap();
+    let add_b_rev = added_b["state"]["stateRev"].as_u64().unwrap();
+    assert!(add_b_rev > finish_rev);
+
+    let read_after_add_b = bridge.get_bootstrap_state(false);
+    assert_eq!(read_after_add_b["stateRev"].as_u64(), Some(add_b_rev));
+    let names: Vec<&str> = added_b["state"]["packSources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["b.txt"]);
 }

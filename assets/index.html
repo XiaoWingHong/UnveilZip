@@ -141,14 +141,40 @@
       inlinePwSave: true,
       statusMessage: null,
       boot: null,
+      stateRev: null,
       packRecipeId: null,
+      packRecipeSelectCount: 0,
+      packRenameGen: 0,
+      packRenameLatest: new Map(),
+      packRecipeSaveGen: 0,
+      packRecipeQueue: Promise.resolve(),
+      packRecipeOps: new Map(),
+      packRecipeDeleteGen: new Map(),
+      packAllocatedIds: new Set(),
+      packDraftDirty: false,
+      packDraftBody: null,
       packDraft: null,
       packInsp: "check",
       packPreview: null,
+      packPreviewSnap: null,
+      packPreviewGen: 0,
+      packPreviewPending: 0,
+      packPayloadFormat: null,
+      packPayloadSources: null,
+      packShownWarnings: [],
+      packShownWarningsSnap: null,
       packResult: null,
+      packResultSnap: null,
+      packStartedSnap: null,
+      packStartedId: null,
+      packEarlyFinishes: new Map(),
+      packLatestFinishId: null,
+      packFinishCount: 0,
       packDest: "",
       packStem: "",
       packPrompt: "",
+      packLayerPrompts: {},
+      packDiagramMode: "flow",
       packOpen: null,
       orbRecipeMenu: false,
       historyFilter: "all",
@@ -275,15 +301,56 @@
       setTimeout(() => el.remove(), 3050);
     }
 
+    function hasStateRev(state) {
+      return Boolean(state && typeof state.stateRev === "number" && Number.isFinite(state.stateRev));
+    }
+
+    function isStaleState(nextBoot) {
+      if (!hasStateRev(nextBoot)) {
+        return false;
+      }
+      return ui.stateRev !== null && nextBoot.stateRev < ui.stateRev;
+    }
+
+    function isNewerState(nextBoot) {
+      return hasStateRev(nextBoot) && ui.stateRev !== null && nextBoot.stateRev > ui.stateRev;
+    }
+
     function applyState(nextBoot) {
+      if (!nextBoot || isStaleState(nextBoot)) return false;
+      if (hasStateRev(nextBoot)) {
+        ui.stateRev = nextBoot.stateRev;
+      }
+      if (ui.packPayloadSources !== packSourcesKey((nextBoot && nextBoot.packSources) || [])) {
+        ui.packPayloadFormat = null;
+        ui.packPayloadSources = null;
+      }
       ui.boot = nextBoot;
       document.documentElement.lang = (nextBoot.activeLocale || "en_US").replace("_", "-");
       renderAll();
+      return true;
+    }
+
+    async function applyStateAndSync(nextBoot) {
+      const prevSourcesKey = packSourcesKey((ui.boot && ui.boot.packSources) || []);
+      const prevDraftId = ui.packDraft && ui.packDraft.id;
+      const applied = applyState(nextBoot);
+      if (!applied) return false;
+      const nextSources = (ui.boot && ui.boot.packSources) || [];
+      const nextDraft = prevDraftId ? ensurePackDraft() : ui.packDraft;
+      const nextDraftId = nextDraft && nextDraft.id;
+      if (nextSources.length && (packSourcesKey(nextSources) !== prevSourcesKey || (prevDraftId && nextDraftId !== prevDraftId))) {
+        await refreshPackPreview();
+      }
+      return true;
     }
 
     async function refreshState() {
-      if (!api()) return;
-      applyState(await api().get_bootstrap_state(ui.vaultReveal));
+      if (!api()) return false;
+      const finishCountBefore = ui.packFinishCount;
+      const nextBoot = await api().get_bootstrap_state(ui.vaultReveal);
+      if (ui.packFinishCount !== finishCountBefore && !isNewerState(nextBoot)) return false;
+      return applyStateAndSync(nextBoot);
     }
 
     function secretsWereBlanked(state) {
@@ -291,12 +358,51 @@
     }
 
     async function useState(state) {
-      if (!state) return;
+      if (!state || isStaleState(state)) return false;
       if (secretsWereBlanked(state)) {
-        await refreshState();
-        return;
+        return refreshState();
       }
-      applyState(state);
+      return applyStateAndSync(state);
+    }
+
+    async function applyPackRecipeState(state, nextRecipeId, switchRecipe, selectCountBefore = ui.packRecipeSelectCount) {
+      if (!state || isStaleState(state)) return null;
+      if (secretsWereBlanked(state)) {
+        const expectedRev = hasStateRev(state) ? state.stateRev : null;
+        if (!await useState(state)) return null;
+        if (expectedRev !== null && ui.stateRev !== expectedRev) return null;
+        if (ui.packRecipeSelectCount !== selectCountBefore) return false;
+        if (switchRecipe) {
+          ui.packRecipeId = nextRecipeId;
+          ui.packDraft = null;
+          clearPackPasswords();
+          renderAll();
+        }
+        return true;
+      }
+      const sameSelection = ui.packRecipeSelectCount === selectCountBefore;
+      if (switchRecipe && sameSelection) {
+        ui.packRecipeId = nextRecipeId;
+        ui.packDraft = null;
+        clearPackPasswords();
+      }
+      if (!await useState(state)) return null;
+      return sameSelection && ui.packRecipeSelectCount === selectCountBefore;
+    }
+
+    async function runPackMutation(call) {
+      const finishCountBefore = ui.packFinishCount;
+      const res = await call();
+      if (ui.packFinishCount !== finishCountBefore && !(res && res.state && isNewerState(res.state))) {
+        await refreshState();
+        return res;
+      }
+      if (res && res.state) await useState(res.state);
+      return res;
+    }
+
+    async function addPackSources(arg) {
+      return runPackMutation(() => (arg === undefined ? api().add_pack_sources() : api().add_pack_sources(arg)));
     }
 
     function noteUnzipStarted(res) {
@@ -384,28 +490,221 @@
       });
     }
 
-    function packDiagHold() {
+    function packSourcesKey(sources) {
+      const list = sources || ((ui.boot && ui.boot.packSources) || []);
+      return JSON.stringify(list.map(s => (typeof s === "string" ? s : ((s && (s.path || s.name)) || ""))));
+    }
+
+    function normalizePayloadFormat(fmt) {
+      return fmt === "7z" || fmt === "rar" || fmt === "zip" ? fmt : null;
+    }
+
+    function rememberPackPreview(preview, snapKey, sourcesKey) {
+      ui.packPreview = preview;
+      ui.packPreviewSnap = snapKey;
+      ui.packPreviewGen += 1;
+      const fmt = normalizePayloadFormat(preview && preview.payloadFormat);
+      if (fmt) {
+        ui.packPayloadFormat = fmt;
+        ui.packPayloadSources = sourcesKey;
+      } else if (isPackReMask()) {
+        ui.packPayloadFormat = null;
+        ui.packPayloadSources = null;
+      }
+    }
+
+    function clearPackPreview() {
+      ui.packPreview = null;
+      ui.packPreviewSnap = null;
+      ui.packPreviewGen += 1;
+      ui.packShownWarnings = [];
+      ui.packShownWarningsSnap = null;
+      if (ui.packResult && ui.packResult.diagnostics && ui.packResult.diagnostics.length) {
+        ui.packResult = Object.assign({}, ui.packResult, { diagnostics: [] });
+      }
+    }
+
+    function canPreviewPack() {
+      return Boolean(api() && api().preview_pack && activeRecipe());
+    }
+
+    function isPackPreviewPending() {
+      return ui.packPreviewPending > 0;
+    }
+
+    function enqueuePackRecipeOp(fn) {
+      const run = ui.packRecipeQueue.then(fn, fn);
+      ui.packRecipeQueue = run.then(() => {}, () => {});
+      return run;
+    }
+
+    function recipeDeleteGen(id) {
+      return ui.packRecipeDeleteGen.get(id) || 0;
+    }
+
+    function packRecipeOpKey(id, deleteGen) {
+      return `${id}\0${deleteGen}`;
+    }
+
+    function beginPackRecipeOp(id, deleteGen = recipeDeleteGen(id)) {
+      const gen = ++ui.packRecipeSaveGen;
+      const opKey = packRecipeOpKey(id, deleteGen);
+      const tracker = ui.packRecipeOps.get(opKey) || { latestGen: gen, hadSuccess: false };
+      tracker.latestGen = gen;
+      ui.packRecipeOps.set(opKey, tracker);
+      return { gen, tracker, deleteGen, opKey };
+    }
+
+    function finishPackRecipeOp(opKey, tracker, gen) {
+      if (ui.packRecipeOps.get(opKey) === tracker && tracker.latestGen === gen) {
+        ui.packRecipeOps.delete(opKey);
+      }
+    }
+
+    function syncPackDraftFromPersisted(id) {
+      if (!ui.packDraft || ui.packDraft.id !== id) return;
+      const persisted = (ui.boot.recipes || []).find(r => r.id === id);
+      if (!persisted) return;
+      const body = packRecipeBody(ui.packDraft);
+      const savedBody = packRecipeBody(persisted);
+      if (!ui.packDraftDirty && body === ui.packDraftBody && body !== savedBody) {
+        ui.packDraft = null;
+        ensurePackDraft();
+        if (ui.activeTab === "pack") renderMain();
+        renderOrb();
+        return;
+      }
+      if (body === savedBody) {
+        ui.packDraftBody = body;
+        ui.packDraftDirty = false;
+      }
+      if (ui.packDraft.name !== persisted.name) {
+        ui.packDraft.name = persisted.name;
+        if (ui.activeTab === "pack") fillPackCheck(ui.packDraft);
+        renderOrb();
+      }
+    }
+
+    async function runPackRecipeWrite(id, payload, { gen, tracker, opKey, rename }) {
+      const finishCount = ui.packFinishCount;
+      let res;
+      try {
+        res = await api().save_recipe(payload);
+      } catch {
+        res = null;
+      }
+      const ok = Boolean(res && res.ok !== false);
+      const before = packInputSnapshot(ensurePackDraft());
+      if (ok && res.state) await useState(res.state);
+      const isLatest = tracker.latestGen === gen;
+      if (ok) {
+        tracker.hadSuccess = true;
+      } else {
+        toast(t("pack.invalidRecipe"), "error");
+        if (rename && ui.packRenameLatest.get(id) === rename.gen
+            && ui.packDraft === rename.draft && rename.draft.name === rename.nextName) {
+          const persisted = (ui.boot.recipes || []).find(r => r.id === id);
+          rename.draft.name = persisted ? persisted.name : rename.previousName;
+          if (ui.activeTab === "pack") fillPackCheck(rename.draft);
+          renderOrb();
+        }
+      }
+      if (isLatest) {
+        const hadSuccess = tracker.hadSuccess;
+        finishPackRecipeOp(opKey, tracker, gen);
+        if (hadSuccess) syncPackDraftFromPersisted(id);
+      }
+      if (packInputSnapshot(ensurePackDraft()) !== before
+          && !(ui.packFinishCount !== finishCount && hasCurrentPackDiags(ensurePackDraft()))
+          && ((ui.boot && ui.boot.packSources) || []).length) {
+        await refreshPackPreview();
+      }
+    }
+
+    function rerenderPackEdit() {
+      if (ui.packDraft && packRecipeBody(ui.packDraft) !== ui.packDraftBody) ui.packDraftDirty = true;
+      clearPackPreview();
+      const previewing = canPreviewPack();
+      if (previewing) ui.packPreviewPending += 1;
+      renderMain();
+      renderOrb();
+      if (previewing) refreshPackPreview(true);
+    }
+
+    function refreshPackCheckEdit(draft) {
+      if (draft && draft === ui.packDraft && packRecipeBody(draft) !== ui.packDraftBody) ui.packDraftDirty = true;
+      clearPackPreview();
+      const previewing = canPreviewPack();
+      if (previewing) ui.packPreviewPending += 1;
+      fillPackCheck(draft);
+      renderOrb();
+      if (previewing) refreshPackPreview(true);
+    }
+
+    function currentPackPreview(draft) {
+      if (!ui.packPreview) return null;
+      const target = draft || ensurePackDraft();
+      if (!ui.packPreviewSnap || ui.packPreviewSnap !== packInputSnapshot(target)) return null;
+      return ui.packPreview;
+    }
+
+    function currentPackResultDiags(draft) {
+      if (!ui.packResult || !ui.packResult.diagnostics) return null;
+      const target = draft || ensurePackDraft();
+      if (!ui.packResultSnap || ui.packResultSnap !== packInputSnapshot(target)) return null;
+      return ui.packResult.diagnostics;
+    }
+
+    function hasCurrentPackDiags(draft) {
+      const target = draft || ensurePackDraft();
+      const preview = currentPackPreview(target);
+      const previewDiags = (preview && preview.diagnostics) || [];
+      const resultDiags = currentPackResultDiags(target) || [];
+      return Boolean(previewDiags.length || resultDiags.length);
+    }
+
+    function packDiagHold(draft) {
+      const target = draft || ensurePackDraft();
+      if (isPackPreviewPending(target)) return "check";
+      const preview = currentPackPreview(target);
       const lists = [
-        ui.packPreview && ui.packPreview.diagnostics,
-        ui.packResult && ui.packResult.diagnostics,
+        preview && preview.diagnostics,
+        currentPackResultDiags(target),
       ];
       const blocked = lists.some(list => (list || []).some(d => d && (d.severity === "error" || d.severity === "warning")));
       return blocked ? "check" : null;
     }
 
+    function pendingPackSecret() {
+      const secret = ui.boot && ui.boot.packShare && ui.boot.packShare.secret;
+      return typeof secret === "string" && secret.trim() ? secret : "";
+    }
+
     function orbPackHold() {
       const b = ui.boot;
       if (!b || b.packBusy) return null;
+      if (pendingPackSecret()) return "secret";
       if (!activeRecipe()) return "recipe";
       if (!(b.packSources || []).length) return null;
       const draft = ensurePackDraft();
-      const policy = draft && draft.password_policy && draft.password_policy.type;
-      if (policy === "prompt_each_time") {
-        const pw = ui.packPrompt || "";
-        if (!pw.trim() || pw !== pw.trim()) return "password";
+      if (!draft) return "recipe";
+      const active = enabledCompresses(draft);
+      const reMask = isPackReMask();
+      const inherits = packInheritsRecipePassword(draft);
+      const recipeType = (draft.password_policy && draft.password_policy.type) || "none";
+      const blank = value => {
+        const pw = value || "";
+        return !pw.trim() || pw !== pw.trim();
+      };
+      if (inherits && recipeType === "prompt_each_time" && blank(ui.packPrompt)) return "password";
+      for (let idx = 0; idx < active.length; idx += 1) {
+        if (reMask && idx === 0) continue;
+        const policy = active[idx].password_policy || null;
+        if (policy && policy.type === "prompt_each_time" && blank(ui.packLayerPrompts[idx])) return "password";
+        if (policy && (policy.type === "vault_entry" || policy.type === "generate_and_save") && b.vaultLocked) return "vault";
       }
-      if ((policy === "vault_entry" || policy === "generate_and_save") && b.vaultLocked) return "vault";
-      return packDiagHold();
+      if (inherits && (recipeType === "vault_entry" || recipeType === "generate_and_save") && b.vaultLocked) return "vault";
+      return packDiagHold(draft);
     }
 
     function recipeMenuOpen(mode, mixed, hold) {
@@ -454,11 +753,16 @@
           const item = el("button", "orb-pop-item" + (active && recipe.id === active.id ? " active" : ""), recipe.name || recipe.id);
           item.type = "button";
           item.addEventListener("click", () => {
+            ui.packRecipeSelectCount += 1;
             ui.orbRecipeMenu = false;
             ui.packRecipeId = recipe.id;
             ui.packDraft = null;
-            ui.packPreview = null;
+            clearPackPreview();
+            clearPackPasswords();
+            const previewing = Boolean(((ui.boot && ui.boot.packSources) || []).length && canPreviewPack());
+            if (previewing) ui.packPreviewPending += 1;
             renderAll();
+            if (previewing) refreshPackPreview(true);
           });
           menu.appendChild(item);
         }
@@ -470,7 +774,8 @@
         runBtn.textContent = t("orb.mixedPack");
         runBtn.classList.remove("orb-review");
       } else if (review) {
-        sub.textContent = t(`orb.review.${hold}`);
+        const secret = hold === "secret" ? pendingPackSecret() : "";
+        sub.textContent = secret ? `${t("pack.vaultSaveWarn")} ${secret}` : t(`orb.review.${hold}`);
         browseBtn.textContent = t("btn.drop");
         runBtn.textContent = t("orb.reviewPill");
         runBtn.classList.add("orb-review");
@@ -486,13 +791,15 @@
         runBtn.classList.remove("orb-review");
       }
       sub.classList.toggle("orb-sub-recipe", canPickRecipe);
-      sub.title = canPickRecipe ? t("orb.switchRecipe") : "";
+      sub.title = canPickRecipe
+        ? t("orb.switchRecipe")
+        : (review && hold === "secret" ? sub.textContent : "");
       if (canPickRecipe) sub.setAttribute("aria-label", t("orb.switchRecipe"));
       else sub.removeAttribute("aria-label");
       const packing = !mixed && mode === "pack";
       const noSources = !(b.packSources || []).length;
       runBtn.disabled = Boolean(b.extracting)
-        || (packing && (Boolean(b.packBusy) || noSources))
+        || (packing && (Boolean(b.packBusy) || (noSources && hold !== "secret")))
         || (!mixed && mode !== "pack" && ready === 0);
       expandBtn.title = t("app.restoreWindow");
       expandBtn.setAttribute("aria-label", t("app.restoreWindow"));
@@ -948,8 +1255,7 @@
         stage.addEventListener("click", async () => {
           const path = job.parts && job.parts[0] && job.parts[0].path;
           if (!path) return;
-          const res = await api().add_pack_sources(path);
-          if (res && res.state) await useState(res.state);
+          await addPackSources(path);
           ui.activeTab = "pack";
           renderAll();
         });
@@ -1492,6 +1798,7 @@
 
     function freshRecipeId(name) {
       const taken = new Set(((ui.boot && ui.boot.recipes) || []).map(r => r.id));
+      for (const id of ui.packAllocatedIds) taken.add(id);
       let base = String(name || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
       if (base.length > 32) base = base.slice(0, 32).replace(/-+$/g, "");
       if (!base || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(base)) base = "recipe";
@@ -1514,14 +1821,42 @@
       return list.find(r => r.id === wanted) || list.find(r => r.id === (b && b.settings && b.settings.default_recipe_id)) || list[0] || null;
     }
 
+    function clearPackPasswords() {
+      ui.packPrompt = "";
+      ui.packLayerPrompts = {};
+    }
+
+    function snapshotPackPromptState() {
+      const layerPrompts = {};
+      for (const key of Object.keys(ui.packLayerPrompts || {}).sort()) {
+        const val = ui.packLayerPrompts[key];
+        if (val !== undefined && val !== null && val !== "") layerPrompts[key] = val;
+      }
+      return JSON.stringify({
+        prompt: ui.packPrompt || "",
+        layerPrompts,
+      });
+    }
+
+    function packRecipeBody(recipe) {
+      return JSON.stringify({ ...recipe, name: undefined });
+    }
+
     function ensurePackDraft() {
       const found = activeRecipe();
       if (!found) {
         ui.packDraft = null;
+        ui.packDraftBody = null;
+        ui.packDraftDirty = false;
         return null;
       }
       if (ui.packDraft && ui.packDraft.id === found.id) return ui.packDraft;
-      ui.packDraft = JSON.parse(JSON.stringify(found));
+      if (ui.packDraft) clearPackPasswords();
+      const draft = JSON.parse(JSON.stringify(found));
+      syncSplitModesForFormat(draft);
+      ui.packDraft = draft;
+      ui.packDraftBody = packRecipeBody(draft);
+      ui.packDraftDirty = false;
       ui.packRecipeId = found.id;
       return ui.packDraft;
     }
@@ -1555,7 +1890,7 @@
     function renderPack() {
       const b = ui.boot;
       const busy = Boolean(b.packBusy);
-      const checkOn = ui.packInsp !== "output";
+      const flowOn = ui.packDiagramMode !== "nested";
       return `
         <div class="stack-md pack-wrap">
           <div class="drop-zone">
@@ -1579,28 +1914,42 @@
           <div id="packSourceList" class="card pack-sources"></div>
           <div class="pack-grid">
             <div class="stack-sm">
-              <div class="row-wrap">
-                <select id="packRecipeSelect" class="select" aria-label="${esc(t("pack.title"))}"></select>
-                <button id="packSave" type="button" class="btn btn-secondary btn-xs">${esc(t("pack.save"))}</button>
-                <button id="packSaveAs" type="button" class="btn btn-secondary btn-xs">${esc(t("pack.saveAs"))}</button>
-                <button id="packDuplicate" type="button" class="btn btn-secondary btn-xs">${esc(t("pack.duplicate"))}</button>
-                <button id="packImport" type="button" class="btn btn-secondary btn-xs">${esc(t("pack.import"))}</button>
-                <button id="packExport" type="button" class="btn btn-secondary btn-xs">${esc(t("pack.export"))}</button>
+              <div class="card" style="padding:12px;">
+                <div class="row-between" style="margin-bottom:8px;">
+                  <strong>${esc(t("pack.presetsTitle"))}</strong>
+                  <div id="packBundleRow" class="row" style="gap:4px;"></div>
+                </div>
+                <div class="pack-preset-toolbar">
+                  <button id="packSave" type="button" class="btn btn-secondary btn-xs">${esc(t("pack.save"))}</button>
+                  <button id="packCreate" type="button" class="btn btn-secondary btn-xs">${esc(t("pack.create"))}</button>
+                  <button id="packRename" type="button" class="btn btn-secondary btn-xs">${esc(t("pack.renameBtn"))}</button>
+                  <button id="packDuplicate" type="button" class="btn btn-secondary btn-xs">${esc(t("pack.duplicate"))}</button>
+                  <button id="packSetDefault" type="button" class="btn btn-secondary btn-xs">${esc(t("pack.setDefault"))}</button>
+                  <button id="packDelete" type="button" class="btn btn-secondary btn-xs">${esc(t("pack.delete"))}</button>
+                </div>
+                <div id="packPresetList" class="pack-preset-list" role="listbox"></div>
+                <div id="packStageList" class="stack-sm"></div>
+                <div class="row-between" style="margin-top:10px;gap:8px;flex-wrap:wrap;">
+                  <button id="packAddLayer" type="button" class="btn btn-secondary btn-xs">+ ${esc(t("pack.addLayer"))}</button>
+                  <span class="text-mut" style="font-size:11px;">${esc(t("pack.layerWrapHint"))}</span>
+                </div>
               </div>
-              <div id="packPinRow" class="row-wrap"></div>
-              <div id="packStageList" class="stack-sm"></div>
-              <div class="row">
-                <button id="packAddStageBtn" type="button" class="btn btn-secondary">${esc(t("pack.addStage"))}</button>
-              </div>
-              <div id="packAddMenu" class="card pack-menu hidden"></div>
             </div>
-            <div class="card pack-side">
-              <div class="row-wrap pack-tabs">
-                <button type="button" data-pack-tab="output" class="pill ${checkOn ? "" : "active"}">${esc(t("pack.output"))}</button>
-                <button type="button" data-pack-tab="check" class="pill ${checkOn ? "active" : ""}">${esc(t("pack.dryCheck"))}</button>
+            <div class="stack-sm">
+              <div class="card pack-side">
+                <div class="row-between pack-tabs">
+                  <strong>${esc(t("pack.dryCheck"))}</strong>
+                  <div class="row" style="gap:4px;">
+                    <button type="button" data-pack-dmode="flow" class="pill ${flowOn ? "active" : ""}">${esc(t("pack.flowView"))}</button>
+                    <button type="button" data-pack-dmode="nested" class="pill ${flowOn ? "" : "active"}">${esc(t("pack.nestedView"))}</button>
+                  </div>
+                </div>
+                <div id="packCheck" class="stack-sm"></div>
               </div>
-              <div id="packOutput" class="${checkOn ? "hidden" : "stack-sm"}"></div>
-              <div id="packCheck" class="${checkOn ? "stack-sm" : "hidden"}"></div>
+              <div class="card pack-side">
+                <strong style="display:block;margin-bottom:8px;">${esc(t("pack.outputSettings"))}</strong>
+                <div id="packOutput" class="stack-sm"></div>
+              </div>
             </div>
           </div>
           <div id="packProgress" class="pack-progress ${busy ? "" : "hidden"}"></div>
@@ -1608,7 +1957,6 @@
           <div class="pack-footer row-between">
             <button id="packClear" type="button" class="btn btn-secondary">${esc(t("pack.clear"))}</button>
             <div class="row">
-              <button id="packRefresh" type="button" class="btn btn-secondary">${esc(t("pack.refresh"))}</button>
               <button id="packRun" type="button" class="btn btn-primary" ${busy ? "disabled" : ""}>${esc(t("pack.packReady", { count: ((b.packSources || []).length) }))}</button>
               <button id="packCancel" type="button" class="btn btn-secondary" ${busy ? "" : "disabled"}>${esc(t("pack.cancel"))}</button>
             </div>
@@ -1621,6 +1969,216 @@
       if (className) node.className = className;
       if (text != null) node.textContent = text;
       return node;
+    }
+
+    function isHiddenStage(stage) {
+      return !!stage && (stage.type === "strip_pk" || stage.type === "random_zip_comment" || stage.type === "parity_par2");
+    }
+
+    function stageRank(stage) {
+      if (!stage || isHiddenStage(stage)) return null;
+      if (stage.type === "compress") return 0;
+      if (stage.type === "split") return 1;
+      if (stage.type === "carrier_prepend") return 2;
+      if (stage.type === "rename") return 3;
+      return null;
+    }
+
+    function rememberStage(layer, stage) {
+      if (!layer.order) layer.order = [];
+      const curIdx = layer.order.indexOf(stage);
+      if (curIdx >= 0) {
+        const par2Idx = layer.order.findIndex(item => item && item.type === "parity_par2");
+        if (par2Idx < 0 || curIdx < par2Idx) return;
+        layer.order.splice(curIdx, 1);
+      }
+      const rank = stageRank(stage);
+      if (rank == null) {
+        layer.order.push(stage);
+        return;
+      }
+      let at = layer.order.length;
+      for (let i = 0; i < layer.order.length; i += 1) {
+        const item = layer.order[i];
+        if (item && item.type === "parity_par2") {
+          at = i;
+          break;
+        }
+        const other = stageRank(item);
+        if (other != null && other > rank) {
+          at = i;
+          break;
+        }
+      }
+      layer.order.splice(at, 0, stage);
+    }
+
+    function moveStageBeforePar2(draft, stage) {
+      if (!stage || !draft || !Array.isArray(draft.stages)) return;
+      const idx = draft.stages.indexOf(stage);
+      const par2Idx = draft.stages.findIndex(s => s && s.type === "parity_par2");
+      if (idx >= 0 && par2Idx >= 0 && idx > par2Idx) {
+        draft.stages.splice(idx, 1);
+        draft.stages.splice(par2Idx, 0, stage);
+      }
+    }
+
+    function detectedPayloadFormat(draft) {
+      const curSourcesKey = packSourcesKey();
+      if (ui.packPayloadSources !== curSourcesKey) {
+        ui.packPayloadFormat = null;
+        ui.packPayloadSources = null;
+      }
+      const preview = currentPackPreview(draft);
+      if (preview && Object.prototype.hasOwnProperty.call(preview, "payloadFormat")) {
+        return normalizePayloadFormat(preview.payloadFormat);
+      }
+      return ui.packPayloadSources === curSourcesKey ? normalizePayloadFormat(ui.packPayloadFormat) : null;
+    }
+
+    function effectiveStageFormat(draft, targetStage) {
+      const stages = (draft && draft.stages) || [];
+      const targetIdx = stages.indexOf(targetStage);
+      if (targetIdx < 0) return null;
+      const reMask = isPackReMask();
+      let format = reMask ? detectedPayloadFormat(draft) : null;
+      let skippedPayload = !reMask;
+      for (let i = 0; i <= targetIdx; i += 1) {
+        const stage = stages[i];
+        if (stage && stage.type === "compress" && stage.enabled !== false) {
+          if (!skippedPayload) {
+            skippedPayload = true;
+            continue;
+          }
+          format = stage.format === "seven_z" ? "7z" : (stage.format || null);
+        }
+      }
+      return format;
+    }
+
+    function syncSplitModesForFormat(draft) {
+      let changed = false;
+      for (const splitStage of ((draft && draft.stages) || [])) {
+        if (!splitStage || splitStage.type !== "split" || !splitStage.mode) continue;
+        const splitIsRar = effectiveStageFormat(draft, splitStage) === "rar";
+        if (splitIsRar && splitStage.mode.mode === "raw_bytes") {
+          splitStage.mode = { mode: "rar_volumes", bytes: splitStage.mode.bytes };
+          changed = true;
+        } else if (!splitIsRar && splitStage.mode.mode === "rar_volumes") {
+          splitStage.mode = { mode: "raw_bytes", bytes: splitStage.mode.bytes };
+          changed = true;
+        }
+      }
+      return changed;
+    }
+
+    function isPackReMask() {
+      return Boolean(ui.boot && ui.boot.packReMask);
+    }
+
+    function enabledCompresses(draft) {
+      return ((draft && draft.stages) || []).filter(stage => stage && stage.type === "compress" && stage.enabled !== false);
+    }
+
+    function liveCompresses(draft, reMask = isPackReMask()) {
+      const all = enabledCompresses(draft);
+      return reMask ? all.slice(1) : all;
+    }
+
+    function firstLiveInheritingCompress(draft) {
+      return liveCompresses(draft).find(stage => !stage.password_policy) || null;
+    }
+
+    function packInheritsRecipePassword(draft, reMask = isPackReMask()) {
+      return liveCompresses(draft, reMask).some(stage => !stage.password_policy);
+    }
+
+    function recipePromptForPack(draft, reMask = isPackReMask()) {
+      const inherits = packInheritsRecipePassword(draft, reMask);
+      const recipePrompt = inherits && draft.password_policy && draft.password_policy.type === "prompt_each_time";
+      return recipePrompt ? (ui.packPrompt || "") : null;
+    }
+
+    function capturePackPasswords(draft, reMask = isPackReMask()) {
+      const compresses = enabledCompresses(draft);
+      const layerPasswords = compresses.map((stage, idx) => {
+        if (reMask && idx === 0) return null;
+        const pol = stage.password_policy;
+        return pol && pol.type === "prompt_each_time" ? (ui.packLayerPrompts[idx] || "") : null;
+      });
+      const prompted = recipePromptForPack(draft, reMask);
+      return { prompted, layerPasswords };
+    }
+
+    function enabledCompressOrdinal(draft, stage) {
+      let n = 0;
+      for (const item of ((draft && draft.stages) || [])) {
+        if (item.type === "compress" && item.enabled !== false) {
+          if (item === stage) return n;
+          n += 1;
+        }
+      }
+      return -1;
+    }
+
+    function groupStagesIntoLayers(draft) {
+      const stages = (draft && draft.stages) || [];
+      const layers = [];
+      let cur = null;
+      const start = () => {
+        cur = { compress: null, split: null, splits: [], rename: null, renames: [], cover: null, covers: [], order: [] };
+        layers.push(cur);
+        return cur;
+      };
+      for (const stage of stages) {
+        if (!cur) start();
+        if (stage.type === "compress" && cur.compress) start();
+        if (isHiddenStage(stage)) {
+          cur.order.push(stage);
+          continue;
+        }
+        if (stage.type === "compress") {
+          cur.compress = stage;
+          cur.order.push(stage);
+        } else if (stage.type === "split") {
+          if (!cur.split) cur.split = stage;
+          cur.splits.push(stage);
+          cur.order.push(stage);
+        } else if (stage.type === "rename") {
+          if (!cur.rename) cur.rename = stage;
+          cur.renames.push(stage);
+          cur.order.push(stage);
+        } else if (stage.type === "carrier_prepend") {
+          if (!cur.cover) cur.cover = stage;
+          cur.covers.push(stage);
+          cur.order.push(stage);
+        } else {
+          cur.order.push(stage);
+        }
+      }
+      return layers;
+    }
+
+    function syncLayersToStages(draft, layers) {
+      const out = [];
+      for (const layer of layers) {
+        const splits = layer.splits && layer.splits.length
+          ? layer.splits
+          : (layer.split ? [layer.split] : []);
+        const covers = layer.covers && layer.covers.length
+          ? layer.covers
+          : (layer.cover ? [layer.cover] : []);
+        const renames = layer.renames && layer.renames.length
+          ? layer.renames
+          : (layer.rename ? [layer.rename] : []);
+        const order = layer.order && layer.order.length
+          ? layer.order
+          : [layer.compress, ...splits, ...covers, ...renames].filter(Boolean);
+        for (const stage of order) {
+          if (stage) out.push(stage);
+        }
+      }
+      draft.stages = out;
     }
 
     function fillPack() {
@@ -1642,8 +2200,7 @@
           const remove = el("button", "btn btn-secondary btn-xs", t("btn.remove"));
           remove.type = "button";
           remove.addEventListener("click", async () => {
-            const res = await api().remove_pack_source(src.path);
-            if (res.state) await useState(res.state);
+            await runPackMutation(() => api().remove_pack_source(src.path));
           });
           row.appendChild(bytes);
           row.appendChild(remove);
@@ -1651,177 +2208,431 @@
         }
         list.appendChild(el("div", "text-sec", t("pack.bytesTotal", { bytes: fmtBytes(total) })));
       }
-      const select = document.getElementById("packRecipeSelect");
-      select.replaceChildren();
-      for (const recipe of (b.recipes || [])) {
-        const opt = document.createElement("option");
-        opt.value = recipe.id;
-        opt.textContent = recipe.name || recipe.id;
-        opt.selected = draft && recipe.id === draft.id;
-        select.appendChild(opt);
+
+      const bundleRow = document.getElementById("packBundleRow");
+      if (bundleRow && draft) {
+        bundleRow.replaceChildren();
+        const perItem = draft.bundle_mode === "per_top_level_item";
+        const p1 = el("button", "pill" + (perItem ? "" : " active"), t("pack.singleBundle"));
+        const p2 = el("button", "pill" + (perItem ? " active" : ""), t("pack.perItem"));
+        p1.type = p2.type = "button";
+        p1.addEventListener("click", () => { draft.bundle_mode = "single_bundle"; rerenderPackEdit(); });
+        p2.addEventListener("click", () => { draft.bundle_mode = "per_top_level_item"; rerenderPackEdit(); });
+        bundleRow.append(p1, p2);
       }
-      const pins = document.getElementById("packPinRow");
-      pins.replaceChildren();
-      if (draft) {
-        for (const slot of [1, 2, 3]) {
-          const btn = el("button", "btn btn-secondary btn-xs" + (draft.pinned_slot === slot ? " active" : ""), t("pack.pin", { slot }));
-          btn.type = "button";
-          btn.setAttribute("aria-pressed", draft.pinned_slot === slot ? "true" : "false");
-          btn.addEventListener("click", () => {
-            draft.pinned_slot = draft.pinned_slot === slot ? null : slot;
-            renderMain();
+
+      const presetList = document.getElementById("packPresetList");
+      const defaultId = (b.settings && b.settings.default_recipe_id) || "";
+      if (presetList) {
+        presetList.replaceChildren();
+        for (const recipe of (b.recipes || [])) {
+          const row = document.createElement("button");
+          row.type = "button";
+          row.className = "pack-preset-row" + (draft && recipe.id === draft.id ? " active" : "");
+          row.setAttribute("role", "option");
+          row.setAttribute("aria-selected", draft && recipe.id === draft.id ? "true" : "false");
+          const left = el("span", "row", "");
+          left.style.gap = "6px";
+          left.appendChild(el("span", "truncate", recipe.name || recipe.id));
+          if (recipe.id === defaultId) left.appendChild(el("span", "pack-default-tag", t("pack.defaultTag")));
+          const layerCount = (recipe.stages || []).filter(s => s.enabled && s.type === "compress").length || 1;
+          row.append(left, el("span", "text-mut", `${layerCount}L`));
+          row.addEventListener("click", () => {
+            ui.packRecipeSelectCount += 1;
+            ui.packRecipeId = recipe.id;
+            ui.packDraft = null;
+            clearPackPasswords();
+            rerenderPackEdit();
           });
-          pins.appendChild(btn);
+          presetList.appendChild(row);
         }
-        const bundle = draft.bundle_mode === "per_top_level_item";
-        const pill = el("button", "pill" + (bundle ? "" : " active"), t("pack.singleBundle"));
-        pill.type = "button";
-        const pill2 = el("button", "pill" + (bundle ? " active" : ""), t("pack.perItem"));
-        pill2.type = "button";
-        pill.addEventListener("click", () => { draft.bundle_mode = "single_bundle"; renderMain(); });
-        pill2.addEventListener("click", () => { draft.bundle_mode = "per_top_level_item"; renderMain(); });
-        pins.appendChild(pill);
-        pins.appendChild(pill2);
       }
-      const stages = document.getElementById("packStageList");
-      stages.replaceChildren();
-      (draft ? draft.stages : []).forEach((stage, index) => {
-        stages.appendChild(stageCard(stage, index, draft));
-      });
-      const menu = document.getElementById("packAddMenu");
-      menu.replaceChildren();
-      const types = ["compress", "split", "rename", "strip_pk", "carrier_prepend", "random_zip_comment", "parity_par2"];
-      for (const type of types) {
-        const btn = el("button", "btn btn-secondary btn-xs", stageLabel({ type }));
-        btn.type = "button";
-        btn.addEventListener("click", () => {
-          if (!ui.packDraft) return;
-          ui.packDraft.stages.push(blankStage(type));
-          ui.packOpen = ui.packDraft.stages.length - 1;
-          menu.classList.add("hidden");
-          renderMain();
+
+      const delBtn = document.getElementById("packDelete");
+      const renBtn = document.getElementById("packRename");
+      const defBtn = document.getElementById("packSetDefault");
+      if (delBtn) delBtn.disabled = Boolean(!draft || draft.builtin);
+      if (renBtn) renBtn.disabled = Boolean(!draft || draft.builtin);
+      if (defBtn) defBtn.disabled = Boolean(!draft || draft.id === defaultId);
+
+      const stagesEl = document.getElementById("packStageList");
+      stagesEl.replaceChildren();
+      if (draft) {
+        const layers = groupStagesIntoLayers(draft);
+        layers.forEach((layer, lIdx) => {
+          if (lIdx > 0) {
+            stagesEl.appendChild(el("div", "pack-layer-connector", "↓ " + t("pack.layerWrapHint")));
+          }
+          stagesEl.appendChild(renderLayerCard(draft, layers, layer, lIdx));
         });
-        menu.appendChild(btn);
+        const focusPassword = stagesEl.querySelector('input[data-pack-prompt-role="recipe"]')
+          || stagesEl.querySelector('input[data-pack-prompt-role="layer"]');
+        if (focusPassword) focusPassword.id = "packPassword";
       }
+
       fillPackOutput(draft);
-      fillPackCheck();
+      fillPackCheck(draft);
       const progress = document.getElementById("packProgress");
       if (b.packBusy) progress.textContent = t("pack.progress");
       fillPackDrawer();
     }
 
-    function stageCard(stage, index, draft) {
-      const card = el("div", "card pack-stage" + (stage.enabled ? "" : " is-off"));
-      const head = el("div", "row-between pack-stage-head");
-      head.appendChild(el("strong", "", stageLabel(stage)));
-      const actions = el("div", "row");
-      const up = el("button", "btn btn-secondary btn-xs", t("pack.stageUp"));
-      const down = el("button", "btn btn-secondary btn-xs", t("pack.stageDown"));
-      const bypass = el("button", "btn btn-secondary btn-xs", t("pack.bypass"));
-      const del = el("button", "btn btn-secondary btn-xs", t("pack.deleteStage"));
-      for (const btn of [up, down, bypass, del]) btn.type = "button";
-      up.addEventListener("click", ev => { ev.stopPropagation(); moveStage(index, -1); });
-      down.addEventListener("click", ev => { ev.stopPropagation(); moveStage(index, 1); });
-      bypass.addEventListener("click", ev => { ev.stopPropagation(); stage.enabled = !stage.enabled; renderMain(); });
-      del.addEventListener("click", ev => { ev.stopPropagation(); draft.stages.splice(index, 1); renderMain(); });
-      actions.append(up, down, bypass, del);
-      head.appendChild(actions);
-      head.addEventListener("click", () => {
-        ui.packOpen = ui.packOpen === index ? null : index;
-        renderMain();
-      });
-      card.appendChild(head);
-      const diags = ((ui.packPreview && ui.packPreview.diagnostics) || []).filter(d => d.stageIndex === index);
-      for (const diag of diags) card.appendChild(diagRow(diag));
-      if (ui.packOpen === index) card.appendChild(stageFields(stage));
-      return card;
-    }
+    const splitSavedBytes = new WeakMap();
 
-    function moveStage(index, delta) {
-      const stages = ui.packDraft && ui.packDraft.stages;
-      if (!stages) return;
-      const next = index + delta;
-      if (next < 0 || next >= stages.length) return;
-      const [item] = stages.splice(index, 1);
-      stages.splice(next, 0, item);
-      ui.packOpen = next;
-      renderMain();
-    }
-
-    function stageFields(stage) {
-      const box = el("div", "pack-fields");
-      const rarOk = Boolean(ui.boot && ui.boot.rarAvailable);
-      if (stage.type === "compress") {
-        box.appendChild(choiceField(t("pack.format"), [
-          ["zip", t("pack.formatZip")],
-          ["seven_z", t("pack.format7z")],
-          ["rar", t("pack.formatRar")],
-        ], stage.format, value => { stage.format = value; renderMain(); }, opt => opt.value === "rar" && !rarOk));
-        if (!rarOk) box.appendChild(el("div", "text-mut", t("pack.rarHint")));
-        box.appendChild(choiceField(t("pack.level"), [
-          ["store", t("pack.levelStore")],
-          ["fast", t("pack.levelFast")],
-          ["normal", t("pack.levelNormal")],
-          ["maximum", t("pack.levelMaximum")],
-        ], stage.level, value => { stage.level = value; renderMain(); }));
-        box.appendChild(checkField(t("pack.headers"), stage.encrypt_headers, value => { stage.encrypt_headers = value; }));
-        box.appendChild(checkField(t("pack.stripMeta"), stage.strip_metadata, value => { stage.strip_metadata = value; }));
-      } else if (stage.type === "split") {
-        const mode = (stage.mode && stage.mode.mode) || "raw_bytes";
-        box.appendChild(choiceField(t("pack.splitMode"), [
-          ["raw_bytes", t("pack.partBytes")],
-          ["raw_part_count", t("pack.partCountLabel")],
-        ], mode, value => {
-          stage.mode = value === "raw_part_count" ? { mode: "raw_part_count", count: 2 } : { mode: "raw_bytes", bytes: 65536 };
-          renderMain();
-        }));
-        if (mode === "raw_part_count") {
-          box.appendChild(numField(t("pack.partCountLabel"), stage.mode.count || 2, value => { stage.mode.count = value; }));
-        } else {
-          box.appendChild(numField(t("pack.partBytes"), (stage.mode && stage.mode.bytes) || 65536, value => { stage.mode.bytes = value; }));
-        }
-      } else if (stage.type === "rename") {
-        const pattern = (stage.pattern && stage.pattern.pattern) || "keep_stem";
-        box.appendChild(choiceField(t("pack.rename"), [
-          ["keep_stem", t("pack.renameKeep")],
-          ["sequential", t("pack.renameSeq")],
-          ["random_hex", t("pack.renameHex")],
-          ["uuid", t("pack.renameUuid")],
-        ], pattern, value => {
-          if (value === "sequential") stage.pattern = { pattern: "sequential", prefix: "part", pad: 4 };
-          else if (value === "random_hex") stage.pattern = { pattern: "random_hex", bytes: 4 };
-          else if (value === "uuid") stage.pattern = { pattern: "uuid" };
-          else stage.pattern = { pattern: "keep_stem" };
-          renderMain();
-        }));
-        if (pattern === "sequential") {
-          box.appendChild(textField(t("pack.prefix"), stage.pattern.prefix || "", value => { stage.pattern.prefix = value; }));
-          box.appendChild(numField(t("pack.pad"), stage.pattern.pad || 1, value => { stage.pattern.pad = value; }));
-        }
-        box.appendChild(textField(t("pack.suffix"), stage.suffix || "", value => { stage.suffix = value; }));
-      } else if (stage.type === "carrier_prepend") {
-        const row = el("div", "row");
-        const input = document.createElement("input");
-        input.className = "input";
-        input.value = stage.carrier_path || "";
-        input.addEventListener("change", () => { stage.carrier_path = input.value; });
-        const pick = el("button", "btn btn-secondary btn-xs", t("pack.pickCarrier"));
-        pick.type = "button";
-        pick.addEventListener("click", async () => {
-          const res = await api().pick_carrier();
-          if (res && res.path) {
-            stage.carrier_path = res.path;
-            renderMain();
-          }
-        });
-        row.append(input, pick);
-        box.appendChild(row);
-      } else if (stage.type === "random_zip_comment") {
-        box.appendChild(numField(t("pack.commentBytes"), stage.byte_len || 1, value => { stage.byte_len = value; }));
-      } else if (stage.type === "parity_par2") {
-        box.appendChild(numField(t("pack.parity"), stage.redundancy_pct || 1, value => { stage.redundancy_pct = value; }));
+    function renderLayerCard(draft, layers, layer, lIdx) {
+      const card = el("div", "pack-layer-card" + (lIdx > 0 ? " is-outer" : ""));
+      const head = el("div", "pack-layer-head");
+      const headLeft = el("div", "row");
+      headLeft.style.gap = "6px";
+      const tag = el("span", "pack-layer-tag", lIdx === 0 ? t("pack.layerInner", { n: lIdx + 1 }) : t("pack.layerOuter", { n: lIdx + 1 }));
+      headLeft.appendChild(tag);
+      if (layer.compress && layer.compress.enabled === false) {
+        headLeft.appendChild(el("span", "badge", t("pack.bypass")));
       }
-      return box;
+      head.appendChild(headLeft);
+      if (layers.length > 1) {
+        const rm = el("button", "btn btn-secondary btn-xs", t("pack.layerRemove"));
+        rm.type = "button";
+        rm.addEventListener("click", () => {
+          const removed = layer.compress;
+          const removedOrdinal = removed && removed.enabled !== false ? enabledCompressOrdinal(draft, removed) : -1;
+          if (removedOrdinal >= 0) {
+            const next = {};
+            for (const [key, value] of Object.entries(ui.packLayerPrompts)) {
+              const idx = Number(key);
+              if (idx < removedOrdinal) next[idx] = value;
+              else if (idx > removedOrdinal) next[idx - 1] = value;
+            }
+            ui.packLayerPrompts = next;
+          }
+          const hidden = (layer.order || []).filter(isHiddenStage);
+          layers.splice(lIdx, 1);
+          if (hidden.length && layers.length) {
+            const targetLayer = layers[Math.min(lIdx, layers.length - 1)];
+            const lastLayer = layers[layers.length - 1];
+            for (const stage of hidden) {
+              if (stage.type === "parity_par2") {
+                if (!lastLayer.order) lastLayer.order = [];
+                lastLayer.order.push(stage);
+              } else {
+                if (!targetLayer.order) targetLayer.order = [];
+                const par2Idx = targetLayer.order.findIndex(s => s && s.type === "parity_par2");
+                if (par2Idx >= 0) targetLayer.order.splice(par2Idx, 0, stage);
+                else targetLayer.order.push(stage);
+              }
+            }
+          }
+          syncLayersToStages(draft, layers);
+          syncSplitModesForFormat(draft);
+          rerenderPackEdit();
+        });
+        head.appendChild(rm);
+      }
+      card.appendChild(head);
+
+      const body = el("div", "pack-layer-body");
+      const rarOk = Boolean(ui.boot && ui.boot.rarAvailable);
+
+      if (layer.compress) {
+        const c = layer.compress;
+        const compOn = c.enabled !== false;
+        const cBox = el("div", "pack-step-box" + (compOn ? "" : " is-off"));
+        cBox.appendChild(checkField(t("pack.stageCompress"), compOn, v => {
+          const prevOrdinal = c.enabled !== false ? enabledCompressOrdinal(draft, c) : -1;
+          c.enabled = v;
+          if (v) moveStageBeforePar2(draft, c);
+          if (!v && prevOrdinal >= 0) {
+            const next = {};
+            for (const [key, value] of Object.entries(ui.packLayerPrompts)) {
+              const idx = Number(key);
+              if (idx < prevOrdinal) next[idx] = value;
+              else if (idx > prevOrdinal) next[idx - 1] = value;
+            }
+            ui.packLayerPrompts = next;
+          } else if (v && prevOrdinal < 0) {
+            const newOrdinal = enabledCompressOrdinal(draft, c);
+            const next = {};
+            for (const [key, value] of Object.entries(ui.packLayerPrompts)) {
+              const idx = Number(key);
+              if (idx < newOrdinal) next[idx] = value;
+              else next[idx + 1] = value;
+            }
+            ui.packLayerPrompts = next;
+          }
+          syncSplitModesForFormat(draft);
+          rerenderPackEdit();
+        }));
+        if (compOn) {
+          const grid = el("div", "pack-step-grid");
+          grid.appendChild(choiceField(t("pack.format"), [
+            ["zip", t("pack.formatZip")],
+            ["seven_z", t("pack.format7z")],
+            ["rar", t("pack.formatRar")],
+          ], c.format, v => {
+            c.format = v;
+            syncSplitModesForFormat(draft);
+            rerenderPackEdit();
+          }, opt => opt.value === "rar" && !rarOk));
+          grid.appendChild(choiceField(t("pack.level"), [
+            ["store", t("pack.levelStore")],
+            ["fast", t("pack.levelFast")],
+            ["normal", t("pack.levelNormal")],
+            ["maximum", t("pack.levelMaximum")],
+          ], c.level, v => { c.level = v; rerenderPackEdit(); }));
+          cBox.appendChild(grid);
+          if (c.format !== "zip") {
+            cBox.appendChild(checkField(t("pack.headers"), c.encrypt_headers, v => { c.encrypt_headers = v; rerenderPackEdit(); }));
+          }
+        }
+        body.appendChild(cBox);
+
+        if (compOn) {
+          const pwBox = el("div", "pack-step-box");
+          const pw = c.password_policy || draft.password_policy || { type: "none" };
+          const pwOptions = [
+            ["none", t("pack.pwNone")],
+            ["prompt_each_time", t("pack.pwPrompt")],
+            ["generate_and_save", t("pack.pwGenerate")],
+          ];
+          for (const entry of (ui.boot.vault || [])) pwOptions.push(["vault:" + entry.id, displayLabel(entry.label) || entry.id]);
+          const curPw = pw.type === "vault_entry" ? "vault:" + (pw.id ?? "") : (pw.type || "none");
+          if (pw.type === "vault_entry" && !pwOptions.some(([value]) => value === curPw)) {
+            pwOptions.push([curPw, t("vault.title")]);
+          }
+          pwBox.appendChild(choiceField(t("pack.layerPassword"), pwOptions, curPw, v => {
+            if (v === "generate_and_save") c.password_policy = { type: "generate_and_save", length: 16 };
+            else if (v.startsWith("vault:")) c.password_policy = { type: "vault_entry", id: v.slice(6) };
+            else c.password_policy = { type: v };
+            rerenderPackEdit();
+          }));
+          if (pw.type === "prompt_each_time") {
+            const inherited = !c.password_policy;
+            const ordinal = enabledCompressOrdinal(draft, c);
+            const showField = inherited
+              ? firstLiveInheritingCompress(draft) === c
+              : liveCompresses(draft).includes(c);
+            if (showField) {
+              const current = inherited ? (ui.packPrompt || "") : (ui.packLayerPrompts[ordinal] || "");
+              const field = textField(t("pack.password"), current, v => {
+                if (inherited) ui.packPrompt = v;
+                else if (ordinal >= 0) ui.packLayerPrompts[ordinal] = v;
+              }, "password");
+              const inp = field.querySelector("input");
+              if (inp) inp.dataset.packPromptRole = inherited ? "recipe" : "layer";
+              pwBox.appendChild(field);
+            }
+          }
+          body.appendChild(pwBox);
+        }
+      }
+
+      const splits = (layer.order || []).filter(stage => stage && stage.type === "split");
+      if (!splits.length && layer.split) splits.push(layer.split);
+      const splitSlots = splits.length ? splits : [null];
+      splitSlots.forEach((splitStage, sIdx) => {
+        const splitOn = Boolean(splitStage && splitStage.enabled);
+        const sBox = el("div", "pack-step-box" + (splitOn ? "" : " is-off"));
+        const splitLabel = splitSlots.length > 1 ? `${t("pack.stageSplit")} ${sIdx + 1}` : t("pack.stageSplit");
+        sBox.appendChild(checkField(splitLabel, splitOn, v => {
+          let enabledStage = null;
+          if (v) {
+            if (!splitStage) {
+              const created = { type: "split", enabled: true, mode: { mode: "raw_part_count", count: 2 } };
+              layer.split = created;
+              if (layer.splits) layer.splits.push(created);
+              rememberStage(layer, created);
+              enabledStage = created;
+            } else {
+              splitStage.enabled = true;
+              rememberStage(layer, splitStage);
+              enabledStage = splitStage;
+            }
+          } else if (splitStage) {
+            splitStage.enabled = false;
+          }
+          syncLayersToStages(draft, layers);
+          if (enabledStage) moveStageBeforePar2(draft, enabledStage);
+          rerenderPackEdit();
+        }));
+        if (splitOn) {
+          const mode = (splitStage.mode && splitStage.mode.mode) || "raw_part_count";
+          const isRarLayer = effectiveStageFormat(draft, splitStage) === "rar";
+          const sizeMode = isRarLayer ? "rar_volumes" : "raw_bytes";
+          const selectedMode = mode === "raw_part_count" ? "raw_part_count" : sizeMode;
+          const grid = el("div", "pack-step-grid");
+          const splitOptions = [
+            ["raw_part_count", t("pack.partCountLabel")],
+            [sizeMode, t("pack.partSizeMb")],
+          ];
+          grid.appendChild(choiceField(t("pack.splitMode"), splitOptions, selectedMode, v => {
+            if (v === "raw_part_count") {
+              if (splitStage.mode && Number(splitStage.mode.bytes) > 0) {
+                splitSavedBytes.set(splitStage, Number(splitStage.mode.bytes));
+              }
+              splitStage.mode = { mode: "raw_part_count", count: 2 };
+            } else {
+              const targetMode = effectiveStageFormat(draft, splitStage) === "rar" ? "rar_volumes" : "raw_bytes";
+              const bytes = (splitStage.mode && Number(splitStage.mode.bytes) > 0)
+                ? Number(splitStage.mode.bytes)
+                : (splitSavedBytes.get(splitStage) || 4 * 1024 * 1024);
+              splitStage.mode = { mode: targetMode, bytes };
+            }
+            rerenderPackEdit();
+          }));
+          if (mode === "raw_part_count") {
+            grid.appendChild(numField(t("pack.partCountLabel"), splitStage.mode.count || 2, (v, input) => {
+              const count = Math.max(2, Math.round(v) || 2);
+              splitStage.mode.count = count;
+              input.value = String(count);
+              refreshPackCheckEdit(draft);
+            }, { step: "1", min: "2" }));
+          } else {
+            const mb = formatPartSizeMb(splitStage.mode && splitStage.mode.bytes);
+            grid.appendChild(numField(t("pack.partSizeMb"), mb, (v, input) => {
+              if (!Number.isFinite(v) || v <= 0) {
+                input.value = formatPartSizeMb(splitStage.mode && splitStage.mode.bytes);
+                return;
+              }
+              splitStage.mode.bytes = Math.max(1, Math.round(v * 1024 * 1024));
+              refreshPackCheckEdit(draft);
+            }, { step: "any" }));
+          }
+          sBox.appendChild(grid);
+        }
+        body.appendChild(sBox);
+      });
+
+      const renames = (layer.order || []).filter(stage => stage && stage.type === "rename");
+      if (!renames.length && layer.rename) renames.push(layer.rename);
+      const renameSlots = renames.length ? renames : [null];
+      renameSlots.forEach((renStage, rIdx) => {
+        const renOn = Boolean(renStage && renStage.enabled);
+        const rBox = el("div", "pack-step-box" + (renOn ? "" : " is-off"));
+        const renLabel = renameSlots.length > 1 ? `${t("pack.stageRename")} ${rIdx + 1}` : t("pack.stageRename");
+        rBox.appendChild(checkField(renLabel, renOn, v => {
+          let enabledStage = null;
+          if (v) {
+            if (!renStage) {
+              const created = { type: "rename", enabled: true, pattern: { pattern: "keep_stem" }, suffix: null };
+              layer.rename = created;
+              if (layer.renames) layer.renames.push(created);
+              rememberStage(layer, created);
+              enabledStage = created;
+            } else {
+              renStage.enabled = true;
+              rememberStage(layer, renStage);
+              enabledStage = renStage;
+            }
+          } else if (renStage) {
+            renStage.enabled = false;
+          }
+          syncLayersToStages(draft, layers);
+          if (enabledStage) moveStageBeforePar2(draft, enabledStage);
+          rerenderPackEdit();
+        }));
+        if (renOn) {
+          const pat = (renStage.pattern && renStage.pattern.pattern) || "keep_stem";
+          const grid = el("div", "pack-step-grid");
+          grid.appendChild(choiceField(t("pack.rename"), [
+            ["keep_stem", t("pack.renameKeep")],
+            ["sequential", t("pack.renameSeq")],
+            ["custom", t("pack.renameCustom")],
+            ["random_hex", t("pack.renameHex")],
+            ["uuid", t("pack.renameUuid")],
+          ], pat, v => {
+            if (v === "sequential") renStage.pattern = { pattern: "sequential", prefix: "part", pad: 2 };
+            else if (v === "custom") renStage.pattern = { pattern: "custom", name: "" };
+            else if (v === "random_hex") {
+              const prevBytes = renStage.pattern && renStage.pattern.pattern === "random_hex"
+                && Number.isInteger(renStage.pattern.bytes)
+                ? renStage.pattern.bytes
+                : 4;
+              renStage.pattern = { pattern: "random_hex", bytes: prevBytes };
+            } else if (v === "uuid") renStage.pattern = { pattern: "uuid" };
+            else renStage.pattern = { pattern: "keep_stem" };
+            rerenderPackEdit();
+          }));
+          if (pat === "custom") {
+            const cf = textField(t("pack.customName"), renStage.pattern.name || "", v => {
+              if (v === (renStage.pattern.name || "")) return;
+              renStage.pattern.name = v;
+              refreshPackCheckEdit(draft);
+            });
+            const inp = cf.querySelector("input");
+            if (inp) inp.placeholder = t("pack.customNamePh");
+            grid.appendChild(cf);
+          } else if (pat === "sequential") {
+            const prefix = renStage.pattern.prefix == null ? "part" : String(renStage.pattern.prefix);
+            grid.appendChild(textField(t("pack.prefix"), prefix, v => {
+              const cur = renStage.pattern.prefix == null ? "part" : String(renStage.pattern.prefix);
+              if (v === cur) return;
+              renStage.pattern.prefix = v;
+              refreshPackCheckEdit(draft);
+            }));
+          }
+          const ef = textField(t("pack.suffix"), renStage.suffix || "", v => {
+            const nextSuffix = v.trim() || null;
+            if (nextSuffix === renStage.suffix) return;
+            renStage.suffix = nextSuffix;
+            refreshPackCheckEdit(draft);
+          });
+          const einp = ef.querySelector("input");
+          if (einp) einp.placeholder = t("pack.endingPh");
+          grid.appendChild(ef);
+          rBox.appendChild(grid);
+        }
+        body.appendChild(rBox);
+      });
+
+      const covers = (layer.order || []).filter(stage => stage && stage.type === "carrier_prepend");
+      if (!covers.length && layer.cover) covers.push(layer.cover);
+      const coverSlots = covers.length ? covers : [null];
+      coverSlots.forEach((covStage, cIdx) => {
+        const covOn = Boolean(covStage && covStage.enabled);
+        const covBox = el("div", "pack-step-box" + (covOn ? "" : " is-off"));
+        const covLabel = coverSlots.length > 1 ? `${t("pack.stageCarrier")} ${cIdx + 1}` : t("pack.stageCarrier");
+        covBox.appendChild(checkField(covLabel, covOn, v => {
+          let enabledStage = null;
+          if (v) {
+            if (!covStage) {
+              const created = { type: "carrier_prepend", enabled: true, carrier_path: "" };
+              layer.cover = created;
+              if (layer.covers) layer.covers.push(created);
+              rememberStage(layer, created);
+              enabledStage = created;
+            } else {
+              covStage.enabled = true;
+              rememberStage(layer, covStage);
+              enabledStage = covStage;
+            }
+          } else if (covStage) {
+            covStage.enabled = false;
+          }
+          syncLayersToStages(draft, layers);
+          if (enabledStage) moveStageBeforePar2(draft, enabledStage);
+          rerenderPackEdit();
+        }));
+        if (covOn) {
+          const row = el("div", "row");
+          row.style.marginTop = "6px";
+          const input = document.createElement("input");
+          input.className = "input";
+          input.value = covStage.carrier_path || "";
+          input.addEventListener("change", () => { covStage.carrier_path = input.value; refreshPackCheckEdit(draft); });
+          const pick = el("button", "btn btn-secondary btn-xs", t("pack.pickCarrier"));
+          pick.type = "button";
+          pick.addEventListener("click", async () => {
+            const res = await api().pick_carrier();
+            if (res && res.path) { covStage.carrier_path = res.path; rerenderPackEdit(); }
+          });
+          row.append(input, pick);
+          covBox.appendChild(row);
+        }
+        body.appendChild(covBox);
+      });
+
+      card.appendChild(body);
+      return card;
     }
 
     function choiceField(label, options, current, onChange, disable) {
@@ -1848,10 +2659,7 @@
       const input = document.createElement("input");
       input.className = "input";
       input.type = type || "text";
-      if (type === "password") {
-        input.id = "packPassword";
-        input.autocomplete = "new-password";
-      }
+      if (type === "password") input.autocomplete = "new-password";
       input.value = value;
       input.addEventListener("input", () => onChange(input.value));
       input.addEventListener("change", () => onChange(input.value));
@@ -1859,14 +2667,21 @@
       return wrap;
     }
 
-    function numField(label, value, onChange) {
+    function formatPartSizeMb(bytes) {
+      const safeBytes = Number(bytes) > 0 ? Number(bytes) : 4 * 1024 * 1024;
+      return (safeBytes / (1024 * 1024)).toFixed(7).replace(/(\.\d*?[1-9])0+$|\.0+$/, "$1");
+    }
+
+    function numField(label, value, onChange, opts) {
       const wrap = el("label", "pack-field");
       wrap.appendChild(el("span", "field-label", label));
       const input = document.createElement("input");
       input.className = "input";
       input.type = "number";
+      if (opts && opts.step != null) input.step = String(opts.step);
+      if (opts && opts.min != null) input.min = String(opts.min);
       input.value = String(value);
-      input.addEventListener("change", () => onChange(Number(input.value)));
+      input.addEventListener("change", () => onChange(Number(input.value), input));
       wrap.appendChild(input);
       return wrap;
     }
@@ -1886,73 +2701,438 @@
       if (!box) return;
       box.replaceChildren();
       const destRow = el("div", "row pack-dest");
-      const destField = textField(t("pack.dest"), ui.packDest, value => { ui.packDest = value; });
+      const destField = textField(t("pack.dest"), ui.packDest, value => {
+        if (value === ui.packDest) return;
+        ui.packDest = value;
+        refreshPackCheckEdit(draft);
+      });
       const destPick = el("button", "btn btn-secondary", t("btn.browse"));
       destPick.type = "button";
       destPick.id = "packPickDest";
       destRow.append(destField, destPick);
       box.appendChild(destRow);
-      box.appendChild(textField(t("pack.stem"), ui.packStem, value => { ui.packStem = value; }));
+      box.appendChild(textField(t("pack.stem"), ui.packStem, value => {
+        if (value === ui.packStem) return;
+        ui.packStem = value;
+        refreshPackCheckEdit(draft);
+      }));
       const policy = (draft && draft.conflict_policy) || "auto_suffix";
       box.appendChild(choiceField(t("pack.conflict"), [
         ["auto_suffix", t("pack.conflictSuffix")],
         ["ask", t("pack.conflictAsk")],
         ["recycle_and_replace", t("pack.conflictReplace")],
-      ], policy, value => { if (draft) { draft.conflict_policy = value; renderMain(); } }));
-      const pw = (draft && draft.password_policy) || { type: "none" };
-      const pwOptions = [
-        ["none", t("pack.pwNone")],
-        ["prompt_each_time", t("pack.pwPrompt")],
-        ["generate_and_save", t("pack.pwGenerate")],
-      ];
-      for (const entry of (ui.boot.vault || [])) pwOptions.push(["vault:" + entry.id, displayLabel(entry.label) || entry.id]);
-      const current = pw.type === "vault_entry" ? "vault:" + pw.id : (pw.type || "none");
-      box.appendChild(choiceField(t("pack.password"), pwOptions, current, value => {
-        if (!draft) return;
-        if (value === "generate_and_save") draft.password_policy = { type: "generate_and_save", length: 16 };
-        else if (value.startsWith("vault:")) draft.password_policy = { type: "vault_entry", id: value.slice(6) };
-        else draft.password_policy = { type: value };
-        renderMain();
-      }));
-      if (pw.type === "prompt_each_time") {
-        box.appendChild(textField(t("pack.pwPrompt"), ui.packPrompt, value => { ui.packPrompt = value; }, "password"));
-      }
-      const disguised = draft && (draft.stages || []).some(s => s.enabled && (s.type === "carrier_prepend" || s.type === "strip_pk" || s.type === "rename"));
-      const noPw = !pw || pw.type === "none";
-      if (disguised && noPw) box.appendChild(el("div", "pack-note", t("pack.disguiseNotice")));
+      ], policy, value => { if (draft) { draft.conflict_policy = value; rerenderPackEdit(); } }));
       const verify = el("label", "row pack-field");
       const chk = document.createElement("input");
       chk.type = "checkbox";
       chk.checked = !draft || draft.verify_before_promote !== false;
-      chk.addEventListener("change", () => { if (draft) draft.verify_before_promote = chk.checked; });
+      chk.addEventListener("change", () => {
+        if (draft) {
+          draft.verify_before_promote = chk.checked;
+          refreshPackCheckEdit(draft);
+        }
+      });
       verify.append(chk, el("span", "", t("pack.verifyToggle")));
       box.appendChild(verify);
     }
 
-    function fillPackCheck() {
-      const box = document.getElementById("packCheck");
-      if (!box) return;
-      box.replaceChildren();
-      const preview = ui.packPreview;
-      const diags = (preview && preview.diagnostics) || [];
-      if (!preview) box.appendChild(el("div", "text-mut", t("pack.checkEmpty")));
-      const errors = document.createElement("div");
-      errors.className = "stack-sm";
-      errors.id = "packDryErrors";
-      for (const diag of diags) errors.appendChild(diagRow(diag));
-      box.appendChild(errors);
-      if (!preview) return;
-      box.appendChild(el("div", "", t("pack.layers", { count: preview.layerCount || 0 })));
-      box.appendChild(el("div", "", t("pack.peak", { bytes: fmtBytes(preview.peakStagingBytes || 0) })));
-      box.appendChild(el("div", "", preview.freeBytes == null ? t("pack.freeUnknown") : t("pack.freeSpace", { bytes: fmtBytes(preview.freeBytes) })));
-      const locked = preview.locked || [];
-      box.appendChild(el("div", "", locked.length ? t("pack.locked", { count: locked.length }) : t("pack.lockedNone")));
-      for (const path of locked) box.appendChild(el("div", "mono text-sec break-all", path));
-      box.appendChild(el("div", "", t("pack.names", { count: preview.outputCount || 0 })));
-      for (const name of (preview.names || [])) {
-        const line = name.bytes != null ? t("pack.slice0", { name: name.name, bytes: fmtBytes(name.bytes) }) : (name.name || "");
-        box.appendChild(el("div", "mono break-all", line));
+    const OUTPUT_SUFFIXES = [
+      ".tar.gz", ".tar.xz", ".tar.bz2", ".zip", ".7z", ".rar", ".mp4", ".mkv", ".mov", ".avi",
+      ".jpg", ".jpeg", ".png", ".gif", ".webp", ".pdf", ".mp3", ".wav", ".bin", ".dat", ".txt",
+      ".001", ".z01",
+    ];
+    const WINDOWS_RESERVED_STEMS = new Set([
+      "CON", "PRN", "AUX", "NUL",
+      "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+      "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+      "COM\u00B9", "COM\u00B2", "COM\u00B3", "LPT\u00B9", "LPT\u00B2", "LPT\u00B3",
+    ]);
+
+    function stripOutputSuffix(raw) {
+      const lower = raw.toLowerCase();
+      for (const suffix of OUTPUT_SUFFIXES) {
+        if (lower.endsWith(suffix) && raw.length > suffix.length) {
+          return raw.slice(0, raw.length - suffix.length);
+        }
       }
+      const partIdx = lower.lastIndexOf(".part");
+      if (partIdx > 0) {
+        const tail = lower.slice(partIdx + 5);
+        if (tail.length > 0 && /^\d+$/.test(tail)) return raw.slice(0, partIdx);
+      }
+      const dotIdx = lower.lastIndexOf(".");
+      if (dotIdx > 0) {
+        const ext = lower.slice(dotIdx + 1);
+        if (ext.length >= 2 && ext.length <= 4 && ext[0] === "r" && /^\d+$/.test(ext.slice(1))) {
+          return raw.slice(0, dotIdx);
+        }
+      }
+      return null;
+    }
+
+    function trimTrailingSpacesAndDots(value) {
+      return value.replace(/[ .\u00A0\u3000]+$/, "");
+    }
+
+    function collapsesToDotDir(value) {
+      let rest = value;
+      while (true) {
+        if (!rest || rest === "." || rest === "..") return true;
+        const ch = rest[rest.length - 1];
+        if (ch === " " || ch === "." || ch === "\u00A0" || ch === "\u3000") {
+          rest = rest.slice(0, -1);
+          continue;
+        }
+        return false;
+      }
+    }
+
+    function isWindowsDeviceName(name) {
+      const stem = (name.split(".")[0] || "").replace(/[ \u00A0\u3000]+$/, "");
+      if (!stem) return false;
+      return WINDOWS_RESERVED_STEMS.has(stem.toUpperCase());
+    }
+
+    function cleanOutputStem(rawTitle) {
+      let s = String(rawTitle || "").trim();
+      while (true) {
+        const trimmed = s.trim();
+        const start = trimmed.lastIndexOf(" (+");
+        if (start >= 0 && trimmed.endsWith(")")) {
+          const inner = trimmed.slice(start + 3, -1);
+          if (inner.length > 0 && /^\d+$/.test(inner)) {
+            s = trimmed.slice(0, start).trim();
+            continue;
+          }
+        }
+        break;
+      }
+      while (true) {
+        const next = stripOutputSuffix(s.trim());
+        if (next == null) break;
+        s = next;
+      }
+      const edge = s.replace(/[<>:"/\\|?*]/g, "_").trim();
+      if (collapsesToDotDir(edge)) return "Unveiled";
+      const trimmed = trimTrailingSpacesAndDots(edge);
+      if (!trimmed || collapsesToDotDir(trimmed)) return "Unveiled";
+      return isWindowsDeviceName(trimmed) ? `_${trimmed}` : trimmed;
+    }
+
+    function computeVisualPlan(draft) {
+      const sources = (ui.boot && ui.boot.packSources) || [];
+      if (!draft || !sources.length) return null;
+      const first = sources[0].name || "archive";
+      const dot = first.lastIndexOf(".");
+      const rawStem = (ui.packStem || "").trim() || (dot > 0 ? first.slice(0, dot) : first);
+      const stem = cleanOutputStem(rawStem);
+      const ownStemOf = (rawName, index) => {
+        const base = String(rawName || "").split(/[\\/]/).pop() || "";
+        const lastDot = base.lastIndexOf(".");
+        const raw = lastDot > 0 ? base.slice(0, lastDot) : base;
+        const cleaned = cleanOutputStem(raw);
+        return cleaned || `part_${String(index).padStart(4, "0")}`;
+      };
+      const splitFileStemExt = rawName => {
+        const base = String(rawName || "").split(/[\\/]/).pop() || "";
+        const lastDot = base.lastIndexOf(".");
+        if (lastDot <= 0) return { fileStem: base, ext: "" };
+        return { fileStem: base.slice(0, lastDot), ext: base.slice(lastDot + 1) };
+      };
+      const extOf = rawName => splitFileStemExt(rawName).ext;
+      const preview = currentPackPreview(draft);
+      const hasPreviewBytes = Boolean(
+        preview
+          && typeof preview.totalBytes === "number"
+          && Number.isFinite(preview.totalBytes)
+          && preview.totalBytes >= 0
+      );
+      const layers = groupStagesIntoLayers(draft);
+      let current = sources.map((s, si) => ({
+        name: s.name || s.path || "file",
+        bytes: sources.length === 1 && s.isDir && hasPreviewBytes
+          ? preview.totalBytes
+          : (Number(s.bytes) || 0),
+        cls: "",
+        ext: s.isDir ? "" : extOf(s.name || s.path || ""),
+        ownStem: ownStemOf(s.name || s.path || "", si),
+      }));
+      let currentCount = current.length;
+      let currentTotalBytes = hasPreviewBytes
+        ? preview.totalBytes
+        : current.reduce((a, b) => a + b.bytes, 0);
+      const steps = [];
+      let tree = { kind: "sources", items: current };
+
+      const curSourcesKey = packSourcesKey(sources);
+      if (ui.packPayloadSources !== curSourcesKey) {
+        ui.packPayloadFormat = null;
+        ui.packPayloadSources = null;
+      }
+      const previewFmt = normalizePayloadFormat(preview && preview.payloadFormat)
+        || (ui.packPayloadSources === curSourcesKey ? normalizePayloadFormat(ui.packPayloadFormat) : null);
+      let remaskPending = Boolean(ui.boot && ui.boot.packReMask);
+      let activeExt = remaskPending
+        ? (previewFmt || (/\.7z$/i.test(first) ? "7z" : /\.rar$/i.test(first) ? "rar" : "zip"))
+        : "zip";
+      layers.forEach((layer, idx) => {
+        const totalIn = currentTotalBytes;
+        const ops = [];
+        let produced = current;
+        let producedCount = currentCount;
+        let producedBytes = totalIn;
+        let node = tree;
+        let drew = false;
+        let ext = activeExt;
+        let layerBin = false;
+        const layerSplits = layer.splits && layer.splits.length
+          ? layer.splits
+          : (layer.split ? [layer.split] : []);
+        const layerCovers = layer.covers && layer.covers.length
+          ? layer.covers
+          : (layer.cover ? [layer.cover] : []);
+        const layerRenames = layer.renames && layer.renames.length
+          ? layer.renames
+          : (layer.rename ? [layer.rename] : []);
+        const stageOrder = (layer.order && layer.order.length)
+          ? layer.order
+          : [layer.compress, ...layerSplits, ...layerCovers, ...layerRenames].filter(Boolean);
+
+        for (const stage of stageOrder) {
+          if (!stage || stage.enabled === false) continue;
+          if (stage.type === "compress") {
+            if (remaskPending) {
+              remaskPending = false;
+              continue;
+            }
+            const fmt = stage.format || "zip";
+            ext = fmt === "seven_z" ? "7z" : fmt === "rar" ? "rar" : "zip";
+            activeExt = ext;
+            layerBin = false;
+            const pwPol = stage.password_policy || draft.password_policy || { type: "none" };
+            const locked = Boolean(pwPol.type && pwPol.type !== "none");
+            ops.push((locked ? "🔒 " : "") + ext.toUpperCase() + (stage.level === "store" ? " (Store)" : ""));
+            produced = [{ name: `${stem}.${ext}`, bytes: producedBytes, cls: idx === 0 ? "is-zip" : "is-wrap", ext, ownStem: stem }];
+            producedCount = 1;
+            node = { kind: idx === 0 ? "inner" : "outer", label: `${stem}.${ext}`, locked, bytes: producedBytes, child: node };
+            drew = true;
+          } else if (stage.type === "split") {
+            const m = stage.mode || {};
+            let rawParts;
+            if (m.mode === "raw_bytes" || m.mode === "rar_volumes") {
+              const chunkBytes = Number(m.bytes) || 4 * 1024 * 1024;
+              rawParts = producedBytes > 0 && chunkBytes > 0
+                ? Math.max(1, Math.ceil(producedBytes / chunkBytes))
+                : 1;
+            } else {
+              rawParts = Math.max(1, Number(m.count) || 2);
+            }
+            const finite = Number.isFinite(rawParts);
+            const realCount = finite ? Math.max(1, Math.floor(rawParts)) : 1;
+            const shown = finite ? Math.min(24, realCount) : 0;
+            const each = finite && realCount > 0 ? Math.round(producedBytes / realCount) : 0;
+            const isRarVol = m.mode === "rar_volumes";
+            const singleExt = layerBin ? "bin" : ext;
+            produced = realCount === 1
+              ? [{ name: `${stem}.${singleExt}`, bytes: each, cls: "is-split", ext: singleExt, ownStem: stem }]
+              : Array.from({ length: shown }, (_, pi) => ({
+                  name: isRarVol ? `${stem}.part${pi + 1}.rar` : `${stem}.part_${String(pi).padStart(4, "0")}`,
+                  bytes: each,
+                  cls: "is-split",
+                  ext: isRarVol ? "rar" : "",
+                  ownStem: isRarVol ? `${stem}.part${pi + 1}` : `part_${String(pi).padStart(4, "0")}`,
+                  isRarVol,
+                }));
+            producedCount = realCount;
+            if (finite) ops.push(`×${realCount}`);
+            node = {
+              kind: "split",
+              label: finite ? `${t("pack.stageSplit")} (×${realCount})` : t("pack.stageSplit"),
+              count: realCount,
+              parts: produced.map(x => x.name),
+              child: node,
+            };
+            drew = true;
+          } else if (stage.type === "carrier_prepend" && stage.carrier_path) {
+            layerBin = true;
+            const cname = stage.carrier_path.split(/[\\/]/).pop() || "cover";
+            produced = produced.map((it, pi) => ({
+              name: producedCount > 1 ? `${stem}.part_${String(pi).padStart(4, "0")}` : `${stem}.bin`,
+              bytes: it.bytes,
+              cls: "is-final",
+              ext: "",
+              ownStem: producedCount > 1 ? (it.ownStem || `part_${String(pi).padStart(4, "0")}`) : stem,
+            }));
+            ops.push(cname);
+            node = { kind: "final", label: produced[0] ? produced[0].name : cname, child: node };
+            drew = true;
+          } else if (stage.type === "strip_pk") {
+            layerBin = true;
+            produced = produced.map((it, pi) => ({
+              name: producedCount > 1 ? `${stem}.part_${String(pi).padStart(4, "0")}` : `${stem}.bin`,
+              bytes: it.bytes,
+              cls: "is-final",
+              ext: "",
+              ownStem: producedCount > 1 ? (it.ownStem || `part_${String(pi).padStart(4, "0")}`) : stem,
+            }));
+            ops.push(t("pack.stageStrip"));
+            node = { kind: "final", label: produced[0] ? produced[0].name : `${stem}.bin`, child: node };
+            drew = true;
+          } else if (stage.type === "rename") {
+            const pat = stage.pattern || { pattern: "keep_stem" };
+            const hasSuffix = stage.suffix !== null && stage.suffix !== undefined;
+            const noExt = stage.suffix === "";
+            const end = hasSuffix ? String(stage.suffix) : "";
+            const fmtName = (base, curExt) => noExt ? base : `${base}.${hasSuffix ? end : curExt}`;
+            produced = produced.map((it, pi) => {
+              const curExt = it.ext || ext;
+              let nm = it.name;
+              let base = null;
+              if (pat.pattern === "sequential") {
+                const prefix = pat.prefix == null ? "part" : String(pat.prefix);
+                const pad = pat.pad == null ? 2 : Math.max(0, Number(pat.pad) || 0);
+                base = `${prefix}${String(pi + 1).padStart(pad, "0")}`;
+                nm = fmtName(base, curExt);
+              } else if (pat.pattern === "uuid") {
+                base = `uuid-${String(pi + 1).padStart(4, "0")}`;
+                nm = fmtName(base, curExt);
+              } else if (pat.pattern === "random_hex") {
+                const n = Math.max(0, Math.floor(Number(pat.bytes) || 0));
+                let hexBody = "";
+                if (n > 0) {
+                  const len = Math.min(16, n * 2);
+                  const tail = pi.toString(16).padStart(2, "0");
+                  const seed = "a1b2c3d4e5f60718";
+                  hexBody = (seed.slice(0, Math.max(0, len - 2)) + tail).slice(-len);
+                }
+                base = hexBody;
+                nm = fmtName(base, curExt);
+              } else if (pat.pattern === "custom") {
+                const rawCustom = (pat.name || "").trim();
+                const cn = rawCustom ? (cleanOutputStem(rawCustom) || "archive") : "archive";
+                base = producedCount > 1 ? `${cn}_${String(pi + 1).padStart(2, "0")}` : cn;
+                nm = fmtName(base, curExt);
+              } else if (it.isRarVol && producedCount > 1) {
+                nm = it.name;
+              } else {
+                const cleaned = producedCount > 1 && it.ownStem ? cleanOutputStem(it.ownStem) : "";
+                base = producedCount > 1
+                  ? (cleaned || `part_${String(pi).padStart(4, "0")}`)
+                  : stem;
+                nm = fmtName(base, curExt);
+              }
+              const { fileStem: nextStem, ext: nextExt } = splitFileStemExt(nm);
+              const nextIsRarVol = Boolean(it.isRarVol && producedCount > 1 && pat.pattern === "keep_stem");
+              return { ...it, name: nm, cls: "is-final", ext: nextExt, ownStem: nextStem, isRarVol: nextIsRarVol };
+            });
+            if (hasSuffix && !noExt) ops.push(`.${end}`);
+            else if (pat.pattern === "custom" && (pat.name || "").trim()) ops.push(cleanOutputStem(pat.name) || "archive");
+            node = { kind: "final", label: produced[0] ? produced[0].name : stem, child: node };
+            drew = true;
+          }
+        }
+        if (!drew) return;
+        steps.push({ layerIdx: idx, ops, outputs: produced, outputCount: producedCount, totalBytes: producedBytes });
+        current = produced;
+        currentCount = producedCount;
+        currentTotalBytes = producedBytes;
+        tree = node;
+      });
+      return { sources, steps, finals: current, outputCount: currentCount, totalBytes: currentTotalBytes, tree };
+    }
+
+    function warningKey(diag) {
+      const code = (diag && (diag.code || (diag.message && diag.message.key))) || "";
+      const stage = diag && Number.isInteger(diag.stageIndex) ? diag.stageIndex : "";
+      return `${stage}:${code}`;
+    }
+
+    function warningKeysOf(diags) {
+      return (diags || [])
+        .filter(d => d && d.severity === "warning")
+        .map(warningKey);
+    }
+
+    function fillPackCheck(draft) {
+      const box = document.getElementById("packCheck");
+      if (!box) {
+        ui.packShownWarnings = [];
+        ui.packShownWarningsSnap = null;
+        return;
+      }
+      box.replaceChildren();
+      const target = draft || ensurePackDraft();
+      const preview = currentPackPreview(target);
+      const pending = isPackPreviewPending(target);
+      const diags = (preview && preview.diagnostics) || [];
+      const checkVisible = ui.activeTab === "pack" && !(ui.boot && ui.boot.miniOrb);
+      ui.packShownWarnings = checkVisible && preview ? warningKeysOf(diags) : [];
+      ui.packShownWarningsSnap = checkVisible && preview ? packInputSnapshot(target) : null;
+      if (diags.length) {
+        const errors = el("div", "stack-sm");
+        errors.id = "packDryErrors";
+        for (const diag of diags) errors.appendChild(diagRow(diag));
+        box.appendChild(errors);
+      }
+      const plan = computeVisualPlan(target);
+      if (!plan) {
+        box.appendChild(el("div", "text-mut", t("pack.previewEmpty")));
+        return;
+      }
+      if (!pending && !diags.some(d => d.severity === "error")) {
+        box.appendChild(el("div", "pack-health-ok", "✓ " + t("pack.previewReady", { count: plan.outputCount })));
+      }
+      const canvas = el("div", "pack-diagram");
+      if (ui.packDiagramMode === "nested") {
+        const renderBox = node => {
+          if (node.kind === "sources") {
+            const w = el("div", "");
+            for (const it of node.items) {
+              const leaf = el("div", "pack-nest-leaf");
+              leaf.append(el("span", "truncate", "📄 " + it.name), el("span", "text-mut", fmtBytes(it.bytes)));
+              w.appendChild(leaf);
+            }
+            return w;
+          }
+          const b = el("div", "pack-nest-box is-" + node.kind);
+          const hd = el("div", "pack-nest-head");
+          const icon = node.kind === "final" ? "🖼️ " : node.kind === "split" ? "✂️ " : node.locked ? "🔒 " : "📦 ";
+          hd.appendChild(el("span", "mono truncate", icon + node.label));
+          b.appendChild(hd);
+          if (node.parts) {
+            for (const pt of node.parts.slice(0, 4)) b.appendChild(el("div", "pack-nest-leaf mono", pt));
+          }
+          if (node.child) b.appendChild(renderBox(node.child));
+          return b;
+        };
+        canvas.appendChild(renderBox(plan.tree));
+      } else {
+        const inStage = el("div", "pack-diag-stage");
+        const ih = el("div", "pack-diag-head");
+        ih.appendChild(el("span", "", t("pack.previewInput")));
+        inStage.appendChild(ih);
+        const iFiles = el("div", "pack-diag-files");
+        for (const s of plan.sources.slice(0, 4)) iFiles.appendChild(el("span", "pack-diag-pill truncate", s.name));
+        inStage.appendChild(iFiles);
+        canvas.appendChild(inStage);
+
+        plan.steps.forEach((step, idx) => {
+          const isFinal = idx === plan.steps.length - 1;
+          const arr = el("div", "pack-diag-arrow");
+          arr.append(document.createTextNode("↓ "), el("span", "pack-diag-badge", step.ops.join(" → ")));
+          canvas.appendChild(arr);
+
+          const st = el("div", "pack-diag-stage" + (isFinal ? " is-final" : ""));
+          const sh = el("div", "pack-diag-head");
+          sh.appendChild(el("span", "", isFinal ? t("pack.previewFinal") : t("pack.layerInner", { n: step.layerIdx + 1 })));
+          st.appendChild(sh);
+          const fl = el("div", "pack-diag-files");
+          for (const f of step.outputs.slice(0, 4)) fl.appendChild(el("span", "pack-diag-pill mono " + f.cls, f.name));
+          st.appendChild(fl);
+          canvas.appendChild(st);
+        });
+      }
+      box.appendChild(canvas);
     }
 
     function diagRow(diag) {
@@ -1962,10 +3142,7 @@
       if (diag.quickFix) {
         const btn = el("button", "btn btn-secondary btn-xs", diag.quickFix === "set_level_store" ? t("pack.fixStore") : t("pack.fixSequential"));
         btn.type = "button";
-        btn.addEventListener("click", ev => {
-          ev.stopPropagation();
-          applyQuickFix(diag);
-        });
+        btn.addEventListener("click", ev => { ev.stopPropagation(); applyQuickFix(diag); });
         row.appendChild(btn);
       }
       return row;
@@ -1978,12 +3155,9 @@
       if (diag.quickFix === "set_level_store" && stage && stage.type === "compress") stage.level = "store";
       if (diag.quickFix === "switch_to_sequential") {
         const target = stage && stage.type === "rename" ? stage : draft.stages.find(s => s.type === "rename");
-        if (target) target.pattern = { pattern: "sequential", prefix: "part", pad: 4 };
-        else draft.stages.push({ type: "rename", enabled: true, pattern: { pattern: "sequential", prefix: "part", pad: 4 }, suffix: null });
+        if (target) target.pattern = { pattern: "sequential", prefix: "part", pad: 2 };
       }
-      ui.packPreview = null;
-      renderMain();
-      refreshPackPreview();
+      rerenderPackEdit();
     }
 
     function fillPackDrawer() {
@@ -1999,7 +3173,20 @@
       drawer.replaceChildren();
       drawer.appendChild(el("div", "settings-title", t("pack.done")));
       if (share.vaultSaveError || share.secret) {
-        drawer.appendChild(el("div", "pack-note", t("pack.vaultSaveWarn")));
+        const warnRow = el("div", "row-between");
+        warnRow.appendChild(el("div", "pack-note", t("pack.vaultSaveWarn")));
+        const dismiss = el("button", "btn btn-secondary btn-xs", t("btn.close"));
+        dismiss.type = "button";
+        dismiss.id = "packDismissSecret";
+        dismiss.addEventListener("click", async () => {
+          const res = await api().dismiss_pack_secret();
+          if (ui.packResult) {
+            ui.packResult = Object.assign({}, ui.packResult, { secret: null, vaultSaveError: null });
+          }
+          if (res && res.state) await useState(res.state);
+        });
+        warnRow.appendChild(dismiss);
+        drawer.appendChild(warnRow);
         if (share.secret) drawer.appendChild(el("div", "mono break-all", share.secret));
       }
       const card = el("pre", "pack-card");
@@ -2008,8 +3195,16 @@
       const row = el("div", "row");
       const open = el("button", "btn btn-secondary btn-xs", t("btn.openFolder"));
       const undo = el("button", "btn btn-secondary btn-xs", t("pack.undo"));
-      const copy = el("button", "btn btn-primary btn-xs", t("pack.copyCard"));
-      for (const btn of [open, undo, copy]) btn.type = "button";
+      const buttons = [open, undo];
+      if (ui.boot && ui.boot.canRestorePackSources) {
+        const restore = el("button", "btn btn-secondary btn-xs", t("pack.restoreSources"));
+        restore.type = "button";
+        restore.addEventListener("click", async () => {
+          await runPackMutation(() => api().restore_pack_sources());
+        });
+        buttons.push(restore);
+      }
+      for (const btn of [open, undo]) btn.type = "button";
       open.addEventListener("click", () => api().open_path(share.outputDir || share.output_dir || ""));
       undo.addEventListener("click", async () => {
         const id = share.recordId || share.record_id;
@@ -2019,68 +3214,264 @@
         if (res.skipped) toast(t("history.partialUndo", { count: res.skipped }), "warn");
         else if (res.ok) toast(t("toast.undone", { title: res.title || "" }), "success");
       });
-      copy.addEventListener("click", async () => {
-        const res = await api().copy_share_card();
-        if (res && res.text && !res.copied) copyText(res.text);
-        else toast(t("toast.copied"));
-      });
-      row.append(open, undo, copy);
+      row.append(...buttons);
       drawer.appendChild(row);
     }
 
-    async function refreshPackPreview() {
-      if (!api() || !api().preview_pack) return;
+    function packInputSnapshot(draft) {
+      const sources = ((ui.boot && ui.boot.packSources) || []).map(s => (typeof s === "string" ? s : ((s && s.path) || "")));
+      let draftSnap = null;
+      if (draft) {
+        draftSnap = Object.assign({}, draft);
+        delete draftSnap.name;
+      }
+      return JSON.stringify({
+        draft: draftSnap,
+        dest: ui.packDest || "",
+        stem: ui.packStem || "",
+        sources,
+        reMask: isPackReMask(),
+      });
+    }
+
+    async function refreshPackPreview(counted = false) {
+      if (!api() || !api().preview_pack) {
+        if (counted) {
+          ui.packPreviewPending = Math.max(0, ui.packPreviewPending - 1);
+          if (ui.packPreviewPending === 0) {
+            if (ui.activeTab === "pack") fillPackCheck(ensurePackDraft());
+            renderOrb();
+          }
+        }
+        return false;
+      }
       const draft = ensurePackDraft();
-      if (!draft) return;
-      const res = await api().preview_pack(draft, ui.packDest, ui.packStem);
-      ui.packPreview = res;
-      const errors = ((res && res.diagnostics) || []).filter(d => d.severity === "error");
-      if (errors.length) ui.packInsp = "check";
-      if (ui.activeTab === "pack") renderMain();
+      if (!draft) {
+        if (counted) {
+          ui.packPreviewPending = Math.max(0, ui.packPreviewPending - 1);
+          if (ui.packPreviewPending === 0) {
+            if (ui.activeTab === "pack") fillPackCheck(ensurePackDraft());
+            renderOrb();
+          }
+        }
+        return false;
+      }
+      if (!counted) {
+        ui.packPreviewPending += 1;
+        if (ui.activeTab === "pack") fillPackCheck(draft);
+        renderOrb();
+      }
+      const beforeSnap = packInputSnapshot(draft);
+      const beforeSourcesKey = packSourcesKey();
+      const previewGen = ++ui.packPreviewGen;
+      const draftPayload = JSON.parse(JSON.stringify(draft));
+      const destPayload = ui.packDest || "";
+      const stemPayload = ui.packStem || "";
+      let res;
+      try {
+        res = await api().preview_pack(draftPayload, destPayload, stemPayload);
+      } catch (err) {
+        ui.packPreviewPending = Math.max(0, ui.packPreviewPending - 1);
+        if (ui.packPreviewPending === 0) {
+          if (ui.activeTab === "pack") fillPackCheck(ensurePackDraft());
+          renderOrb();
+        }
+        throw err;
+      }
+      ui.packPreviewPending = Math.max(0, ui.packPreviewPending - 1);
+      if (packInputSnapshot(ensurePackDraft()) !== beforeSnap || packSourcesKey() !== beforeSourcesKey) {
+        if (ui.packPreviewPending === 0) {
+          if (ui.activeTab === "pack") fillPackCheck(ensurePackDraft());
+          renderOrb();
+        }
+        return false;
+      }
+      if (ui.packPreviewGen !== previewGen) {
+        if (ui.packPreviewPending === 0) {
+          if (ui.activeTab === "pack") fillPackCheck(ensurePackDraft());
+          renderOrb();
+        }
+        return false;
+      }
+      rememberPackPreview(res, beforeSnap, beforeSourcesKey);
+      if (ui.activeTab === "pack") fillPackCheck(ensurePackDraft());
+      renderOrb();
+      return true;
     }
 
     async function runPack() {
+      if (pendingPackSecret()) {
+        toast(t("pack.vaultSaveWarn"), "warn");
+        return "check";
+      }
       const draft = ensurePackDraft();
       if (!draft || !draft.id) { toast(t("pack.missingRecipe"), "error"); return; }
       if (!(ui.boot.packSources || []).length) { toast(t("pack.needSources"), "warn"); return; }
+      const beforeSnap = packInputSnapshot(draft);
+      const draftPayload = JSON.parse(JSON.stringify(draft));
+      const destPayload = ui.packDest || "";
+      const stemPayload = ui.packStem || "";
+      const sourcesPayload = ((ui.boot && ui.boot.packSources) || []).map(s => (typeof s === "string" ? s : ((s && s.path) || "")));
+      const reMaskPayload = isPackReMask();
+      const beforePasswords = capturePackPasswords(draft, reMaskPayload);
+      const beforePasswordsSnap = JSON.stringify(beforePasswords);
+      const beforePromptState = snapshotPackPromptState();
       if (api().preview_pack) {
-        const preview = await api().preview_pack(draft, ui.packDest, ui.packStem);
-        ui.packPreview = preview;
-        const errors = ((preview && preview.diagnostics) || []).filter(d => d.severity === "error");
-        if (errors.length) {
-          ui.packInsp = "check";
-          renderMain();
+        const shownWarnings = new Set(
+          ui.activeTab === "pack"
+            && !(ui.boot && ui.boot.miniOrb)
+            && ui.packShownWarningsSnap === beforeSnap
+            ? (ui.packShownWarnings || [])
+            : []
+        );
+        const finishCountBeforePreview = ui.packFinishCount;
+        const previewGenBeforePreview = ++ui.packPreviewGen;
+        ui.packPreviewPending += 1;
+        if (ui.activeTab === "pack") fillPackCheck(draft);
+        renderOrb();
+        let preview;
+        try {
+          preview = await api().preview_pack(draftPayload, destPayload, stemPayload);
+        } catch (err) {
+          ui.packPreviewPending = Math.max(0, ui.packPreviewPending - 1);
+          if (ui.packPreviewPending === 0) {
+            if (ui.activeTab === "pack") fillPackCheck(ensurePackDraft());
+            renderOrb();
+          }
+          throw err;
+        }
+        ui.packPreviewPending = Math.max(0, ui.packPreviewPending - 1);
+        if (pendingPackSecret()) {
+          if (ui.packPreviewPending === 0) {
+            if (ui.activeTab === "pack") fillPackCheck(ensurePackDraft());
+            renderOrb();
+          }
+          toast(t("pack.vaultSaveWarn"), "warn");
           return "check";
         }
+        if (ui.packFinishCount !== finishCountBeforePreview || ui.packPreviewGen !== previewGenBeforePreview) {
+          if (ui.packPreviewPending === 0) {
+            if (ui.activeTab === "pack") fillPackCheck(ensurePackDraft());
+            renderOrb();
+          }
+          return;
+        }
+        const afterDraft = ensurePackDraft();
+        const afterSnap = packInputSnapshot(afterDraft);
+        const afterPasswordsSnap = JSON.stringify(capturePackPasswords(afterDraft, isPackReMask()));
+        if (afterSnap !== beforeSnap || afterPasswordsSnap !== beforePasswordsSnap) {
+          if (ui.packPreviewSnap !== afterSnap) clearPackPreview();
+          if (ui.packPreviewPending === 0) {
+            if (ui.activeTab === "pack") fillPackCheck(afterDraft);
+            renderOrb();
+          }
+          return;
+        }
+        draftPayload.name = afterDraft.name;
+        rememberPackPreview(preview, beforeSnap, packSourcesKey());
+        const diags = (preview && preview.diagnostics) || [];
+        const errors = diags.filter(d => d && d.severity === "error");
+        const unseenWarning = warningKeysOf(diags).some(key => !shownWarnings.has(key));
+        if (errors.length || unseenWarning) {
+          fillPackCheck(draft);
+          renderOrb();
+          return "check";
+        }
+        if (ui.packPreviewPending === 0) {
+          if (ui.activeTab === "pack") fillPackCheck(afterDraft);
+          renderOrb();
+        }
       }
-      const prompted = draft.password_policy?.type === "prompt_each_time" ? ui.packPrompt || "" : null;
-      const needsPassword = prompted !== null && (!prompted.trim() || prompted !== prompted.trim());
-      if (needsPassword) {
-        ui.packInsp = "output";
-        renderMain();
-        const field = document.getElementById("packPassword");
-        if (field) field.focus();
+      const { prompted, layerPasswords } = beforePasswords;
+      if (layerPasswords.some(p => p !== null && (!p.trim() || p !== p.trim()))) {
         toast(t("pack.pwPrompt"), "warn");
         return "output";
       }
-      const res = await api().pack_jobs_async(draft, ui.packDest, ui.packStem, prompted);
-      if (res && res.status === "password") ui.packInsp = "output";
-      if (res && res.state) await useState(res.state);
-      if (res && res.status === "password") {
-        const field = document.getElementById("packPassword");
-        if (field) field.focus();
+      if (prompted != null && (!prompted.trim() || prompted !== prompted.trim())) {
         toast(t("pack.pwPrompt"), "warn");
         return "output";
       }
-      if (res && res.status === "vault_locked") {
-        toast(t("pack.vaultLocked"), "error");
-        return "check";
+      const finishCountBefore = ui.packFinishCount;
+      const res = await api().pack_jobs_async(
+        draftPayload,
+        destPayload,
+        stemPayload,
+        prompted,
+        layerPasswords,
+        sourcesPayload,
+        reMaskPayload,
+      );
+      let applyStartState = ui.packFinishCount === finishCountBefore || isNewerState(res && res.state);
+      let clearedPrompts = false;
+      if (res && res.started) {
+        const startedId = res.packId ?? null;
+        const isOlderThanStarted = typeof startedId === "number"
+          && typeof ui.packStartedId === "number"
+          && startedId < ui.packStartedId;
+        const isOlderThanFinished = typeof startedId === "number"
+          && typeof ui.packLatestFinishId === "number"
+          && startedId < ui.packLatestFinishId;
+        const isAlreadyFinished = typeof startedId === "number"
+          && typeof ui.packLatestFinishId === "number"
+          && startedId <= ui.packLatestFinishId;
+        if (!isOlderThanStarted && !isOlderThanFinished && snapshotPackPromptState() === beforePromptState) {
+          clearedPrompts = Boolean(ui.packPrompt || Object.values(ui.packLayerPrompts || {}).some(Boolean));
+          clearPackPasswords();
+        }
+        if (startedId !== null && ui.packEarlyFinishes.has(startedId)) {
+          const early = ui.packEarlyFinishes.get(startedId);
+          ui.packEarlyFinishes.delete(startedId);
+          if (ui.packStartedId === startedId) {
+            ui.packStartedSnap = null;
+            ui.packStartedId = null;
+          }
+          applyStartState = false;
+          if (!isOlderThanStarted && !isOlderThanFinished) {
+            applyPackFinishResult(early, beforeSnap, true);
+          }
+        } else if (isOlderThanStarted || isAlreadyFinished) {
+          applyStartState = false;
+        } else {
+          ui.packStartedSnap = beforeSnap;
+          ui.packStartedId = startedId;
+        }
       }
-      if (res && res.status === "missing_recipe") {
-        toast(t("pack.missingRecipe"), "error");
-        return "check";
-      }
+      const appliedStartState = applyStartState && res && res.state ? await useState(res.state) : false;
+      if (!appliedStartState && clearedPrompts && ui.boot) renderAll();
+      if (res && res.status === "password") { toast(t("pack.pwPrompt"), "warn"); return "output"; }
+      if (res && res.status === "vault_locked") { toast(t("pack.vaultLocked"), "error"); return "check"; }
+      if (res && res.status === "missing_recipe") { toast(t("pack.missingRecipe"), "error"); return "check"; }
       if (res && res.status === "no_sources") toast(t("pack.needSources"), "warn");
+    }
+
+    function applyPackFinishResult(payload, startedSnap, renderUpdates) {
+      const diags = (payload && payload.diagnostics) || [];
+      const curSnap = packInputSnapshot(ensurePackDraft());
+      const sameDraft = startedSnap !== null && curSnap === startedSnap;
+      if (sameDraft) {
+        ui.packResult = payload || null;
+        ui.packResultSnap = startedSnap;
+        if (diags.length) {
+          const prevInsp = ui.packInsp;
+          if (diags.some(d => d.severity === "error")) ui.packInsp = "check";
+          ui.packPreview = Object.assign({}, currentPackPreview(ensurePackDraft()) || {}, { diagnostics: diags });
+          ui.packPreviewSnap = startedSnap;
+          ui.packPreviewGen += 1;
+          if (renderUpdates) {
+            if (ui.packInsp !== prevInsp) renderAll();
+            else {
+              fillPackCheck(ensurePackDraft());
+              renderOrb();
+            }
+          }
+        } else if (renderUpdates) {
+          renderOrb();
+        }
+      } else if (ui.packResultSnap !== curSnap) {
+        ui.packResult = payload ? Object.assign({}, payload, { diagnostics: [] }) : null;
+        ui.packResultSnap = null;
+        if (renderUpdates) renderOrb();
+      }
     }
 
     function fillSettingsRecipes() {
@@ -2294,8 +3685,27 @@
         await useState(res.state);
       }));
       document.querySelectorAll("[data-set]").forEach(el => el.addEventListener("change", async () => {
-        const res = await api().update_settings({ [el.dataset.set]: el.value });
-        await useState(res.state);
+        const key = el.dataset.set;
+        const val = el.value;
+        if (key === "default_recipe_id") {
+          const deleteGen = recipeDeleteGen(val);
+          await enqueuePackRecipeOp(async () => {
+            if (recipeDeleteGen(val) !== deleteGen || !(ui.boot.recipes || []).find(r => r.id === val)) {
+              if (ui.activeTab === "settings") fillSettingsRecipes();
+              return;
+            }
+            let res;
+            try {
+              res = await api().update_settings({ default_recipe_id: val });
+            } catch {
+              res = null;
+            }
+            if (res && res.state) await useState(res.state);
+          });
+          return;
+        }
+        const res = await api().update_settings({ [key]: val });
+        if (res && res.state) await useState(res.state);
       }));
       document.querySelectorAll("[data-set-num]").forEach(el => el.addEventListener("change", async () => {
         const res = await api().update_settings({ [el.dataset.setNum]: Number(el.value) });
@@ -2333,88 +3743,241 @@
         const res = await api().pick_pack_dest();
         if (res && res.path) {
           ui.packDest = res.path;
-          renderMain();
+          rerenderPackEdit();
         }
       });
       bind("packAddFiles", "click", async () => {
-        const res = await api().add_pack_sources();
-        if (res && res.state) await useState(res.state);
+        await addPackSources();
       });
       bind("packAddFolder", "click", async () => {
-        const res = await api().add_pack_sources("folder");
-        if (res && res.state) await useState(res.state);
+        await addPackSources("folder");
       });
       bind("packRemask", "click", async () => {
-        const res = await api().set_pack_re_mask(!ui.boot.packReMask);
-        if (res.state) await useState(res.state);
-      });
-      bind("packRecipeSelect", "change", e => {
-        ui.packRecipeId = e.target.value;
-        ui.packDraft = null;
-        ui.packPreview = null;
-        renderMain();
+        const finishCountBefore = ui.packFinishCount;
+        clearPackPreview();
+        await runPackMutation(() => api().set_pack_re_mask(!ui.boot.packReMask));
+        const curDraft = ensurePackDraft();
+        if (ui.packFinishCount !== finishCountBefore && hasCurrentPackDiags(curDraft)) {
+          return;
+        }
+        if (curDraft && syncSplitModesForFormat(curDraft) && ui.activeTab === "pack") {
+          renderMain();
+        }
+        const snapBeforePreview = curDraft ? packInputSnapshot(curDraft) : null;
+        if (!await refreshPackPreview()) return;
+        const afterDraft = ensurePackDraft();
+        if (!afterDraft || packInputSnapshot(afterDraft) !== snapBeforePreview) {
+          return;
+        }
+        if (syncSplitModesForFormat(afterDraft)) {
+          clearPackPreview();
+          const previewing = canPreviewPack();
+          if (previewing) ui.packPreviewPending += 1;
+          if (ui.activeTab === "pack") renderMain();
+          renderOrb();
+          if (previewing) await refreshPackPreview(true);
+        }
       });
       bind("packSave", "click", async () => {
         const draft = ensurePackDraft();
         if (!draft) return;
         if (draft.builtin) { toast(t("pack.builtinLocked"), "warn"); return; }
-        const res = await api().save_recipe(draft);
-        if (res.state) await useState(res.state);
+        if (packRecipeBody(draft) !== ui.packDraftBody) ui.packDraftDirty = true;
+        const payload = JSON.parse(JSON.stringify(draft));
+        const { gen, tracker, deleteGen, opKey } = beginPackRecipeOp(payload.id);
+        await enqueuePackRecipeOp(async () => {
+          if (recipeDeleteGen(payload.id) !== deleteGen) {
+            finishPackRecipeOp(opKey, tracker, gen);
+            return;
+          }
+          const persistedBefore = (ui.boot.recipes || []).find(r => r.id === payload.id);
+          if (!persistedBefore || persistedBefore.builtin) {
+            finishPackRecipeOp(opKey, tracker, gen);
+            return;
+          }
+          payload.name = persistedBefore.name;
+          await runPackRecipeWrite(payload.id, payload, { gen, tracker, opKey });
+        });
       });
-      bind("packSaveAs", "click", async () => {
+      bind("packCreate", "click", async () => {
+        const named = window.prompt(t("pack.create"), "");
+        if (named == null || !named.trim()) return;
+        const name = Array.from(named.trim()).slice(0, 64).join("");
+        const selectCountBefore = ui.packRecipeSelectCount;
+        await enqueuePackRecipeOp(async () => {
+          const fresh = {
+            schema_version: 1,
+            id: freshRecipeId(name),
+            name,
+            builtin: false,
+            pinned_slot: null,
+            bundle_mode: "single_bundle",
+            conflict_policy: "auto_suffix",
+            password_policy: { type: "none" },
+            verify_before_promote: true,
+            auto_copy_share_card: false,
+            stages: [{ type: "compress", enabled: true, format: "zip", level: "normal", encrypt_headers: false, exclude_globs: [], strip_metadata: false, rar_recovery_pct: null, password_policy: null }],
+          };
+          let res;
+          try {
+            res = await api().save_recipe(fresh);
+          } catch {
+            res = null;
+          }
+          if (res && res.ok === false) { toast(t("pack.invalidRecipe"), "error"); return; }
+          if (!res) return;
+          ui.packAllocatedIds.add(fresh.id);
+          const applied = await applyPackRecipeState(res.state, fresh.id, true, selectCountBefore);
+          if (applied && ((ui.boot && ui.boot.packSources) || []).length) {
+            await refreshPackPreview();
+          }
+        });
+      });
+      bind("packRename", "click", async () => {
         const draft = ensurePackDraft();
-        if (!draft) return;
-        const named = window.prompt(t("pack.saveAs"), draft.name || "");
-        if (named == null) return;
-        const name = named.trim();
-        if (!name) return;
-        const copy = JSON.parse(JSON.stringify(draft));
-        copy.id = freshRecipeId(name);
-        copy.name = Array.from(name).slice(0, 64).join("");
-        copy.builtin = false;
-        copy.pinned_slot = null;
-        copy.verify_before_promote = draft.verify_before_promote !== false;
-        copy.auto_copy_share_card = draft.auto_copy_share_card === true;
-        const res = await api().save_recipe(copy);
-        if (res && res.ok === false) {
-          toast(t(res.error === "missing_recipe" ? "pack.missingRecipe" : "pack.invalidRecipe"), "error");
-          return;
-        }
-        ui.packRecipeId = copy.id;
-        ui.packDraft = null;
-        if (res && res.state) await useState(res.state);
+        if (!draft || draft.builtin) { toast(t("pack.builtinLocked"), "warn"); return; }
+        const savedRecipe = ((ui.boot && ui.boot.recipes) || []).find(r => r.id === draft.id);
+        if (!savedRecipe || savedRecipe.builtin) { toast(t("pack.builtinLocked"), "warn"); return; }
+        const named = window.prompt(t("pack.renameBtn"), draft.name || "");
+        if (named == null || !named.trim()) return;
+        const recipeId = savedRecipe.id;
+        const nextName = Array.from(named.trim()).slice(0, 64).join("");
+        draft.name = nextName;
+        const rename = { gen: ++ui.packRenameGen, draft, previousName: savedRecipe.name, nextName };
+        ui.packRenameLatest.set(recipeId, rename.gen);
+        const { gen, tracker, deleteGen, opKey } = beginPackRecipeOp(recipeId);
+        await enqueuePackRecipeOp(async () => {
+          if (recipeDeleteGen(recipeId) !== deleteGen) {
+            finishPackRecipeOp(opKey, tracker, gen);
+            return;
+          }
+          const persistedBefore = (ui.boot.recipes || []).find(r => r.id === recipeId);
+          if (!persistedBefore || persistedBefore.builtin) {
+            finishPackRecipeOp(opKey, tracker, gen);
+            return;
+          }
+          const payload = JSON.parse(JSON.stringify(persistedBefore));
+          payload.name = nextName;
+          await runPackRecipeWrite(recipeId, payload, { gen, tracker, opKey, rename });
+        });
       });
       bind("packDuplicate", "click", async () => {
         const draft = ensurePackDraft();
         if (!draft) return;
-        const res = await api().duplicate_recipe(draft.id);
-        if (res && res.id) { ui.packRecipeId = res.id; ui.packDraft = null; }
-        if (res && res.state) await useState(res.state);
+        const sourceId = draft.id;
+        const deleteGen = recipeDeleteGen(sourceId);
+        const selectCountBefore = ui.packRecipeSelectCount;
+        await enqueuePackRecipeOp(async () => {
+          if (recipeDeleteGen(sourceId) !== deleteGen) return;
+          const source = (ui.boot.recipes || []).find(r => r.id === sourceId);
+          if (!source) return;
+          let res;
+          try {
+            res = await api().duplicate_recipe(sourceId, [...ui.packAllocatedIds]);
+          } catch {
+            res = null;
+          }
+          if (!res || res.ok === false) {
+            if (res && res.state) await useState(res.state);
+            return;
+          }
+          if (res.id) ui.packAllocatedIds.add(res.id);
+          const applied = await applyPackRecipeState(res.state, res.id, Boolean(res.id), selectCountBefore);
+          if (applied && ((ui.boot && ui.boot.packSources) || []).length) {
+            await refreshPackPreview();
+          }
+        });
       });
-      bind("packImport", "click", async () => {
-        const res = await api().import_recipe();
-        if (res && res.state) await useState(res.state);
-      });
-      bind("packExport", "click", async () => {
+      bind("packSetDefault", "click", async () => {
         const draft = ensurePackDraft();
         if (!draft) return;
-        await api().export_recipe(draft.id);
+        const targetId = draft.id;
+        const deleteGen = recipeDeleteGen(targetId);
+        await enqueuePackRecipeOp(async () => {
+          if (recipeDeleteGen(targetId) !== deleteGen) return;
+          if (!(ui.boot.recipes || []).find(r => r.id === targetId)) return;
+          let res;
+          try {
+            res = await api().update_settings({ default_recipe_id: targetId });
+          } catch {
+            res = null;
+          }
+          if (res && res.state) await useState(res.state);
+          if (!res || res.ok === false) return;
+          toast(t("pack.defaultSet"), "success");
+        });
       });
-      bind("packAddStageBtn", "click", () => {
-        const menu = document.getElementById("packAddMenu");
-        if (menu) menu.classList.toggle("hidden");
+      bind("packDelete", "click", async () => {
+        const draft = ensurePackDraft();
+        if (!draft || draft.builtin) { toast(t("pack.builtinLocked"), "warn"); return; }
+        const deletedId = draft.id;
+        const selectCountBefore = ui.packRecipeSelectCount;
+        const { gen, tracker, deleteGen, opKey } = beginPackRecipeOp(deletedId);
+        await enqueuePackRecipeOp(async () => {
+          if (recipeDeleteGen(deletedId) !== deleteGen) {
+            finishPackRecipeOp(opKey, tracker, gen);
+            return;
+          }
+          const persistedBefore = (ui.boot.recipes || []).find(r => r.id === deletedId);
+          if (!persistedBefore || persistedBefore.builtin) {
+            finishPackRecipeOp(opKey, tracker, gen);
+            return;
+          }
+          const finishCount = ui.packFinishCount;
+          let res;
+          try {
+            res = await api().delete_recipe(deletedId);
+          } catch {
+            res = null;
+          }
+          if (!res || res.ok === false) {
+            if (res && res.state) await useState(res.state);
+            if (res && (res.error === "missing recipe" || res.error === "builtin recipe is immutable")) {
+              toast(t("pack.invalidRecipe"), "error");
+            }
+            if (tracker.latestGen === gen) {
+              const hadSuccess = tracker.hadSuccess;
+              finishPackRecipeOp(opKey, tracker, gen);
+              if (hadSuccess) {
+                const before = packInputSnapshot(ensurePackDraft());
+                syncPackDraftFromPersisted(deletedId);
+                if (packInputSnapshot(ensurePackDraft()) !== before
+                    && !(ui.packFinishCount !== finishCount && hasCurrentPackDiags(ensurePackDraft()))
+                    && ((ui.boot && ui.boot.packSources) || []).length) {
+                  await refreshPackPreview();
+                }
+              }
+            }
+            return;
+          }
+          ui.packAllocatedIds.delete(deletedId);
+          ui.packRecipeDeleteGen.set(deletedId, deleteGen + 1);
+          ui.packRecipeOps.delete(opKey);
+          const activeNow = ensurePackDraft();
+          const switchRecipe = Boolean(!activeNow || activeNow.id === deletedId);
+          const applied = await applyPackRecipeState(res.state, null, switchRecipe, selectCountBefore);
+          if (applied && ((ui.boot && ui.boot.packSources) || []).length && !currentPackPreview(ensurePackDraft())) {
+            await refreshPackPreview();
+          }
+        });
       });
-      document.querySelectorAll("[data-pack-tab]").forEach(b => b.addEventListener("click", () => {
-        ui.packInsp = b.dataset.packTab;
+      bind("packAddLayer", "click", () => {
+        const draft = ensurePackDraft();
+        if (!draft) return;
+        const nextLayer = { type: "compress", enabled: true, format: "zip", level: "store", encrypt_headers: false, exclude_globs: [], strip_metadata: false, rar_recovery_pct: null, password_policy: null };
+        const par2Idx = draft.stages.findIndex(s => s && s.type === "parity_par2");
+        if (par2Idx >= 0) draft.stages.splice(par2Idx, 0, nextLayer);
+        else draft.stages.push(nextLayer);
+        rerenderPackEdit();
+      });
+      document.querySelectorAll("[data-pack-dmode]").forEach(b => b.addEventListener("click", () => {
+        ui.packDiagramMode = b.dataset.packDmode;
         renderMain();
-        if (ui.packInsp === "check") refreshPackPreview();
       }));
       bind("packClear", "click", async () => {
-        const res = await api().clear_pack_sources();
-        ui.packPreview = null;
-        if (res.state) await useState(res.state);
+        clearPackPreview();
+        await runPackMutation(() => api().clear_pack_sources());
       });
-      bind("packRefresh", "click", refreshPackPreview);
       bind("packRun", "click", runPack);
       bind("packCancel", "click", async () => { await api().cancel_pack(); });
     }
@@ -2479,14 +4042,41 @@
         return;
       }
       if (event === "pack_finished") {
-        ui.packResult = payload || null;
-        const diags = (payload && payload.diagnostics) || [];
-        if (diags.length) ui.packPreview = Object.assign({}, ui.packPreview || {}, { diagnostics: diags });
-        if (payload && (payload.vaultSaveError || diags.some(d => d.severity === "error"))) ui.packInsp = "check";
-        ui.activeTab = "pack";
-        if (payload && payload.state) await useState(payload.state);
-        else renderAll();
-        if (payload && payload.vaultSaveError) toast(t("pack.vaultSaveWarn"), "warn");
+        const finishedId = payload && payload.packId != null ? payload.packId : null;
+        const isStaleFinish = typeof finishedId === "number"
+          && ((typeof ui.packLatestFinishId === "number" && finishedId < ui.packLatestFinishId)
+            || (typeof ui.packStartedId === "number" && finishedId < ui.packStartedId));
+        let finishCountHere = ui.packFinishCount;
+        if (!isStaleFinish) {
+          ui.packFinishCount += 1;
+          finishCountHere = ui.packFinishCount;
+          if (typeof finishedId === "number") ui.packLatestFinishId = finishedId;
+        }
+        const matchesAccepted = finishedId !== null && ui.packStartedId !== null && finishedId === ui.packStartedId;
+        const startedSnap = matchesAccepted ? ui.packStartedSnap : null;
+        if (matchesAccepted) {
+          ui.packStartedSnap = null;
+          ui.packStartedId = null;
+        } else if (finishedId !== null && !isStaleFinish) {
+          ui.packEarlyFinishes.set(finishedId, payload);
+        }
+        if (!isStaleFinish && payload && (payload.vaultSaveError || payload.secret)) ui.packInsp = "check";
+        if (!isStaleFinish) ui.activeTab = "pack";
+        const appliedState = (!isStaleFinish && payload && payload.state)
+          ? await useState(payload.state)
+          : false;
+        const stillLatestFinish = !isStaleFinish
+          && ui.packFinishCount === finishCountHere
+          && (typeof finishedId !== "number"
+            || ((typeof ui.packLatestFinishId !== "number" || finishedId >= ui.packLatestFinishId)
+              && (typeof ui.packStartedId !== "number" || finishedId >= ui.packStartedId)));
+        if (stillLatestFinish && !appliedState && ui.boot) {
+          renderAll();
+        }
+        if (matchesAccepted && stillLatestFinish) {
+          applyPackFinishResult(payload, startedSnap, true);
+        }
+        if (payload && (payload.vaultSaveError || payload.secret)) toast(t("pack.vaultSaveWarn"), "warn");
         else if (payload && payload.status === "ok") toast(t("pack.done"), "success");
         else if (payload && payload.status === "cancelled") toast(t("pack.cancelled"), "warn");
         else if (payload && payload.status && payload.status !== "started") toast(t("pack.failed"), "error");
@@ -2616,8 +4206,7 @@
       const mode = ORB_MODES.includes(b.settings.orb_drop_mode) ? b.settings.orb_drop_mode : "auto";
       if (b.pendingMixedDrop) { await resolveMixed("unveil"); return; }
       if (mode === "pack") {
-        const res = await api().add_pack_sources();
-        if (res && res.state) await useState(res.state);
+        await addPackSources();
         return;
       }
       const res = await api().browse_files();

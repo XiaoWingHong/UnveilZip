@@ -22,7 +22,9 @@ use crate::packer::{
     PackRequest, ZipEdit,
 };
 use crate::recipes::{
-    export_portable, import_portable, valid_slug, PackFormat, PasswordPolicy, Recipe, RecipeStore,
+    compress_inherits_recipe_password, export_portable, generated_layer_secrets, import_portable,
+    pack_needs_unlocked_vault, valid_slug, PackFormat, PasswordPolicy, Recipe, RecipeStage,
+    RecipeStore,
 };
 use crate::sevenz::find_seven_zip;
 use crate::vault::{extract_passwords_from_text, generate_safe_password, PasswordVault};
@@ -126,8 +128,10 @@ struct BridgeState {
     extracting: bool,
     mini_orb: bool,
     pack_sources: Vec<PathBuf>,
+    cleared_pack_sources: Vec<PathBuf>,
     pack_re_mask: bool,
     pack_busy: bool,
+    next_pack_id: u64,
     pack_cancel: Arc<AtomicBool>,
     active_drop_mode: DropMode,
     /// Recipe the page is packing right now. Not written into settings.
@@ -135,6 +139,7 @@ struct BridgeState {
     pending_mixed_drop: Option<MixedDropBatch>,
     pending_initial_launch: Option<(Vec<PathBuf>, GuiTab)>,
     pack_share: Option<PackShare>,
+    state_rev: u64,
 }
 
 type WatcherHook = Box<dyn Fn(bool, String, f64) + Send + Sync>;
@@ -169,14 +174,17 @@ impl AppBridge {
                 extracting: false,
                 mini_orb: false,
                 pack_sources: Vec::new(),
+                cleared_pack_sources: Vec::new(),
                 pack_re_mask: false,
                 pack_busy: false,
+                next_pack_id: 0,
                 pack_cancel: Arc::new(AtomicBool::new(false)),
                 active_drop_mode: DropMode::Auto,
                 pack_recipe_id: None,
                 pending_mixed_drop: None,
                 pending_initial_launch: None,
                 pack_share: None,
+                state_rev: 0,
             }),
             host: Mutex::new(Arc::new(HeadlessHost)),
             watcher_hook: Mutex::new(None),
@@ -265,7 +273,14 @@ impl AppBridge {
             _ => Err("unknown context menu action".to_string()),
         };
         let registered = crate::context_menu::is_registered();
-        let state = self.get_bootstrap_state(false);
+        let state = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if outcome.is_ok() {
+                Self::build_next_bootstrap_state(&mut st, false)
+            } else {
+                Self::build_bootstrap_state(&st, false)
+            }
+        };
         match outcome {
             Ok(()) => json!({"ok": true, "registered": registered, "state": state}),
             Err(err) => {
@@ -282,7 +297,14 @@ impl AppBridge {
             _ => Err("unknown file association action".to_string()),
         };
         let registered = crate::context_menu::associations_registered();
-        let state = self.get_bootstrap_state(false);
+        let state = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if outcome.is_ok() {
+                Self::build_next_bootstrap_state(&mut st, false)
+            } else {
+                Self::build_bootstrap_state(&st, false)
+            }
+        };
         match outcome {
             Ok(()) => json!({"ok": true, "registered": registered, "state": state}),
             Err(err) => {
@@ -427,20 +449,20 @@ impl AppBridge {
                 inspect_job(&mut job, &mut st.vault, &settings, &[]);
                 st.jobs[pos] = job;
             }
-            Self::build_bootstrap_state(&st, false)
+            Self::build_next_bootstrap_state(&mut st, false)
         };
         json!({"ok": true, "state": state})
     }
 
-    fn save_settings(st: &BridgeState) {
+    fn save_settings(st: &BridgeState) -> bool {
         let Ok(data) = serde_json::to_vec_pretty(&st.settings) else {
-            return;
+            return false;
         };
         let lock_path = sibling_lock_path(&st.settings_path);
         let Ok(_lock) = CrossProcessLock::acquire(&lock_path) else {
-            return;
+            return false;
         };
-        let _ = replace_file_unique(&st.settings_path, &data, None);
+        replace_file_unique(&st.settings_path, &data, None).is_ok()
     }
 
     fn dialog_title(&self, key: &str) -> String {
@@ -524,6 +546,15 @@ impl AppBridge {
         })
     }
 
+    fn bump_state_rev(st: &mut BridgeState) {
+        st.state_rev = st.state_rev.saturating_add(1);
+    }
+
+    fn build_next_bootstrap_state(st: &mut BridgeState, reveal_vault: bool) -> Value {
+        Self::bump_state_rev(st);
+        Self::build_bootstrap_state(st, reveal_vault)
+    }
+
     fn build_bootstrap_state(st: &BridgeState, reveal_vault: bool) -> Value {
         let sys_loc = detect_system_locale();
         let active_loc = resolve_locale(&st.settings.language);
@@ -556,10 +587,18 @@ impl AppBridge {
             .pack_sources
             .iter()
             .map(|path| {
+                let meta = std::fs::symlink_metadata(path).ok();
+                let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+                let bytes = if is_dir {
+                    crate::pack_verify::tree_bytes(path, 0)
+                } else {
+                    meta.as_ref().map(|m| m.len()).unwrap_or(0)
+                };
                 json!({
                     "path": path.to_string_lossy(),
                     "name": path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-                    "bytes": std::fs::symlink_metadata(path).map(|m| m.len()).unwrap_or(0),
+                    "bytes": bytes,
+                    "isDir": is_dir,
                 })
             })
             .collect();
@@ -580,6 +619,7 @@ impl AppBridge {
         });
 
         json!({
+            "stateRev": st.state_rev,
             "version": APP_VERSION,
             "systemLocale": sys_loc,
             "activeLocale": active_loc,
@@ -596,6 +636,7 @@ impl AppBridge {
             "history": history,
             "recipes": recipes,
             "packSources": pack_sources,
+            "canRestorePackSources": !st.cleared_pack_sources.is_empty(),
             "packReMask": st.pack_re_mask,
             "packBusy": st.pack_busy,
             "dropMode": st.active_drop_mode.as_str(),
@@ -653,6 +694,7 @@ impl AppBridge {
                         added += 1;
                     }
                 }
+                Self::bump_state_rev(&mut st);
                 added
             };
             if !paths.is_empty() {
@@ -782,6 +824,9 @@ impl AppBridge {
             for j in new_jobs.into_iter().rev() {
                 st.jobs.insert(0, j);
             }
+            if !added_ids.is_empty() {
+                Self::bump_state_rev(&mut st);
+            }
         }
 
         if emit_event {
@@ -820,7 +865,12 @@ impl AppBridge {
             }
             st.jobs[pos] = job;
         }
-        (ok, Self::build_bootstrap_state(&st, false))
+        let state = if ok {
+            Self::build_next_bootstrap_state(&mut st, false)
+        } else {
+            Self::build_bootstrap_state(&st, false)
+        };
+        (ok, state)
     }
 
     fn retest_locked_internal(st: &mut BridgeState, extra: &[(String, String)]) -> usize {
@@ -853,6 +903,7 @@ impl AppBridge {
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.extracting = true;
+            Self::bump_state_rev(&mut st);
         }
 
         for jid in job_ids {
@@ -867,7 +918,9 @@ impl AppBridge {
                 }
                 j.status = "extracting".to_string();
                 j.progress = 2;
-                (j.clone(), st.settings.clone(), data_dir)
+                let snap = (j.clone(), st.settings.clone(), data_dir);
+                Self::bump_state_rev(&mut st);
+                snap
             };
 
             let host = self.host();
@@ -968,11 +1021,13 @@ impl AppBridge {
                     errors.push(msg);
                 }
             }
+            Self::bump_state_rev(&mut st);
         }
 
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.extracting = false;
+            Self::bump_state_rev(&mut st);
         }
         (extracted, followups_added, errors)
     }
@@ -1014,7 +1069,7 @@ impl AppBridge {
                 return json!({ "started": false, "state": Self::build_bootstrap_state(&st, false) });
             }
             st.extracting = true;
-            Self::build_bootstrap_state(&st, false)
+            Self::build_next_bootstrap_state(&mut st, false)
         };
 
         let this = Arc::clone(self);
@@ -1041,7 +1096,10 @@ impl AppBridge {
         let (next, state) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.mini_orb = enabled.unwrap_or(!st.mini_orb);
-            (st.mini_orb, Self::build_bootstrap_state(&st, reveal_vault))
+            (
+                st.mini_orb,
+                Self::build_next_bootstrap_state(&mut st, reveal_vault),
+            )
         };
         // Non-blocking message post to the native event loop.
         self.host().set_mini_orb(next);
@@ -1049,8 +1107,17 @@ impl AppBridge {
     }
 
     pub fn update_settings(&self, patch: &serde_json::Map<String, Value>) -> Value {
-        let (watch_changed, watch_cfg, theme_dark_change, state) = {
+        let (watch_changed, watch_cfg, theme_dark_change, state, saved) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(v) = patch.get("default_recipe_id").and_then(Value::as_str) {
+                if !valid_slug(v) || st.recipes.get(v).is_none() {
+                    return json!({
+                        "ok": false,
+                        "error": "missing recipe",
+                        "state": Self::build_bootstrap_state(&st, false),
+                    });
+                }
+            }
             let old_theme = st.settings.theme.clone();
             let old_language = st.settings.language.clone();
             let old_watch = (
@@ -1058,6 +1125,7 @@ impl AppBridge {
                 st.settings.watch_dir.clone(),
                 st.settings.watch_debounce_sec,
             );
+            let previous_settings = st.settings.clone();
             let s = &mut st.settings;
             if let Some(v) = patch.get("language").and_then(Value::as_str) {
                 s.language = v.to_string();
@@ -1150,9 +1218,7 @@ impl AppBridge {
                 s.par2_path = v.to_string();
             }
             if let Some(v) = patch.get("default_recipe_id").and_then(Value::as_str) {
-                if valid_slug(v) {
-                    s.default_recipe_id = v.to_string();
-                }
+                s.default_recipe_id = v.to_string();
             }
             if let Some(v) = patch.get("orb_drop_mode").and_then(Value::as_str) {
                 s.orb_drop_mode = v.to_string();
@@ -1170,17 +1236,27 @@ impl AppBridge {
                 s.show_shell_pack_done_toast = v;
             }
             s.normalize();
-            let new_watch = (s.watch_enabled, s.watch_dir.clone(), s.watch_debounce_sec);
-            let theme_changed = (s.theme != old_theme).then(|| s.theme == "dark");
-            let reinspect = [
-                "seven_zip_path",
-                "warn_executables",
-                "block_zip_slip",
-                "max_compression_ratio",
-                "default_encoding",
-            ]
-            .iter()
-            .any(|key| patch.contains_key(*key));
+            let saved = Self::save_settings(&st);
+            if !saved {
+                st.settings = previous_settings;
+            }
+            let new_watch = (
+                st.settings.watch_enabled,
+                st.settings.watch_dir.clone(),
+                st.settings.watch_debounce_sec,
+            );
+            let theme_changed =
+                (st.settings.theme != old_theme).then(|| st.settings.theme == "dark");
+            let reinspect = saved
+                && [
+                    "seven_zip_path",
+                    "warn_executables",
+                    "block_zip_slip",
+                    "max_compression_ratio",
+                    "default_encoding",
+                ]
+                .iter()
+                .any(|key| patch.contains_key(*key));
             if reinspect {
                 let cfg = st.settings.clone();
                 for idx in 0..st.jobs.len() {
@@ -1192,17 +1268,25 @@ impl AppBridge {
                     st.jobs[idx] = job;
                 }
             }
-            Self::save_settings(&st);
-            if st.settings.language != old_language {
+            if saved && st.settings.language != old_language {
                 Self::sync_registered_menu(&st);
             }
+            let state = if saved {
+                Self::build_next_bootstrap_state(&mut st, false)
+            } else {
+                Self::build_bootstrap_state(&st, false)
+            };
             (
-                old_watch != new_watch,
+                saved && old_watch != new_watch,
                 new_watch,
                 theme_changed,
-                Self::build_bootstrap_state(&st, false),
+                state,
+                saved,
             )
         };
+        if !saved {
+            return json!({ "ok": false, "state": state });
+        }
         if let Some(dark) = theme_dark_change {
             self.host().set_dark_titlebar(dark);
         }
@@ -1235,7 +1319,17 @@ impl AppBridge {
             "get_recipes" => Ok(self.recipe_state()),
             "save_recipe" => Ok(self.save_recipe(args.first())),
             "delete_recipe" => Ok(self.delete_recipe(&arg_str(0))),
-            "duplicate_recipe" => Ok(self.duplicate_recipe(&arg_str(0))),
+            "duplicate_recipe" => {
+                let reserved = args
+                    .get(1)
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect::<Vec<_>>();
+                Ok(self.duplicate_recipe(&arg_str(0), &reserved))
+            }
             "import_recipe" => Ok(self.import_recipe(args.first())),
             "export_recipe" => Ok(self.export_recipe(&arg_str(0))),
             "add_pack_sources" => {
@@ -1247,6 +1341,7 @@ impl AppBridge {
             }
             "remove_pack_source" => Ok(self.remove_pack_source(&arg_str(0))),
             "clear_pack_sources" => Ok(self.clear_pack_sources()),
+            "restore_pack_sources" => Ok(self.restore_pack_sources()),
             "set_pack_re_mask" => Ok(self.set_pack_re_mask(arg_bool(0))),
             "preview_pack" => Ok(self.preview_pack(args.first(), &arg_str(1), &arg_str(2))),
             "pack_jobs_async" => Ok(self.pack_jobs_async(
@@ -1254,6 +1349,22 @@ impl AppBridge {
                 &arg_str(1),
                 &arg_str(2),
                 args.get(3).and_then(Value::as_str).map(str::to_string),
+                args.get(4)
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                args.get(5).and_then(Value::as_array).map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                        .collect()
+                }),
+                args.get(6).and_then(Value::as_bool),
             )),
             "cancel_pack" => Ok(self.cancel_pack()),
             "resolve_mixed_drop" => Ok(self.resolve_mixed_drop(&arg_str(0))),
@@ -1261,6 +1372,7 @@ impl AppBridge {
             "remember_pack_recipe" => Ok(self.remember_pack_recipe(&arg_str(0))),
             "generate_password" => Ok(self.generate_password(arg_i64(0))),
             "copy_share_card" => Ok(self.copy_share_card()),
+            "dismiss_pack_secret" => Ok(self.dismiss_pack_secret()),
             "pick_carrier" => Ok(self.pick_carrier()),
             "pick_pack_dest" => Ok(self.pick_pack_dest()),
             "pick_rar" => Ok(self.pick_tool("rar_path", "exe", "dialog.pickRar")),
@@ -1333,21 +1445,26 @@ impl AppBridge {
                         ok = true;
                     }
                 }
+                let state = if ok {
+                    Self::build_next_bootstrap_state(&mut st, false)
+                } else {
+                    Self::build_bootstrap_state(&st, false)
+                };
                 Ok(json!({
                     "ok": ok,
-                    "state": Self::build_bootstrap_state(&st, false),
+                    "state": state,
                 }))
             }
             "remove_job" => {
                 let jid = arg_str(0);
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.jobs.retain(|j| j.job_id != jid);
-                Ok(Self::build_bootstrap_state(&st, false))
+                Ok(Self::build_next_bootstrap_state(&mut st, false))
             }
             "clear_queue" => {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.jobs.retain(|j| j.status == "extracting");
-                Ok(Self::build_bootstrap_state(&st, false))
+                Ok(Self::build_next_bootstrap_state(&mut st, false))
             }
             "set_job_encoding" => {
                 let jid = arg_str(0);
@@ -1357,7 +1474,7 @@ impl AppBridge {
                 if let Some(job) = st.jobs.iter_mut().find(|j| j.job_id == jid) {
                     apply_encoding_to_job(job, &enc, &cfg);
                 }
-                Ok(Self::build_bootstrap_state(&st, false))
+                Ok(Self::build_next_bootstrap_state(&mut st, false))
             }
             "move_split_part" => {
                 let jid = arg_str(0);
@@ -1374,7 +1491,7 @@ impl AppBridge {
                         job.parts.swap(idx as usize, target as usize);
                     }
                 }
-                Ok(Self::build_bootstrap_state(&st, false))
+                Ok(Self::build_next_bootstrap_state(&mut st, false))
             }
             "verify_split_order" => {
                 let jid = arg_str(0);
@@ -1411,7 +1528,7 @@ impl AppBridge {
                     "ok": ok,
                     "matched": matched,
                     "confidence": conf,
-                    "state": Self::build_bootstrap_state(&st, false),
+                    "state": Self::build_next_bootstrap_state(&mut st, false),
                 }))
             }
             "try_job_password" => {
@@ -1437,7 +1554,7 @@ impl AppBridge {
                 Ok(json!({
                     "tokens": tokens,
                     "unlocked": unlocked,
-                    "state": Self::build_bootstrap_state(&st, false),
+                    "state": Self::build_next_bootstrap_state(&mut st, false),
                 }))
             }
             "retest_locked_jobs" => {
@@ -1445,7 +1562,7 @@ impl AppBridge {
                 let unlocked = Self::retest_locked_internal(&mut st, &[]);
                 Ok(json!({
                     "unlocked": unlocked,
-                    "state": Self::build_bootstrap_state(&st, false),
+                    "state": Self::build_next_bootstrap_state(&mut st, false),
                 }))
             }
             "extract_jobs_async" => {
@@ -1493,10 +1610,15 @@ impl AppBridge {
                 } else {
                     0
                 };
+                let state = if ok {
+                    Self::build_next_bootstrap_state(&mut st, reveal)
+                } else {
+                    Self::build_bootstrap_state(&st, reveal)
+                };
                 Ok(json!({
                     "ok": ok,
                     "unlocked": unlocked,
-                    "state": Self::build_bootstrap_state(&st, reveal),
+                    "state": state,
                 }))
             }
             "toggle_pin_password" => {
@@ -1504,14 +1626,14 @@ impl AppBridge {
                 let reveal = arg_bool(1);
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.vault.toggle_pin(&id);
-                Ok(Self::build_bootstrap_state(&st, reveal))
+                Ok(Self::build_next_bootstrap_state(&mut st, reveal))
             }
             "delete_password" => {
                 let id = arg_str(0);
                 let reveal = arg_bool(1);
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.vault.remove(&id);
-                Ok(Self::build_bootstrap_state(&st, reveal))
+                Ok(Self::build_next_bootstrap_state(&mut st, reveal))
             }
             "get_password_secret" => {
                 let id = arg_str(0);
@@ -1523,10 +1645,15 @@ impl AppBridge {
                 let reveal = arg_bool(1);
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let res = st.vault.set_passphrase(&pass);
+                let state = if res.is_ok() {
+                    Self::build_next_bootstrap_state(&mut st, reveal)
+                } else {
+                    Self::build_bootstrap_state(&st, reveal)
+                };
                 Ok(json!({
                     "ok": res.is_ok(),
                     "error": res.err(),
-                    "state": Self::build_bootstrap_state(&st, reveal),
+                    "state": state,
                 }))
             }
             "unlock_vault" => {
@@ -1539,17 +1666,22 @@ impl AppBridge {
                 } else {
                     0
                 };
+                let state = if ok {
+                    Self::build_next_bootstrap_state(&mut st, reveal)
+                } else {
+                    Self::build_bootstrap_state(&st, reveal)
+                };
                 Ok(json!({
                     "ok": ok,
                     "unlocked": unlocked,
-                    "state": Self::build_bootstrap_state(&st, reveal),
+                    "state": state,
                 }))
             }
             "undo_history" => Ok(self.undo_history(&arg_str(0))),
             "clear_history" => {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.history.clear();
-                Ok(Self::build_bootstrap_state(&st, false))
+                Ok(Self::build_next_bootstrap_state(&mut st, false))
             }
             "open_path" => Ok(Value::Bool(reveal_in_explorer(Path::new(&arg_str(0))))),
             "update_settings" => {
@@ -1585,7 +1717,7 @@ impl AppBridge {
                     "skipped": skipped,
                     "title": title,
                     "reason": if ok && skipped > 0 { Some("partial_undo") } else { None },
-                    "state": Self::build_bootstrap_state(&st, false),
+                    "state": Self::build_next_bootstrap_state(&mut st, false),
                 })
             }
             Err(UndoRefuse::NotPack) => self.undo_extract(id),
@@ -1647,13 +1779,18 @@ impl AppBridge {
         } else {
             None
         };
+        let state = if ok {
+            Self::build_next_bootstrap_state(&mut st, false)
+        } else {
+            Self::build_bootstrap_state(&st, false)
+        };
         json!({
             "ok": ok,
             "removed": removed,
             "skipped": 0,
             "title": title,
             "reason": reason,
-            "state": Self::build_bootstrap_state(&st, false),
+            "state": state,
         })
     }
 
@@ -1676,6 +1813,7 @@ impl AppBridge {
         if !valid_slug(&recipe.id) {
             return json!({"ok": false, "error": "invalid_recipe", "state": Self::build_bootstrap_state(&st, false)});
         }
+        let mut unpinned = false;
         if let Some(slot) = recipe.pinned_slot {
             let clashes: Vec<Recipe> = st
                 .recipes
@@ -1686,13 +1824,22 @@ impl AppBridge {
                 .collect();
             for mut other in clashes {
                 other.pinned_slot = None;
-                let _ = st.recipes.upsert(other);
+                if st.recipes.upsert(other).is_ok() {
+                    unpinned = true;
+                }
             }
         }
         let response = match st.recipes.upsert(recipe) {
-            Ok(()) => json!({"ok": true, "state": Self::build_bootstrap_state(&st, false)}),
+            Ok(()) => {
+                json!({"ok": true, "state": Self::build_next_bootstrap_state(&mut st, false)})
+            }
             Err(err) => {
-                json!({"ok": false, "error": err, "state": Self::build_bootstrap_state(&st, false)})
+                let state = if unpinned {
+                    Self::build_next_bootstrap_state(&mut st, false)
+                } else {
+                    Self::build_bootstrap_state(&st, false)
+                };
+                json!({"ok": false, "error": err, "state": state})
             }
         };
         Self::sync_registered_menu(&st);
@@ -1701,25 +1848,65 @@ impl AppBridge {
 
     fn delete_recipe(&self, id: &str) -> Value {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let removed = st.recipes.remove(id);
-        if removed.is_ok() {
-            Self::sync_registered_menu(&st);
-        }
-        match removed {
-            Ok(()) => json!({"ok": true, "state": Self::build_bootstrap_state(&st, false)}),
-            Err(err) => {
-                json!({"ok": false, "error": err, "state": Self::build_bootstrap_state(&st, false)})
+        match st.recipes.get(id) {
+            None => {
+                return json!({
+                    "ok": false,
+                    "error": "missing recipe",
+                    "state": Self::build_bootstrap_state(&st, false),
+                });
             }
+            Some(recipe) if recipe.builtin => {
+                return json!({
+                    "ok": false,
+                    "error": "builtin recipe is immutable",
+                    "state": Self::build_bootstrap_state(&st, false),
+                });
+            }
+            Some(_) => {}
         }
+        let prev_default = if st.settings.default_recipe_id == id {
+            let prev = st.settings.default_recipe_id.clone();
+            st.settings.default_recipe_id = "standard-zip".to_string();
+            if !Self::save_settings(&st) {
+                st.settings.default_recipe_id = prev;
+                return json!({
+                    "ok": false,
+                    "error": "settings_save_failed",
+                    "state": Self::build_bootstrap_state(&st, false),
+                });
+            }
+            Some(prev)
+        } else {
+            None
+        };
+        if let Err(err) = st.recipes.remove(id) {
+            if let Some(prev) = prev_default {
+                st.settings.default_recipe_id = prev;
+                if !Self::save_settings(&st) {
+                    st.settings.default_recipe_id = "standard-zip".to_string();
+                }
+            }
+            return json!({
+                "ok": false,
+                "error": err,
+                "state": Self::build_bootstrap_state(&st, false),
+            });
+        }
+        Self::sync_registered_menu(&st);
+        json!({
+            "ok": true,
+            "state": Self::build_next_bootstrap_state(&mut st, false),
+        })
     }
 
-    fn duplicate_recipe(&self, id: &str) -> Value {
+    fn duplicate_recipe(&self, id: &str, reserved: &[String]) -> Value {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match st.recipes.duplicate(id) {
+        match st.recipes.duplicate(id, reserved) {
             Ok(copy) => json!({
                 "ok": true,
                 "id": copy.id,
-                "state": Self::build_bootstrap_state(&st, false),
+                "state": Self::build_next_bootstrap_state(&mut st, false),
             }),
             Err(err) => {
                 json!({"ok": false, "error": err, "state": Self::build_bootstrap_state(&st, false)})
@@ -1764,7 +1951,7 @@ impl AppBridge {
             Ok(recipe) => match st.recipes.upsert(recipe) {
                 Ok(()) => {
                     Self::sync_registered_menu(&st);
-                    json!({"ok": true, "state": Self::build_bootstrap_state(&st, false)})
+                    json!({"ok": true, "state": Self::build_next_bootstrap_state(&mut st, false)})
                 }
                 Err(err) => {
                     json!({"ok": false, "error": err, "state": Self::build_bootstrap_state(&st, false)})
@@ -1811,7 +1998,7 @@ impl AppBridge {
                 st.pack_sources.push(path);
             }
         }
-        json!({"ok": true, "state": Self::build_bootstrap_state(&st, false)})
+        json!({"ok": true, "state": Self::build_next_bootstrap_state(&mut st, false)})
     }
 
     fn add_pack_folder(&self) -> Value {
@@ -1828,19 +2015,32 @@ impl AppBridge {
     fn remove_pack_source(&self, path: &str) -> Value {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.pack_sources.retain(|p| p != Path::new(path));
-        json!({"ok": true, "state": Self::build_bootstrap_state(&st, false)})
+        json!({"ok": true, "state": Self::build_next_bootstrap_state(&mut st, false)})
     }
 
     fn clear_pack_sources(&self) -> Value {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.pack_sources.clear();
-        json!({"ok": true, "state": Self::build_bootstrap_state(&st, false)})
+        json!({"ok": true, "state": Self::build_next_bootstrap_state(&mut st, false)})
+    }
+
+    fn restore_pack_sources(&self) -> Value {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for path in std::mem::take(&mut st.cleared_pack_sources) {
+            if std::fs::symlink_metadata(&path).is_err() {
+                continue;
+            }
+            if !st.pack_sources.iter().any(|have| have == &path) {
+                st.pack_sources.push(path);
+            }
+        }
+        json!({"ok": true, "state": Self::build_next_bootstrap_state(&mut st, false)})
     }
 
     fn set_pack_re_mask(&self, enabled: bool) -> Value {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.pack_re_mask = enabled;
-        json!({"ok": true, "state": Self::build_bootstrap_state(&st, false)})
+        json!({"ok": true, "state": Self::build_next_bootstrap_state(&mut st, false)})
     }
 
     fn set_drop_mode(&self, raw: &str) -> Value {
@@ -1849,7 +2049,7 @@ impl AppBridge {
         json!({
             "ok": true,
             "dropMode": st.active_drop_mode.as_str(),
-            "state": Self::build_bootstrap_state(&st, false),
+            "state": Self::build_next_bootstrap_state(&mut st, false),
         })
     }
 
@@ -1881,6 +2081,15 @@ impl AppBridge {
         };
         let copied = self.host().copy_clipboard(&text);
         json!({"ok": true, "copied": copied, "text": text})
+    }
+
+    fn dismiss_pack_secret(&self) -> Value {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(share) = st.pack_share.as_mut() {
+            share.secret = None;
+            share.vault_save_error = None;
+        }
+        json!({"ok": true, "state": Self::build_next_bootstrap_state(&mut st, false)})
     }
 
     fn pick_carrier(&self) -> Value {
@@ -1994,6 +2203,7 @@ impl AppBridge {
                         st.pending_mixed_drop = Some(MixedDropBatch {
                             paths: paths.to_vec(),
                         });
+                        Self::bump_state_rev(&mut st);
                     }
                     self.emit("state_changed", json!({ "mixed": true }));
                 }
@@ -2004,7 +2214,11 @@ impl AppBridge {
     fn resolve_mixed_drop(self: &Arc<Self>, choice: &str) -> Value {
         let paths = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.pending_mixed_drop.take().map(|batch| batch.paths)
+            let taken = st.pending_mixed_drop.take().map(|batch| batch.paths);
+            if taken.is_some() && DropMode::parse(choice) != DropMode::Auto {
+                Self::bump_state_rev(&mut st);
+            }
+            taken
         };
         let Some(paths) = paths else {
             return json!({"ok": false, "state": self.get_bootstrap_state(false)});
@@ -2043,16 +2257,21 @@ impl AppBridge {
             }
         };
         let ctx = validate_ctx(&recipe, &settings, &sources, re_mask, &vault);
-        let preview = preview_plan(&recipe, &ctx, &sources, Path::new(dest), stem);
+        let stem_owned = resolve_pack_stem(stem, &sources);
+        let preview = preview_plan(&recipe, &ctx, &sources, Path::new(dest), &stem_owned);
         preview_value(&preview)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn pack_jobs_async(
         self: &Arc<Self>,
         arg: Option<&Value>,
         dest: &str,
         stem: &str,
         password: Option<String>,
+        layer_passwords: Vec<Option<String>>,
+        explicit_sources: Option<Vec<PathBuf>>,
+        explicit_re_mask: Option<bool>,
     ) -> Value {
         let snapshot = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2073,18 +2292,18 @@ impl AppBridge {
                     });
                 }
             };
-            if matches!(
-                recipe.password_policy,
-                PasswordPolicy::VaultEntry { .. } | PasswordPolicy::GenerateAndSave { .. }
-            ) && st.vault.is_locked
-            {
+            let sources = explicit_sources.unwrap_or_else(|| st.pack_sources.clone());
+            let re_mask = explicit_re_mask.unwrap_or(st.pack_re_mask);
+            if pack_needs_unlocked_vault(&recipe, re_mask) && st.vault.is_locked {
                 return json!({
                     "status": "vault_locked",
                     "started": false,
                     "state": Self::build_bootstrap_state(&st, false),
                 });
             }
-            if matches!(recipe.password_policy, PasswordPolicy::PromptEachTime) {
+            if compress_inherits_recipe_password(&recipe, re_mask)
+                && matches!(recipe.password_policy, PasswordPolicy::PromptEachTime)
+            {
                 let secret = password.as_deref().unwrap_or("");
                 if secret.is_empty() || secret != secret.trim() {
                     return json!({
@@ -2094,7 +2313,32 @@ impl AppBridge {
                     });
                 }
             }
-            if st.pack_sources.is_empty() {
+            let mut skip_compress = re_mask;
+            let mut compress_idx = 0usize;
+            for stage in recipe.stages.iter().filter(|stage| stage.enabled()) {
+                if let RecipeStage::Compress {
+                    password_policy, ..
+                } = stage
+                {
+                    if skip_compress {
+                        skip_compress = false;
+                    } else if matches!(password_policy, Some(PasswordPolicy::PromptEachTime)) {
+                        let secret = layer_passwords
+                            .get(compress_idx)
+                            .and_then(|value| value.as_deref())
+                            .unwrap_or("");
+                        if secret.is_empty() || secret != secret.trim() {
+                            return json!({
+                                "status": "password",
+                                "started": false,
+                                "state": Self::build_bootstrap_state(&st, false),
+                            });
+                        }
+                    }
+                    compress_idx += 1;
+                }
+            }
+            if sources.is_empty() {
                 return json!({
                     "status": "no_sources",
                     "started": false,
@@ -2104,18 +2348,20 @@ impl AppBridge {
             st.pack_cancel.store(false, Ordering::Relaxed);
             let cancel = Arc::clone(&st.pack_cancel);
             st.pack_busy = true;
-            let source_snapshot: Vec<String> = st
-                .pack_sources
+            st.next_pack_id = st.next_pack_id.wrapping_add(1).max(1);
+            let pack_id = st.next_pack_id;
+            let source_snapshot: Vec<String> = sources
                 .iter()
                 .map(|path| path.to_string_lossy().into_owned())
                 .collect();
-            let state = Self::build_bootstrap_state(&st, false);
+            let state = Self::build_next_bootstrap_state(&mut st, false);
             (
+                pack_id,
                 recipe,
                 st.settings.clone(),
-                st.pack_sources.clone(),
+                sources,
                 source_snapshot,
-                st.pack_re_mask,
+                re_mask,
                 st.vault.read_only_snapshot(),
                 st.settings_path
                     .parent()
@@ -2125,14 +2371,20 @@ impl AppBridge {
                 state,
             )
         };
-        let (recipe, settings, sources, source_snapshot, re_mask, vault, data_dir, cancel, state) =
-            snapshot;
+        let (
+            pack_id,
+            recipe,
+            settings,
+            sources,
+            source_snapshot,
+            re_mask,
+            vault,
+            data_dir,
+            cancel,
+            state,
+        ) = snapshot;
         let dest_dir = pack_dest(dest, &sources, &settings);
-        let stem_owned = if stem.trim().is_empty() {
-            default_stem(&sources)
-        } else {
-            stem.to_string()
-        };
+        let stem_owned = resolve_pack_stem(stem, &sources);
         let locale = resolve_locale(&settings.language);
         let this = Arc::clone(self);
         let spawned = std::thread::Builder::new()
@@ -2156,6 +2408,7 @@ impl AppBridge {
                     dest_dir: &dest_dir,
                     base_stem: &stem_owned,
                     password,
+                    layer_passwords,
                     settings: &settings,
                     data_dir: &data_dir,
                     vault: Some(&vault),
@@ -2167,7 +2420,7 @@ impl AppBridge {
                     payload_format: payload,
                     cancel,
                 });
-                this.finish_pack(recipe, dest_dir, source_snapshot, &locale, result);
+                this.finish_pack(pack_id, recipe, dest_dir, source_snapshot, &locale, result);
             });
         if spawned.is_err() {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2175,14 +2428,15 @@ impl AppBridge {
             return json!({
                 "status": "error",
                 "started": false,
-                "state": Self::build_bootstrap_state(&st, false),
+                "state": Self::build_next_bootstrap_state(&mut st, false),
             });
         }
-        json!({"status": "started", "started": true, "state": state})
+        json!({"status": "started", "started": true, "packId": pack_id, "state": state})
     }
 
     fn finish_pack(
         &self,
+        pack_id: u64,
         recipe: Recipe,
         dest_dir: PathBuf,
         source_snapshot: Vec<String>,
@@ -2190,24 +2444,35 @@ impl AppBridge {
         result: Result<crate::packer::PackOutcome, PackError>,
     ) {
         let mut vault_save_error = None;
-        let mut unsaved_secret = None;
+        let mut unsaved_parts = Vec::new();
+        let mut restore_paths = Vec::new();
         let (status, created, card, record_id, diagnostics) = match result {
             Ok(outcome) => {
-                if matches!(
-                    recipe.password_policy,
-                    PasswordPolicy::GenerateAndSave { .. }
-                ) {
-                    if let Some(secret) = outcome.password.clone() {
-                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Err(err) =
-                            st.vault
-                                .add_checked(&secret, &recipe.name, vec!["pack".into()], false)
-                        {
-                            vault_save_error = Some(err);
-                            unsaved_secret = Some(secret);
-                        }
+                let generated = generated_layer_secrets(&recipe, &outcome.layer_passwords);
+                let generated_count = generated.len();
+                for (layer_idx, secret) in &generated {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let label = if generated_count > 1 {
+                        format!("{} (L{})", recipe.name, layer_idx + 1)
+                    } else {
+                        recipe.name.clone()
+                    };
+                    if let Err(err) =
+                        st.vault
+                            .add_checked(secret, &label, vec!["pack".into()], false)
+                    {
+                        vault_save_error = Some(err);
+                        unsaved_parts.push(format!("L{}: {secret}", layer_idx + 1));
                     }
                 }
+                let passwords = if generated.is_empty() {
+                    outcome.password.clone().into_iter().collect::<Vec<_>>()
+                } else {
+                    generated
+                        .iter()
+                        .map(|(_, secret)| secret.clone())
+                        .collect::<Vec<_>>()
+                };
                 let names: Vec<String> = outcome
                     .created
                     .iter()
@@ -2217,17 +2482,13 @@ impl AppBridge {
                             .unwrap_or_default()
                     })
                     .collect();
-                let card = format_share_card(
-                    locale,
-                    &names,
-                    &outcome.digests,
-                    outcome.password.as_deref(),
-                );
+                let card = format_share_card(locale, &names, &outcome.digests, &passwords);
                 let created: Vec<String> = outcome
                     .created
                     .iter()
                     .map(|path| path.to_string_lossy().into_owned())
                     .collect();
+                restore_paths = source_snapshot.iter().map(PathBuf::from).collect();
                 let record = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.history.append_pack(
@@ -2262,30 +2523,56 @@ impl AppBridge {
                 )
             }
         };
-        let state = {
+        let (emitted_secret, state) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.pack_busy = false;
-            if status == "ok" {
+            let emitted_secret = if status == "ok" {
+                st.pack_sources
+                    .retain(|path| !restore_paths.iter().any(|packed| packed == path));
+                st.cleared_pack_sources = restore_paths;
+                let prev_secret = st
+                    .pack_share
+                    .as_ref()
+                    .and_then(|share| share.secret.as_deref());
+                let prev_vault_error = st
+                    .pack_share
+                    .as_ref()
+                    .and_then(|share| share.vault_save_error.clone());
+                let merged_secret = merge_unsaved_secrets(prev_secret, &unsaved_parts);
+                let merged_vault_error = vault_save_error.clone().or_else(|| {
+                    if merged_secret.is_some() {
+                        prev_vault_error
+                    } else {
+                        None
+                    }
+                });
                 st.pack_share = Some(PackShare {
                     text: card.clone(),
                     output_dir: dest_dir.to_string_lossy().into_owned(),
                     record_id: record_id.clone(),
-                    vault_save_error: vault_save_error.clone(),
-                    secret: unsaved_secret.clone(),
+                    vault_save_error: merged_vault_error,
+                    secret: merged_secret.clone(),
                 });
-            }
-            Self::build_bootstrap_state(&st, false)
+                merged_secret
+            } else {
+                merge_unsaved_secrets(None, &unsaved_parts)
+            };
+            (
+                emitted_secret,
+                Self::build_next_bootstrap_state(&mut st, false),
+            )
         };
         self.emit(
             "pack_finished",
             json!({
+                "packId": pack_id,
                 "status": status,
                 "created": created,
                 "shareCard": card,
                 "recordId": record_id,
                 "outputDir": dest_dir.to_string_lossy(),
                 "vaultSaveError": vault_save_error,
-                "secret": unsaved_secret,
+                "secret": emitted_secret,
                 "diagnostics": diagnostics.iter().map(diag_value).collect::<Vec<_>>(),
                 "state": state,
             }),
@@ -2333,6 +2620,30 @@ fn take_recipe(store: &RecipeStore, arg: Option<&Value>) -> Result<Recipe, &'sta
     }
 }
 
+pub(crate) fn merge_unsaved_secrets(previous: Option<&str>, added: &[String]) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut push_line = |line: &str| {
+        if !line.trim().is_empty() && !lines.iter().any(|have| have == line) {
+            lines.push(line.to_string());
+        }
+    };
+    if let Some(prev) = previous {
+        for line in prev.lines() {
+            push_line(line);
+        }
+    }
+    for item in added {
+        for line in item.lines() {
+            push_line(line);
+        }
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
+}
+
 fn missing_preview(status: &str) -> Value {
     let code = if status == "missing_recipe" {
         "pack.missingRecipe"
@@ -2356,10 +2667,17 @@ fn missing_preview(status: &str) -> Value {
         "peakStagingBytes": 0,
         "freeBytes": null,
         "locked": [],
+        "payloadFormat": null,
     })
 }
 
 fn preview_value(preview: &PackPreview) -> Value {
+    let payload_format = match preview.payload_format {
+        Some(PackFormat::Zip) => Some("zip"),
+        Some(PackFormat::SevenZ) => Some("7z"),
+        Some(PackFormat::Rar) => Some("rar"),
+        None => None,
+    };
     json!({
         "ok": true,
         "diagnostics": preview.diagnostics.iter().map(diag_value).collect::<Vec<_>>(),
@@ -2370,6 +2688,7 @@ fn preview_value(preview: &PackPreview) -> Value {
         "peakStagingBytes": preview.peak_staging_bytes,
         "freeBytes": preview.free_bytes,
         "locked": preview.locked,
+        "payloadFormat": payload_format,
     })
 }
 
@@ -2422,6 +2741,7 @@ fn payload_format_of(path: &Path, settings: &EngineSettings) -> Option<PackForma
     match probed.detected_format.as_deref() {
         Some("zip") => Some(PackFormat::Zip),
         Some("7z") => Some(PackFormat::SevenZ),
+        Some("rar" | "rar4" | "rar5") => Some(PackFormat::Rar),
         _ => None,
     }
 }
@@ -2451,6 +2771,14 @@ fn default_stem(sources: &[PathBuf]) -> String {
         .map(|stem| stem.to_string_lossy().into_owned())
         .filter(|stem| !stem.is_empty())
         .unwrap_or_else(|| "archive".to_string())
+}
+
+fn resolve_pack_stem(stem: &str, sources: &[PathBuf]) -> String {
+    if stem.trim().is_empty() {
+        default_stem(sources)
+    } else {
+        stem.to_string()
+    }
 }
 
 fn pack_error_status(err: &PackError) -> String {

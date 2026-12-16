@@ -4,8 +4,8 @@ use crate::extractor::{clean_output_stem, inspect_job};
 use crate::grouper::group_paths_into_jobs;
 use crate::models::{ui_msg, EngineSettings, FileDigest, UiMessage};
 use crate::recipes::{
-    output_name_ok, rename_token_ok, CompressionLevel, PackFormat, PasswordPolicy, Recipe,
-    RecipeStage, RenamePattern, SplitMode,
+    compress_inherits_recipe_password, output_name_ok, rename_token_ok, CompressionLevel,
+    PackFormat, PasswordPolicy, Recipe, RecipeStage, RenamePattern, SplitMode,
 };
 use crate::sevenz::{find_seven_zip, BUILTIN_7Z_SUPPORTS_MHE};
 use crate::vault::{extract_passwords_from_text, PasswordVault, VaultResolveError};
@@ -115,6 +115,7 @@ pub fn validate_recipe(recipe: &Recipe, ctx: &ValidateCtx<'_>) -> Vec<StageDiagn
     }
 
     let mut saw_compress = false;
+    let mut skip_first_compress = ctx.start_mode == StartMode::ReMaskOnly;
     let mut compress_above_store = false;
     for (idx, stage) in &enabled {
         let index = Some(*idx as u8);
@@ -123,8 +124,14 @@ pub fn validate_recipe(recipe: &Recipe, ctx: &ValidateCtx<'_>) -> Vec<StageDiagn
                 format,
                 level,
                 encrypt_headers,
+                password_policy: stage_pw,
                 ..
             } => {
+                if skip_first_compress {
+                    skip_first_compress = false;
+                    saw_compress = true;
+                    continue;
+                }
                 if saw_compress && *level != CompressionLevel::Store {
                     out.push(StageDiagnostic::warn(
                         index,
@@ -136,9 +143,10 @@ pub fn validate_recipe(recipe: &Recipe, ctx: &ValidateCtx<'_>) -> Vec<StageDiagn
                     compress_above_store = true;
                 }
                 saw_compress = true;
+                let eff_pw = stage_pw.as_ref().unwrap_or(&recipe.password_policy);
                 if *encrypt_headers
                     && matches!(format, PackFormat::SevenZ | PackFormat::Rar)
-                    && matches!(recipe.password_policy, PasswordPolicy::None)
+                    && matches!(eff_pw, PasswordPolicy::None)
                 {
                     out.push(StageDiagnostic::error(index, "pack.headersNeedPassword"));
                 }
@@ -181,6 +189,11 @@ pub fn validate_recipe(recipe: &Recipe, ctx: &ValidateCtx<'_>) -> Vec<StageDiagn
                         out.push(StageDiagnostic::error(index, "pack.renameToken"));
                     }
                 }
+                if let RenamePattern::Custom { name } = pattern {
+                    if name.trim().is_empty() || !rename_token_ok(name) {
+                        out.push(StageDiagnostic::error(index, "pack.renameToken"));
+                    }
+                }
                 if let Some(suffix) = suffix {
                     if !rename_token_ok(suffix) {
                         out.push(StageDiagnostic::error(index, "pack.renameToken"));
@@ -190,17 +203,18 @@ pub fn validate_recipe(recipe: &Recipe, ctx: &ValidateCtx<'_>) -> Vec<StageDiagn
                 if !output_name_ok(&sample) {
                     out.push(StageDiagnostic::error(index, "pack.deviceName"));
                 }
-                let width = split_name_width(recipe, *idx, ctx);
-                let names = projected_names(pattern, suffix.as_deref(), width);
-                if names.iter().any(|name| !output_name_ok(name)) {
-                    out.push(StageDiagnostic::error(index, "pack.deviceName"));
-                }
-                let mut seen = std::collections::HashSet::new();
-                if names
-                    .into_iter()
-                    .any(|name| !seen.insert(name.to_lowercase()))
-                {
-                    out.push(StageDiagnostic::error(index, "pack.duplicateName"));
+                if let Some(width) = split_name_width(recipe, *idx, ctx) {
+                    let names = projected_names(pattern, suffix.as_deref(), width);
+                    if names.iter().any(|name| !output_name_ok(name)) {
+                        out.push(StageDiagnostic::error(index, "pack.deviceName"));
+                    }
+                    let mut seen = std::collections::HashSet::new();
+                    if names
+                        .into_iter()
+                        .any(|name| !seen.insert(name.to_lowercase()))
+                    {
+                        out.push(StageDiagnostic::error(index, "pack.duplicateName"));
+                    }
                 }
                 if layer_has_rar_volumes(recipe, *idx, ctx)
                     && (!matches!(pattern, RenamePattern::KeepStem) || suffix.is_some())
@@ -305,7 +319,64 @@ pub fn validate_recipe(recipe: &Recipe, ctx: &ValidateCtx<'_>) -> Vec<StageDiagn
     }
     let _ = compress_above_store;
 
-    match &recipe.password_policy {
+    let re_mask = ctx.start_mode == StartMode::ReMaskOnly;
+    if compress_inherits_recipe_password(recipe, re_mask) {
+        password_needs_vault(&recipe.password_policy, ctx, &mut out);
+    }
+    let mut skip_compress = re_mask;
+    for (_, stage) in &enabled {
+        if let RecipeStage::Compress {
+            password_policy, ..
+        } = stage
+        {
+            if skip_compress {
+                skip_compress = false;
+                continue;
+            }
+            if let Some(policy) = password_policy {
+                password_needs_vault(policy, ctx, &mut out);
+            }
+        }
+    }
+    let disguise = enabled.iter().any(|(_, stage)| {
+        matches!(
+            stage,
+            RecipeStage::CarrierPrepend { .. }
+                | RecipeStage::StripPk { .. }
+                | RecipeStage::Rename { .. }
+        )
+    });
+    if disguise && !enabled_compress_has_password(recipe, ctx.start_mode) {
+        out.push(StageDiagnostic::warn(None, "pack.disguiseNoPassword", None));
+    }
+    out
+}
+
+fn enabled_compress_has_password(recipe: &Recipe, start_mode: StartMode) -> bool {
+    let mut skip_compress = start_mode == StartMode::ReMaskOnly;
+    recipe.stages.iter().any(|stage| match stage {
+        RecipeStage::Compress {
+            enabled: true,
+            password_policy,
+            ..
+        } => {
+            if skip_compress {
+                skip_compress = false;
+                return false;
+            }
+            let effective = password_policy.as_ref().unwrap_or(&recipe.password_policy);
+            !matches!(effective, PasswordPolicy::None)
+        }
+        _ => false,
+    })
+}
+
+fn password_needs_vault(
+    policy: &PasswordPolicy,
+    ctx: &ValidateCtx<'_>,
+    out: &mut Vec<StageDiagnostic>,
+) {
+    match policy {
         PasswordPolicy::VaultEntry { id } => match ctx.vault {
             Some(vault) => match vault.resolve_entry(id) {
                 Err(VaultResolveError::Locked) => {
@@ -328,19 +399,6 @@ pub fn validate_recipe(recipe: &Recipe, ctx: &ValidateCtx<'_>) -> Vec<StageDiagn
         }
         PasswordPolicy::None | PasswordPolicy::PromptEachTime => {}
     }
-    if matches!(recipe.password_policy, PasswordPolicy::None)
-        && enabled.iter().any(|(_, s)| {
-            matches!(
-                s,
-                RecipeStage::CarrierPrepend { .. }
-                    | RecipeStage::StripPk { .. }
-                    | RecipeStage::Rename { .. }
-            )
-        })
-    {
-        out.push(StageDiagnostic::warn(None, "pack.disguiseNoPassword", None));
-    }
-    out
 }
 
 fn enabled_compress(stage: &RecipeStage) -> bool {
@@ -405,7 +463,7 @@ fn layer_has_rar_volumes(recipe: &Recipe, index: usize, ctx: &ValidateCtx<'_>) -
     })
 }
 
-fn split_name_width(recipe: &Recipe, index: usize, ctx: &ValidateCtx<'_>) -> u32 {
+fn split_name_width(recipe: &Recipe, index: usize, ctx: &ValidateCtx<'_>) -> Option<u32> {
     let mut count = 1u32;
     let start = recipe.stages[..=index]
         .iter()
@@ -419,17 +477,18 @@ fn split_name_width(recipe: &Recipe, index: usize, ctx: &ValidateCtx<'_>) -> u32
     for stage in recipe.stages[start..end].iter().filter(|s| s.enabled()) {
         if let RecipeStage::Split { mode, .. } = stage {
             count = match mode {
-                SplitMode::RawPartCount { count } => (*count).max(2),
+                SplitMode::RawPartCount { count } if !(2..=999).contains(count) => return None,
+                SplitMode::RawPartCount { count } => *count,
                 SplitMode::RawBytes { .. } | SplitMode::RarVolumes { .. } => count.max(2),
             };
         }
     }
     let _ = ctx;
-    count
+    Some(count.min(999))
 }
 
 fn projected_names(pattern: &RenamePattern, suffix: Option<&str>, count: u32) -> Vec<String> {
-    let count = count.max(1);
+    let count = count.clamp(1, 999);
     (0..count)
         .map(|i| {
             let stem = match pattern {
@@ -451,6 +510,13 @@ fn projected_names(pattern: &RenamePattern, suffix: Option<&str>, count: u32) ->
                     }
                 }
                 RenamePattern::Uuid => format!("id{i:04}"),
+                RenamePattern::Custom { name } => {
+                    if count > 1 {
+                        format!("{name}_{:02}", i + 1)
+                    } else {
+                        name.clone()
+                    }
+                }
             };
             match suffix {
                 None => format!("{stem}.bin"),
@@ -488,6 +554,7 @@ pub fn sample_output_name(pattern: &RenamePattern, suffix: Option<&str>) -> Stri
             }
         }
         RenamePattern::Uuid => "uuid".to_string(),
+        RenamePattern::Custom { name } => name.clone(),
     };
     match suffix {
         None => format!("{stem}.zip"),
@@ -604,7 +671,7 @@ pub fn format_share_card(
     lang: &str,
     names: &[String],
     digests: &[FileDigest],
-    password: Option<&str>,
+    passwords: &[String],
 ) -> String {
     let mut lines = Vec::new();
     lines.push(names.join("\n"));
@@ -614,16 +681,18 @@ pub fn format_share_card(
     for digest in digests {
         lines.push(format!("sha256: {}", digest.sha256));
     }
-    if let Some(password) = password {
+    if !passwords.is_empty() {
         let label = match lang {
             "zh_CN" => "解压密码：",
             "zh_TW" => "解壓密碼：",
             _ => "pass: ",
         };
-        lines.push(format!("{label}{password}"));
+        for password in passwords {
+            lines.push(format!("{label}{password}"));
+        }
     }
     let card = lines.join("\n");
-    if password.is_some() {
+    if !passwords.is_empty() {
         let _ = extract_passwords_from_text(&card);
     }
     card
@@ -649,6 +718,7 @@ pub struct PackPreview {
     pub peak_staging_bytes: u64,
     pub free_bytes: Option<u64>,
     pub locked: Vec<String>,
+    pub payload_format: Option<PackFormat>,
 }
 
 /// Dry-check numbers and diagnostics. Reads sizes of files that already exist
@@ -662,16 +732,51 @@ pub fn preview_plan(
 ) -> PackPreview {
     let diagnostics = validate_recipe(recipe, ctx);
     let total_bytes: u64 = sources.iter().map(|path| tree_bytes(path, 0)).sum();
-    let mut ext = "zip".to_string();
+    let mut ext = if ctx.start_mode == StartMode::ReMaskOnly {
+        match ctx.payload_format {
+            Some(PackFormat::SevenZ) => "7z",
+            Some(PackFormat::Rar) => "rar",
+            _ => "zip",
+        }
+    } else {
+        "zip"
+    }
+    .to_string();
     let mut parts = 1u32;
     let mut part_bytes: Option<u64> = None;
-    let mut carrier_len = 0u64;
-    let mut saw_carrier = false;
+    let mut is_rar_volumes = false;
+    let mut layer_carrier = false;
+    let mut layer_strip_pk = false;
+    let mut layer_carrier_len = 0u64;
+    let mut total_carrier_len = 0u64;
     let mut layers = 0u32;
     let mut parity = 0u64;
-    let mut rename: Option<(&RenamePattern, Option<&str>)> = None;
+    let base_stem = clean_output_stem(stem);
+    let initial_ext = if ctx.start_mode == StartMode::ReMaskOnly && sources.len() == 1 {
+        sources[0]
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_string()
+    } else {
+        String::new()
+    };
+    let mut items = vec![PreviewItem {
+        name: String::new(),
+        stem: base_stem.clone(),
+        ext: initial_ext,
+        is_rar_vol: false,
+    }];
+    let mut renamed = false;
     let mut enabled = 0u32;
+    let mut skip_first_compress = ctx.start_mode == StartMode::ReMaskOnly;
     for stage in recipe.stages.iter().filter(|stage| stage.enabled()) {
+        if let RecipeStage::Compress { .. } = stage {
+            if skip_first_compress {
+                skip_first_compress = false;
+                continue;
+            }
+        }
         enabled += 1;
         match stage {
             RecipeStage::Compress { format, .. } => {
@@ -682,62 +787,136 @@ pub fn preview_plan(
                     PackFormat::Rar => "rar",
                 }
                 .to_string();
+                parts = 1;
+                part_bytes = None;
+                is_rar_volumes = false;
+                layer_carrier = false;
+                layer_strip_pk = false;
+                layer_carrier_len = 0;
+                renamed = false;
+                items = reset_preview_items(&base_stem, 1, false);
             }
-            RecipeStage::Split { mode, .. } => match mode {
-                SplitMode::RawBytes { bytes } => {
-                    part_bytes = Some(*bytes);
-                    parts = if *bytes > 0 && total_bytes > 0 {
-                        let count: u64 = total_bytes.div_ceil(*bytes);
-                        count.max(1) as u32
-                    } else {
-                        2
-                    };
-                }
-                SplitMode::RawPartCount { count } => {
-                    parts = (*count).max(1);
-                    if total_bytes > 0 && parts > 0 {
-                        part_bytes = Some(total_bytes / u64::from(parts));
+            RecipeStage::Split { mode, .. } => {
+                match mode {
+                    SplitMode::RawBytes { bytes } => {
+                        part_bytes = Some(*bytes);
+                        is_rar_volumes = false;
+                        parts = if *bytes > 0 && total_bytes > 0 {
+                            let count: u64 = total_bytes.div_ceil(*bytes);
+                            count.max(1) as u32
+                        } else {
+                            1
+                        };
+                    }
+                    SplitMode::RawPartCount { count } => {
+                        is_rar_volumes = false;
+                        parts = (*count).max(1);
+                        if total_bytes > 0 && parts > 0 {
+                            part_bytes = Some(total_bytes / u64::from(parts));
+                        }
+                    }
+                    SplitMode::RarVolumes { bytes } => {
+                        part_bytes = Some(*bytes);
+                        is_rar_volumes = true;
+                        parts = if *bytes > 0 && total_bytes > 0 {
+                            let count: u64 = total_bytes.div_ceil(*bytes);
+                            count.max(1) as u32
+                        } else {
+                            1
+                        };
                     }
                 }
-                SplitMode::RarVolumes { bytes } => {
-                    part_bytes = Some(*bytes);
-                    parts = if *bytes > 0 && total_bytes > 0 {
-                        let count: u64 = total_bytes.div_ceil(*bytes);
-                        count.max(1) as u32
-                    } else {
-                        2
-                    };
-                }
-            },
+                renamed = false;
+                items = reset_preview_items(&base_stem, parts, is_rar_volumes);
+            }
             RecipeStage::Rename {
                 pattern, suffix, ..
             } => {
-                rename = Some((pattern, suffix.as_deref()));
+                let count = parts.max(1);
+                for (index, item) in items.iter_mut().enumerate() {
+                    let name = apply_preview_rename(
+                        &base_stem,
+                        &ext,
+                        count,
+                        index as u32,
+                        item,
+                        pattern,
+                        suffix.as_deref(),
+                    );
+                    let path = Path::new(&name);
+                    item.stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    item.ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    item.is_rar_vol =
+                        matches!(pattern, RenamePattern::KeepStem) && item.is_rar_vol && count > 1;
+                    item.name = name;
+                }
+                renamed = true;
             }
             RecipeStage::CarrierPrepend { carrier_path, .. } => {
-                saw_carrier = true;
-                carrier_len = regular_len(Path::new(carrier_path)).unwrap_or(0);
+                let path = ctx
+                    .carrier_path
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .or_else(|| {
+                        if carrier_path.is_empty() {
+                            None
+                        } else {
+                            Some(Path::new(carrier_path))
+                        }
+                    });
+                if let Some(path) = path {
+                    layer_carrier = true;
+                    let len = regular_len(path).unwrap_or(0);
+                    layer_carrier_len = len;
+                    total_carrier_len = total_carrier_len.saturating_add(len);
+                    renamed = false;
+                    items = reset_preview_items(&base_stem, parts, false);
+                }
+            }
+            RecipeStage::StripPk { .. } => {
+                layer_strip_pk = true;
+                renamed = false;
+                items = reset_preview_items(&base_stem, parts, false);
             }
             RecipeStage::ParityPar2 { redundancy_pct, .. } => {
                 parity = u64::from(*redundancy_pct);
             }
-            RecipeStage::StripPk { .. } | RecipeStage::RandomZipComment { .. } => {}
+            RecipeStage::RandomZipComment { .. } => {}
         }
     }
     if layers == 0 {
         layers = u32::from(enabled > 0);
     }
     let output_count = parts.max(1);
-    let slice0 = if saw_carrier {
-        part_bytes.map(|part| carrier_len.saturating_add(part))
+    let slice0 = if layer_carrier {
+        part_bytes.map(|part| layer_carrier_len.saturating_add(part))
     } else {
         None
     };
-    let stem = clean_output_stem(stem);
-    let shown = output_count.min(50);
+    let sniffed_ext = if layer_carrier || layer_strip_pk {
+        "bin"
+    } else {
+        ext.as_str()
+    };
+    let shown = output_count.min(50) as usize;
     let names = (0..shown)
         .map(|index| {
-            let name = predicted_name(&stem, &ext, output_count, index, rename);
+            let name = if renamed {
+                items[index].name.clone()
+            } else if output_count == 1 {
+                format!("{base_stem}.{sniffed_ext}")
+            } else if is_rar_volumes {
+                format!("{base_stem}.part{}.rar", index + 1)
+            } else {
+                format!("{base_stem}.part_{index:04}")
+            };
             let bytes = if index == 0 { slice0 } else { part_bytes };
             PredictedName { name, bytes }
         })
@@ -746,8 +925,8 @@ pub fn preview_plan(
     if parity > 0 {
         peak = peak.saturating_add(total_bytes.saturating_mul(parity) / 100);
     }
-    if saw_carrier {
-        peak = peak.saturating_add(carrier_len);
+    if total_carrier_len > 0 {
+        peak = peak.saturating_add(total_carrier_len);
     }
     PackPreview {
         diagnostics,
@@ -762,45 +941,108 @@ pub fn preview_plan(
             available_disk_bytes(dest)
         },
         locked: locked_regular_files(sources),
+        payload_format: if ctx.start_mode == StartMode::ReMaskOnly {
+            ctx.payload_format
+        } else {
+            None
+        },
     }
 }
 
-fn predicted_name(
-    stem: &str,
-    ext: &str,
+struct PreviewItem {
+    name: String,
+    stem: String,
+    ext: String,
+    is_rar_vol: bool,
+}
+
+fn reset_preview_items(base_stem: &str, count: u32, is_rar_volumes: bool) -> Vec<PreviewItem> {
+    let shown = count.clamp(1, 50);
+    (0..shown)
+        .map(|index| {
+            if is_rar_volumes && count > 1 {
+                let stem = format!("{base_stem}.part{}", index + 1);
+                PreviewItem {
+                    name: format!("{stem}.rar"),
+                    stem,
+                    ext: "rar".to_string(),
+                    is_rar_vol: true,
+                }
+            } else {
+                PreviewItem {
+                    name: String::new(),
+                    stem: if count == 1 {
+                        base_stem.to_string()
+                    } else {
+                        format!("part_{index:04}")
+                    },
+                    ext: String::new(),
+                    is_rar_vol: false,
+                }
+            }
+        })
+        .collect()
+}
+
+fn apply_preview_rename(
+    base_stem: &str,
+    fallback_ext: &str,
     count: u32,
     index: u32,
-    rename: Option<(&RenamePattern, Option<&str>)>,
+    item: &PreviewItem,
+    pattern: &RenamePattern,
+    suffix: Option<&str>,
 ) -> String {
-    let (body, suffix) = if let Some((pattern, suffix)) = rename {
-        let body = match pattern {
-            RenamePattern::KeepStem => {
-                if count == 1 {
-                    stem.to_string()
+    if matches!(pattern, RenamePattern::KeepStem) && item.is_rar_vol && count > 1 {
+        return format!("{base_stem}.part{}.rar", index + 1);
+    }
+    let body = match pattern {
+        RenamePattern::KeepStem => {
+            if count == 1 {
+                base_stem.to_string()
+            } else {
+                let cleaned = clean_output_stem(&item.stem);
+                if cleaned.is_empty() {
+                    format!("part_{index:04}")
                 } else {
-                    format!("{stem}.part_{index:04}")
+                    cleaned
                 }
             }
-            RenamePattern::Sequential { prefix, pad } => {
-                format!("{prefix}{:0width$}", index + 1, width = *pad as usize)
+        }
+        RenamePattern::Sequential { prefix, pad } => {
+            format!("{prefix}{:0width$}", index + 1, width = *pad as usize)
+        }
+        RenamePattern::RandomHex { bytes } => {
+            if *bytes == 0 {
+                String::new()
+            } else {
+                format!("{base_stem}{index:02x}")
             }
-            RenamePattern::RandomHex { bytes } => {
-                if *bytes == 0 {
-                    String::new()
-                } else {
-                    format!("{stem}{index:02x}")
-                }
+        }
+        RenamePattern::Uuid => format!("{base_stem}-{index:04}"),
+        RenamePattern::Custom { name } => {
+            let cleaned = clean_output_stem(name);
+            let base = if cleaned.is_empty() {
+                "archive".to_string()
+            } else {
+                cleaned
+            };
+            if count > 1 {
+                format!("{base}_{:02}", index + 1)
+            } else {
+                base
             }
-            RenamePattern::Uuid => format!("{stem}-{index:04}"),
-        };
-        (body, suffix)
-    } else if count == 1 {
-        (stem.to_string(), Some(ext))
-    } else {
-        (format!("{stem}.part_{index:04}"), Some(ext))
+        }
     };
     match suffix {
-        None => format!("{body}.{ext}"),
+        None => {
+            let chosen_ext = if item.ext.is_empty() {
+                fallback_ext
+            } else {
+                item.ext.as_str()
+            };
+            format!("{body}.{chosen_ext}")
+        }
         Some("") => body,
         Some(ext) => {
             if body.is_empty() {
@@ -820,8 +1062,8 @@ fn regular_len(path: &Path) -> Option<u64> {
     Some(meta.len())
 }
 
-fn tree_bytes(path: &Path, depth: u32) -> u64 {
-    if depth > 8 {
+pub(crate) fn tree_bytes(path: &Path, depth: u32) -> u64 {
+    if crate::packer::path_is_stage_artifact(path) {
         return 0;
     }
     let Ok(meta) = std::fs::symlink_metadata(path) else {
@@ -833,17 +1075,14 @@ fn tree_bytes(path: &Path, depth: u32) -> u64 {
     if meta.is_file() {
         return meta.len();
     }
-    if !meta.is_dir() {
+    if !meta.is_dir() || depth > 64 {
         return 0;
     }
     let Ok(rd) = std::fs::read_dir(path) else {
         return 0;
     };
     let mut total = 0u64;
-    for (n, ent) in rd.flatten().enumerate() {
-        if n >= 20_000 {
-            break;
-        }
+    for ent in rd.flatten() {
         total = total.saturating_add(tree_bytes(&ent.path(), depth + 1));
     }
     total
