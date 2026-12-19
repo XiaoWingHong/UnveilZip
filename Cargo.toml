@@ -34,7 +34,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 [target.'cfg(windows)'.dependencies]
 tao = "0.37"
 wry = "0.47"
-rfd = { version = "0.15", default-features = false }
+rfd = { version = "0.18", default-features = false }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Globalization",
