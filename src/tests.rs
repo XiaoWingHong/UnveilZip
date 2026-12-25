@@ -6890,12 +6890,10 @@ fn par2_suffix_split_does_not_promote_needs_order() {
     )
     .unwrap_or_else(|err| panic!("sequential .par2 split was rejected: {err:?}"));
     assert!(out.created.len() >= 3, "{:?}", out.created);
-    assert!(out.created.iter().all(|path| {
+    assert!(out.created.iter().enumerate().all(|(idx, path)| {
         path.extension().and_then(|ext| ext.to_str()) == Some("par2")
-            && path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.contains("part_"))
+            && path.file_name().and_then(|name| name.to_str())
+                == Some(format!("clip.zip.{:03}.par2", idx + 1).as_str())
     }));
     let jobs = ready_jobs(&dest);
     assert_eq!(jobs.len(), 1, "{jobs:?}");
@@ -11434,7 +11432,7 @@ fn rename_after_split_promotes_holiday_part_names() {
     names.sort();
     assert_eq!(
         names,
-        vec!["holiday_01.zip".to_string(), "holiday_02.zip".to_string()]
+        vec!["holiday.zip.001".to_string(), "holiday.zip.002".to_string()]
     );
     assert!(names.iter().all(|name| !name.contains("part_")));
 }
@@ -12471,7 +12469,7 @@ fn custom_rename_autosuffix_keeps_trailing_part_index_groupable() {
     fs::create_dir(&dest).unwrap();
 
     for idx in 1..=3 {
-        fs::write(dest.join(format!("holiday_{idx:02}.zip")), b"existing").unwrap();
+        fs::write(dest.join(format!("holiday.zip.{idx:03}")), b"existing").unwrap();
     }
     let mut recipe = recipe_stages(
         "holiday-parts-suffix",
@@ -12511,9 +12509,9 @@ fn custom_rename_autosuffix_keeps_trailing_part_index_groupable() {
     assert_eq!(
         names,
         vec![
-            "holiday (2)_01.zip",
-            "holiday (2)_02.zip",
-            "holiday (2)_03.zip",
+            "holiday (2).zip.001",
+            "holiday (2).zip.002",
+            "holiday (2).zip.003",
         ]
     );
     let parsed: Vec<(String, u64, String)> = names
@@ -12523,9 +12521,9 @@ fn custom_rename_autosuffix_keeps_trailing_part_index_groupable() {
                 .expect("promoted part must parse with split_trailing_number")
         })
         .collect();
-    assert_eq!(parsed[0], ("holiday (2)_".into(), 1, ".zip".into()));
-    assert_eq!(parsed[1], ("holiday (2)_".into(), 2, ".zip".into()));
-    assert_eq!(parsed[2], ("holiday (2)_".into(), 3, ".zip".into()));
+    assert_eq!(parsed[0], ("holiday (2).zip.".into(), 1, "".into()));
+    assert_eq!(parsed[1], ("holiday (2).zip.".into(), 2, "".into()));
+    assert_eq!(parsed[2], ("holiday (2).zip.".into(), 3, "".into()));
 }
 
 #[test]
@@ -12808,7 +12806,7 @@ fn preview_plan_matches_promotion_names_counts_and_remask() {
         .map(|n| n.name.as_str())
         .collect();
     assert_eq!(two_part_preview.output_count, 2);
-    assert_eq!(two_part_names, vec!["clip.part_0000", "clip.part_0001"]);
+    assert_eq!(two_part_names, vec!["clip.zip.001", "clip.zip.002"]);
 
     let jpeg_carrier = recipe_stages(
         "jpeg-carrier",
@@ -13018,7 +13016,7 @@ fn remask_7z_raw_split_keep_stem_uses_7z_extension_in_engine_and_preview() {
         "clip",
     );
     let preview_names: Vec<&str> = preview.names.iter().map(|n| n.name.as_str()).collect();
-    assert_eq!(preview_names, vec!["part_0000.7z", "part_0001.7z"]);
+    assert_eq!(preview_names, vec!["clip.7z.001", "clip.7z.002"]);
 
     let dest = tmp.join("out");
     fs::create_dir_all(&dest).unwrap();
@@ -13043,7 +13041,7 @@ fn remask_7z_raw_split_keep_stem_uses_7z_extension_in_engine_and_preview() {
         .iter()
         .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(promoted, vec!["part_0000.7z", "part_0001.7z"]);
+    assert_eq!(promoted, vec!["clip.7z.001", "clip.7z.002"]);
 }
 
 #[test]
@@ -13770,7 +13768,7 @@ fn bridge_preview_disguised_7z_reports_payload_format_and_names() {
         .iter()
         .filter_map(|item| item["name"].as_str())
         .collect();
-    assert_eq!(names, vec!["part_0000.7z", "part_0001.7z"]);
+    assert_eq!(names, vec!["clip.7z.001", "clip.7z.002"]);
 
     bridge
         .dispatch("set_pack_re_mask", vec![Value::Bool(false)])
@@ -14124,7 +14122,7 @@ fn remask_disguised_7z_clip_jpg_keep_stem_and_split_preview() {
         .iter()
         .map(|n| n.name.as_str())
         .collect();
-    assert_eq!(names_split, vec!["part_0000.7z", "part_0001.7z"]);
+    assert_eq!(names_split, vec!["clip.7z.001", "clip.7z.002"]);
 
     let out_split = tmp.join("out_split");
     fs::create_dir_all(&out_split).unwrap();
@@ -14149,7 +14147,7 @@ fn remask_disguised_7z_clip_jpg_keep_stem_and_split_preview() {
         .iter()
         .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(created_split, vec!["part_0000.7z", "part_0001.7z"]);
+    assert_eq!(created_split, vec!["clip.7z.001", "clip.7z.002"]);
 }
 
 #[test]
@@ -14529,4 +14527,816 @@ fn bridge_pack_source_change_after_finish_has_higher_state_rev() {
         .filter_map(|item| item["name"].as_str())
         .collect();
     assert_eq!(names, vec!["b.txt"]);
+}
+
+fn incompressible_bytes(len: usize, seed: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut state = seed;
+    for _ in 0..len {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        out.push((state >> 56) as u8);
+    }
+    out
+}
+
+fn created_file_names(paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect()
+}
+
+fn preview_file_names(preview: &crate::pack_verify::PackPreview) -> Vec<String> {
+    preview.names.iter().map(|n| n.name.clone()).collect()
+}
+
+fn concat_files(paths: &[PathBuf]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for path in paths {
+        out.extend_from_slice(&fs::read(path).unwrap());
+    }
+    out
+}
+
+fn read_single_zip_payload(zip_bytes: &[u8]) -> Vec<u8> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
+        .expect("concatenated split volumes must open as a valid ZIP archive");
+    assert_eq!(archive.len(), 1, "expected 1 entry in packed ZIP");
+    let mut entry = archive.by_index(0).unwrap();
+    let mut buf = Vec::new();
+    entry.read_to_end(&mut buf).unwrap();
+    buf
+}
+
+fn read_single_7z_payload(sevenz_bytes: &[u8]) -> Vec<u8> {
+    let mut reader = sevenz_turbo::ArchiveReader::new(
+        Cursor::new(sevenz_bytes),
+        sevenz_turbo::Password::empty(),
+    )
+    .expect("concatenated split volumes must open as a valid 7z archive");
+    let mut extracted: Option<Vec<u8>> = None;
+    reader
+        .for_each_entries(|entry, src| {
+            if !entry.is_directory() {
+                let mut buf = Vec::new();
+                src.read_to_end(&mut buf)?;
+                extracted = Some(buf);
+            }
+            Ok(true)
+        })
+        .expect("reading concatenated 7z entry must succeed");
+    extracted.expect("expected a file entry in packed 7z archive")
+}
+
+#[test]
+fn split_zip_raw_part_count_standard_volume_names_and_autosuffix() {
+    use crate::models::is_disguised;
+    use crate::pack_verify::{preview_plan, StartMode, ValidateCtx};
+    use crate::recipes::*;
+
+    let tmp = TempDir::new("split_zip_part_count_std");
+    let payload = incompressible_bytes(180 * 1024, 0xA11C_E001);
+    let src_file = tmp.join("payload.bin");
+    fs::write(&src_file, &payload).unwrap();
+
+    let mut recipe = recipe_stages(
+        "split-zip-count-2",
+        vec![
+            store_stage(PackFormat::Zip),
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawPartCount { count: 2 },
+            },
+        ],
+    );
+    recipe.conflict_policy = ConflictPolicy::AutoSuffix;
+
+    let settings = EngineSettings::default();
+    let ctx = ValidateCtx::bare(&settings);
+    let dest = tmp.join("out");
+    fs::create_dir_all(&dest).unwrap();
+
+    let preview = preview_plan(
+        &recipe,
+        &ctx,
+        std::slice::from_ref(&src_file),
+        &dest,
+        "clip",
+    );
+    assert_eq!(
+        preview_file_names(&preview),
+        vec!["clip.zip.001", "clip.zip.002"]
+    );
+
+    let first = run_execute(
+        &tmp,
+        &recipe,
+        std::slice::from_ref(&src_file),
+        &dest,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .expect("first raw split zip pack must succeed");
+    assert_eq!(
+        created_file_names(&first.created),
+        vec!["clip.zip.001", "clip.zip.002"]
+    );
+    assert_eq!(
+        read_single_zip_payload(&concat_files(&first.created)),
+        payload
+    );
+
+    let jobs = ready_jobs(&dest);
+    assert_eq!(jobs.len(), 1, "expected 1 grouped job, got {jobs:?}");
+    assert_eq!(jobs[0].status, "ready");
+    assert!(
+        !is_disguised(&jobs[0]),
+        "standard .zip.001 split volumes must not be flagged as disguised"
+    );
+
+    let second = run_execute(
+        &tmp,
+        &recipe,
+        std::slice::from_ref(&src_file),
+        &dest,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .expect("second raw split zip pack with AutoSuffix must succeed");
+    assert_eq!(
+        created_file_names(&second.created),
+        vec!["clip (2).zip.001", "clip (2).zip.002"]
+    );
+    assert_eq!(
+        read_single_zip_payload(&concat_files(&second.created)),
+        payload
+    );
+}
+
+#[test]
+fn split_zip_raw_bytes_and_split_single_wrap_preset_standard_volume_names() {
+    use crate::models::is_disguised;
+    use crate::pack_verify::{preview_plan, StartMode, ValidateCtx};
+    use crate::recipes::*;
+
+    let tmp = TempDir::new("split_zip_raw_bytes_std");
+    let settings = EngineSettings::default();
+    let ctx = ValidateCtx::bare(&settings);
+
+    let small_payload = incompressible_bytes(180 * 1024, 0xB22D_0002);
+    let small_src = tmp.join("small.bin");
+    fs::write(&small_src, &small_payload).unwrap();
+    let mut raw_bytes_recipe = recipe_stages(
+        "split-zip-raw-bytes-80k",
+        vec![
+            store_stage(PackFormat::Zip),
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawBytes { bytes: 80 * 1024 },
+            },
+        ],
+    );
+    raw_bytes_recipe.conflict_policy = ConflictPolicy::AutoSuffix;
+
+    let dest_raw = tmp.join("out_raw");
+    fs::create_dir_all(&dest_raw).unwrap();
+    let raw_preview = preview_plan(
+        &raw_bytes_recipe,
+        &ctx,
+        std::slice::from_ref(&small_src),
+        &dest_raw,
+        "clip",
+    );
+    assert_eq!(
+        preview_file_names(&raw_preview),
+        vec!["clip.zip.001", "clip.zip.002", "clip.zip.003"]
+    );
+
+    let raw_first = run_execute(
+        &tmp,
+        &raw_bytes_recipe,
+        std::slice::from_ref(&small_src),
+        &dest_raw,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .expect("RawBytes split zip pack must succeed");
+    assert_eq!(
+        created_file_names(&raw_first.created),
+        vec!["clip.zip.001", "clip.zip.002", "clip.zip.003"]
+    );
+    assert_eq!(
+        read_single_zip_payload(&concat_files(&raw_first.created)),
+        small_payload
+    );
+
+    let raw_jobs = ready_jobs(&dest_raw);
+    assert_eq!(raw_jobs.len(), 1);
+    assert_eq!(raw_jobs[0].status, "ready");
+    assert!(!is_disguised(&raw_jobs[0]));
+
+    let raw_second = run_execute(
+        &tmp,
+        &raw_bytes_recipe,
+        std::slice::from_ref(&small_src),
+        &dest_raw,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .expect("second RawBytes split zip pack with AutoSuffix must succeed");
+    assert_eq!(
+        created_file_names(&raw_second.created),
+        vec!["clip (2).zip.001", "clip (2).zip.002", "clip (2).zip.003"]
+    );
+
+    let preset = builtin_presets()
+        .into_iter()
+        .find(|r| r.id == "split-single-wrap")
+        .expect("split-single-wrap preset must exist");
+    assert_eq!(preset.conflict_policy, ConflictPolicy::AutoSuffix);
+
+    let large_payload = incompressible_bytes(5 * 1024 * 1024, 0xC33E_0003);
+    let large_src = tmp.join("large.bin");
+    fs::write(&large_src, &large_payload).unwrap();
+
+    let dest_preset = tmp.join("out_preset");
+    fs::create_dir_all(&dest_preset).unwrap();
+
+    let preset_preview = preview_plan(
+        &preset,
+        &ctx,
+        std::slice::from_ref(&large_src),
+        &dest_preset,
+        "clip",
+    );
+    assert_eq!(
+        preview_file_names(&preset_preview),
+        vec!["clip.zip.001", "clip.zip.002"]
+    );
+
+    let preset_first = run_execute(
+        &tmp,
+        &preset,
+        std::slice::from_ref(&large_src),
+        &dest_preset,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .expect("split-single-wrap pack must succeed");
+    assert_eq!(
+        created_file_names(&preset_first.created),
+        vec!["clip.zip.001", "clip.zip.002"]
+    );
+    assert_eq!(
+        read_single_zip_payload(&concat_files(&preset_first.created)),
+        large_payload
+    );
+
+    let preset_jobs = ready_jobs(&dest_preset);
+    assert_eq!(preset_jobs.len(), 1);
+    assert_eq!(preset_jobs[0].status, "ready");
+    assert!(!is_disguised(&preset_jobs[0]));
+
+    let preset_second = run_execute(
+        &tmp,
+        &preset,
+        std::slice::from_ref(&large_src),
+        &dest_preset,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .expect("second split-single-wrap pack with AutoSuffix must succeed");
+    assert_eq!(
+        created_file_names(&preset_second.created),
+        vec!["clip (2).zip.001", "clip (2).zip.002"]
+    );
+    assert_eq!(
+        read_single_zip_payload(&concat_files(&preset_second.created)),
+        large_payload
+    );
+}
+
+#[test]
+fn split_7z_raw_part_count_standard_volume_names() {
+    use crate::pack_verify::{preview_plan, StartMode, ValidateCtx};
+    use crate::recipes::*;
+
+    let tmp = TempDir::new("split_7z_part_count_std");
+    let payload = incompressible_bytes(180 * 1024, 0xD44F_0004);
+    let src_file = tmp.join("payload.bin");
+    fs::write(&src_file, &payload).unwrap();
+
+    let recipe = recipe_stages(
+        "split-7z-count-2",
+        vec![
+            store_stage(PackFormat::SevenZ),
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawPartCount { count: 2 },
+            },
+        ],
+    );
+
+    let settings = EngineSettings::default();
+    let ctx = ValidateCtx::bare(&settings);
+    let dest = tmp.join("out");
+    fs::create_dir_all(&dest).unwrap();
+
+    let preview = preview_plan(
+        &recipe,
+        &ctx,
+        std::slice::from_ref(&src_file),
+        &dest,
+        "clip",
+    );
+    assert_eq!(
+        preview_file_names(&preview),
+        vec!["clip.7z.001", "clip.7z.002"]
+    );
+
+    let outcome = run_execute(
+        &tmp,
+        &recipe,
+        std::slice::from_ref(&src_file),
+        &dest,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .expect("raw split 7z pack must succeed");
+    assert_eq!(
+        created_file_names(&outcome.created),
+        vec!["clip.7z.001", "clip.7z.002"]
+    );
+    assert_eq!(
+        read_single_7z_payload(&concat_files(&outcome.created)),
+        payload
+    );
+}
+
+#[test]
+fn nested_split_wrap_preset_standard_volume_names() {
+    use crate::pack_verify::{preview_plan, StartMode, ValidateCtx};
+    use crate::recipes::*;
+
+    let tmp = TempDir::new("nested_split_wrap_std");
+    let payload = incompressible_bytes(180 * 1024, 0xE550_0005);
+    let src_file = tmp.join("payload.bin");
+    fs::write(&src_file, &payload).unwrap();
+
+    let preset = builtin_presets()
+        .into_iter()
+        .find(|r| r.id == "nested-split-wrap")
+        .expect("nested-split-wrap preset must exist");
+
+    let settings = EngineSettings::default();
+    let ctx = ValidateCtx::bare(&settings);
+    let dest = tmp.join("out");
+    fs::create_dir_all(&dest).unwrap();
+
+    let preview = preview_plan(
+        &preset,
+        &ctx,
+        std::slice::from_ref(&src_file),
+        &dest,
+        "clip",
+    );
+    assert_eq!(preview_file_names(&preview), vec!["clip.jpg"]);
+
+    let outcome = run_execute(
+        &tmp,
+        &preset,
+        std::slice::from_ref(&src_file),
+        &dest,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .expect("nested-split-wrap pack must succeed");
+    assert_eq!(created_file_names(&outcome.created), vec!["clip.jpg"]);
+
+    let outer_bytes = fs::read(&outcome.created[0]).unwrap();
+    let mut outer = zip::ZipArchive::new(Cursor::new(outer_bytes))
+        .expect("outer clip.jpg must open as a valid ZIP archive");
+    let mut entry_names: Vec<String> = (0..outer.len())
+        .map(|i| outer.by_index(i).unwrap().name().unwrap().into_owned())
+        .collect();
+    entry_names.sort();
+    assert_eq!(entry_names, vec!["clip.zip.001", "clip.zip.002"]);
+
+    let mut inner_combined = Vec::new();
+    for part_name in &entry_names {
+        let mut entry = outer.by_name(part_name).unwrap();
+        entry.read_to_end(&mut inner_combined).unwrap();
+    }
+    assert_eq!(read_single_zip_payload(&inner_combined), payload);
+}
+
+#[test]
+fn split_rename_keep_stem_standard_volume_names() {
+    use crate::pack_verify::{preview_plan, StartMode, ValidateCtx};
+    use crate::recipes::*;
+
+    let tmp = TempDir::new("split_rename_keep_stem_std");
+    let payload = incompressible_bytes(180 * 1024, 0xF661_0006);
+    let src_file = tmp.join("payload.bin");
+    fs::write(&src_file, &payload).unwrap();
+
+    let settings = EngineSettings::default();
+    let ctx = ValidateCtx::bare(&settings);
+
+    let keep_none = recipe_stages(
+        "split-keep-none",
+        vec![
+            store_stage(PackFormat::Zip),
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawPartCount { count: 2 },
+            },
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::KeepStem,
+                suffix: None,
+            },
+        ],
+    );
+    let dest_none = tmp.join("out_none");
+    fs::create_dir_all(&dest_none).unwrap();
+    let preview_none = preview_plan(
+        &keep_none,
+        &ctx,
+        std::slice::from_ref(&src_file),
+        &dest_none,
+        "clip",
+    );
+    assert_eq!(
+        preview_file_names(&preview_none),
+        vec!["clip.zip.001", "clip.zip.002"]
+    );
+    let out_none = run_execute(
+        &tmp,
+        &keep_none,
+        std::slice::from_ref(&src_file),
+        &dest_none,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .expect("split + Rename(KeepStem, None) must succeed");
+    assert_eq!(
+        created_file_names(&out_none.created),
+        vec!["clip.zip.001", "clip.zip.002"]
+    );
+
+    let keep_jpg = recipe_stages(
+        "split-keep-jpg",
+        vec![
+            store_stage(PackFormat::Zip),
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawPartCount { count: 2 },
+            },
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::KeepStem,
+                suffix: Some("jpg".into()),
+            },
+        ],
+    );
+    let dest_jpg = tmp.join("out_jpg");
+    fs::create_dir_all(&dest_jpg).unwrap();
+    let preview_jpg = preview_plan(
+        &keep_jpg,
+        &ctx,
+        std::slice::from_ref(&src_file),
+        &dest_jpg,
+        "clip",
+    );
+    assert_eq!(
+        preview_file_names(&preview_jpg),
+        vec!["clip.zip.001.jpg", "clip.zip.002.jpg"]
+    );
+    let out_jpg = run_execute(
+        &tmp,
+        &keep_jpg,
+        std::slice::from_ref(&src_file),
+        &dest_jpg,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .expect("split + Rename(KeepStem, Some(\"jpg\")) must succeed");
+    assert_eq!(
+        created_file_names(&out_jpg.created),
+        vec!["clip.zip.001.jpg", "clip.zip.002.jpg"]
+    );
+
+    let mut disabled_compress = store_stage(PackFormat::Zip);
+    if let RecipeStage::Compress { enabled, .. } = &mut disabled_compress {
+        *enabled = false;
+    }
+    let keep_jpg_chained = recipe_stages(
+        "split-keep-jpg-chained",
+        vec![
+            store_stage(PackFormat::Zip),
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawPartCount { count: 2 },
+            },
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::KeepStem,
+                suffix: Some("jpg".into()),
+            },
+            disabled_compress,
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::KeepStem,
+                suffix: None,
+            },
+        ],
+    );
+    let dest_chained = tmp.join("out_chained");
+    fs::create_dir_all(&dest_chained).unwrap();
+    let preview_chained = preview_plan(
+        &keep_jpg_chained,
+        &ctx,
+        std::slice::from_ref(&src_file),
+        &dest_chained,
+        "clip",
+    );
+    assert_eq!(
+        preview_file_names(&preview_chained),
+        vec!["clip.zip.001.jpg", "clip.zip.002.jpg"]
+    );
+    let out_chained = run_execute(
+        &tmp,
+        &keep_jpg_chained,
+        std::slice::from_ref(&src_file),
+        &dest_chained,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .expect(
+        "chained split + Rename(KeepStem, Some(\"jpg\")) + Rename(KeepStem, None) must succeed",
+    );
+    assert_eq!(
+        created_file_names(&out_chained.created),
+        vec!["clip.zip.001.jpg", "clip.zip.002.jpg"]
+    );
+}
+
+#[test]
+fn split_rename_custom_and_sequential_standard_volume_names() {
+    use crate::pack_verify::{preview_plan, StartMode, ValidateCtx};
+    use crate::recipes::*;
+
+    let tmp = TempDir::new("split_rename_custom_seq_std");
+    let payload = incompressible_bytes(180 * 1024, 0x0772_0007);
+    let src_file = tmp.join("payload.bin");
+    fs::write(&src_file, &payload).unwrap();
+
+    let settings = EngineSettings::default();
+    let ctx = ValidateCtx::bare(&settings);
+
+    let custom_recipe = recipe_stages(
+        "split-custom-holiday",
+        vec![
+            store_stage(PackFormat::Zip),
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawPartCount { count: 2 },
+            },
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::Custom {
+                    name: "holiday".into(),
+                },
+                suffix: None,
+            },
+        ],
+    );
+    let dest_custom = tmp.join("out_custom");
+    fs::create_dir_all(&dest_custom).unwrap();
+    let preview_custom = preview_plan(
+        &custom_recipe,
+        &ctx,
+        std::slice::from_ref(&src_file),
+        &dest_custom,
+        "clip",
+    );
+    assert_eq!(
+        preview_file_names(&preview_custom),
+        vec!["holiday.zip.001", "holiday.zip.002"]
+    );
+    let out_custom = run_execute(
+        &tmp,
+        &custom_recipe,
+        std::slice::from_ref(&src_file),
+        &dest_custom,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .expect("split + Rename(Custom, None) must succeed");
+    assert_eq!(
+        created_file_names(&out_custom.created),
+        vec!["holiday.zip.001", "holiday.zip.002"]
+    );
+
+    let custom_chained = recipe_stages(
+        "split-custom-holiday-chained",
+        vec![
+            store_stage(PackFormat::Zip),
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawPartCount { count: 2 },
+            },
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::Custom {
+                    name: "holiday".into(),
+                },
+                suffix: None,
+            },
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::KeepStem,
+                suffix: None,
+            },
+        ],
+    );
+    let dest_chained = tmp.join("out_chained");
+    fs::create_dir_all(&dest_chained).unwrap();
+    let preview_chained = preview_plan(
+        &custom_chained,
+        &ctx,
+        std::slice::from_ref(&src_file),
+        &dest_chained,
+        "clip",
+    );
+    assert_eq!(
+        preview_file_names(&preview_chained),
+        vec!["holiday.zip.001", "holiday.zip.002"]
+    );
+    let out_chained = run_execute(
+        &tmp,
+        &custom_chained,
+        std::slice::from_ref(&src_file),
+        &dest_chained,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .expect("split + Rename(Custom, None) + Rename(KeepStem, None) must succeed");
+    assert_eq!(
+        created_file_names(&out_chained.created),
+        vec!["holiday.zip.001", "holiday.zip.002"]
+    );
+
+    let seq_recipe = recipe_stages(
+        "split-sequential-piece",
+        vec![
+            store_stage(PackFormat::Zip),
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawPartCount { count: 2 },
+            },
+            RecipeStage::Rename {
+                enabled: true,
+                pattern: RenamePattern::Sequential {
+                    prefix: "piece".into(),
+                    pad: 2,
+                },
+                suffix: None,
+            },
+        ],
+    );
+    let dest_seq = tmp.join("out_seq");
+    fs::create_dir_all(&dest_seq).unwrap();
+    let preview_seq = preview_plan(
+        &seq_recipe,
+        &ctx,
+        std::slice::from_ref(&src_file),
+        &dest_seq,
+        "clip",
+    );
+    assert_eq!(
+        preview_file_names(&preview_seq),
+        vec!["piece01.zip", "piece02.zip"]
+    );
+    let out_seq = run_execute(
+        &tmp,
+        &seq_recipe,
+        std::slice::from_ref(&src_file),
+        &dest_seq,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .expect("split + Rename(Sequential, None) must succeed");
+    assert_eq!(
+        created_file_names(&out_seq.created),
+        vec!["piece01.zip", "piece02.zip"]
+    );
+}
+
+#[test]
+fn split_carrier_prepend_standard_volume_names() {
+    use crate::pack_verify::{preview_plan, StartMode, ValidateCtx};
+    use crate::recipes::*;
+
+    let tmp = TempDir::new("split_carrier_prepend_std");
+    let payload = incompressible_bytes(180 * 1024, 0x1883_0008);
+    let src_file = tmp.join("payload.bin");
+    fs::write(&src_file, &payload).unwrap();
+
+    let carrier_path = tmp.join("cover.png");
+    fs::write(&carrier_path, png_carrier(1024)).unwrap();
+
+    let recipe = recipe_stages(
+        "split-carrier-prepend",
+        vec![
+            store_stage(PackFormat::Zip),
+            RecipeStage::Split {
+                enabled: true,
+                mode: SplitMode::RawPartCount { count: 2 },
+            },
+            RecipeStage::CarrierPrepend {
+                enabled: true,
+                carrier_path: carrier_path.to_string_lossy().into_owned(),
+            },
+        ],
+    );
+
+    let settings = EngineSettings::default();
+    let ctx = ValidateCtx::bare(&settings);
+    let dest = tmp.join("out");
+    fs::create_dir_all(&dest).unwrap();
+
+    let preview = preview_plan(
+        &recipe,
+        &ctx,
+        std::slice::from_ref(&src_file),
+        &dest,
+        "clip",
+    );
+    assert_eq!(
+        preview_file_names(&preview),
+        vec!["clip.bin.001", "clip.bin.002"]
+    );
+
+    let outcome = run_execute(
+        &tmp,
+        &recipe,
+        std::slice::from_ref(&src_file),
+        &dest,
+        "clip",
+        None,
+        StartMode::FullPipeline,
+        None,
+        None,
+    )
+    .expect("split + CarrierPrepend pack must succeed");
+    assert_eq!(
+        created_file_names(&outcome.created),
+        vec!["clip.bin.001", "clip.bin.002"]
+    );
 }

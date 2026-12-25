@@ -561,6 +561,15 @@ pub fn output_name_ok(name: &str) -> bool {
     !is_windows_device_name(name)
 }
 
+pub fn raw_split_part_name(stem: &str, payload_ext: &str, index: usize) -> String {
+    let part = index + 1;
+    if payload_ext.is_empty() {
+        format!("{stem}.{part:03}")
+    } else {
+        format!("{stem}.{payload_ext}.{part:03}")
+    }
+}
+
 pub fn validate_recipe_shape(recipe: &Recipe) -> Result<(), String> {
     if recipe.schema_version != RECIPE_SCHEMA {
         return Err("unsupported schema".to_string());

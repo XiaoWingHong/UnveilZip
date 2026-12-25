@@ -12,8 +12,8 @@ use crate::pack_verify::{
     has_error, validate_recipe, verify_layer, LayerExpect, StartMode, ValidateCtx,
 };
 use crate::recipes::{
-    output_name_ok, require_recipe_id, valid_slug, CompressionLevel, ConflictPolicy, PackFormat,
-    PasswordPolicy, Recipe, RecipeStage, RenamePattern, SplitMode,
+    output_name_ok, raw_split_part_name, require_recipe_id, valid_slug, CompressionLevel,
+    ConflictPolicy, PackFormat, PasswordPolicy, Recipe, RecipeStage, RenamePattern, SplitMode,
 };
 use crate::sevenz::{pack_7z_builtin, sanitize_member_relpath, BUILTIN_7Z_SUPPORTS_MHE};
 use crate::vault::{generate_safe_password, PasswordVault, VaultResolveError};
@@ -200,6 +200,13 @@ struct FusePlan {
     comment: Option<Vec<u8>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SplitNaming {
+    None,
+    Raw(&'static str),
+    RarVolumes,
+}
+
 fn run_layers(
     req: &PackRequest<'_>,
     stage_dir: &Path,
@@ -237,6 +244,7 @@ fn run_layers(
     } else {
         password.map(|s| s.to_string())
     };
+    let mut split_naming = SplitNaming::None;
     while i < stages.len() {
         if req.cancel.load(Ordering::Relaxed) {
             return Err(PackError::Cancelled);
@@ -335,6 +343,20 @@ fn run_layers(
                         &req.cancel,
                     )?;
                 }
+                if *format == PackFormat::Rar
+                    && produced.len() > 1
+                    && produced
+                        .iter()
+                        .all(|p| rar_volume_number_from_name(p).is_some())
+                {
+                    split_naming = SplitNaming::RarVolumes;
+                } else if *format != PackFormat::Rar && produced.len() > 1 {
+                    let split_ext = sniff_ext(&produced[0]);
+                    produced = name_raw_split_parts(&produced, req.base_stem, split_ext)?;
+                    split_naming = SplitNaming::Raw(split_ext);
+                } else {
+                    split_naming = SplitNaming::None;
+                }
                 verify_produced(req, &layer_dir, &produced, layer_pw, encrypt_headers)?;
                 current = produced;
                 renamed = false;
@@ -368,6 +390,13 @@ fn run_layers(
                 }
                 let layer_dir = make_layer(stage_dir, layer)?;
                 current = stream_layer(&layer_dir, sole_file(&current)?, &plan, &req.cancel)?;
+                if current.len() > 1 {
+                    let split_ext = sniff_ext(&current[0]);
+                    current = name_raw_split_parts(&current, req.base_stem, split_ext)?;
+                    split_naming = SplitNaming::Raw(split_ext);
+                } else {
+                    split_naming = SplitNaming::None;
+                }
                 verify_produced(
                     req,
                     &layer_dir,
@@ -399,6 +428,7 @@ fn run_layers(
                         req.base_stem,
                         first,
                         produced_ext,
+                        split_naming,
                     )?;
                     if !numbered
                         || planned
@@ -413,6 +443,23 @@ fn run_layers(
                     }
                     first += 1;
                 }
+                split_naming = match split_naming {
+                    SplitNaming::RarVolumes
+                        if suffix.is_none() && matches!(pattern, RenamePattern::KeepStem) =>
+                    {
+                        SplitNaming::RarVolumes
+                    }
+                    SplitNaming::Raw(ext)
+                        if suffix.is_none()
+                            && matches!(
+                                pattern,
+                                RenamePattern::KeepStem | RenamePattern::Custom { .. }
+                            ) =>
+                    {
+                        SplitNaming::Raw(ext)
+                    }
+                    _ => SplitNaming::None,
+                };
                 renamed = true;
                 i += 1;
             }
@@ -425,9 +472,8 @@ fn run_layers(
     if req.cancel.load(Ordering::Relaxed) {
         return Err(PackError::Cancelled);
     }
-    // One naming step. A Rename stage already chose the names that will be promoted.
-    let archives = if renamed {
-        current
+    let archives = if renamed || split_naming != SplitNaming::None {
+        stage_working_set(stage_dir, &current)?
     } else {
         let staged = stage_working_set(stage_dir, &current)?;
         name_outputs(&staged, req.base_stem)?
@@ -824,6 +870,45 @@ fn write_7z(
     Ok(finished.parts)
 }
 
+fn name_raw_split_parts(
+    files: &[PathBuf],
+    base_stem: &str,
+    payload_ext: &str,
+) -> Result<Vec<PathBuf>, PackError> {
+    let stem = clean_output_stem(base_stem);
+    let mut seen = HashSet::new();
+    let mut planned = Vec::with_capacity(files.len());
+    for (i, src) in files.iter().enumerate() {
+        let name = raw_split_part_name(&stem, payload_ext, i);
+        if !output_name_ok(&name) || !seen.insert(name.to_lowercase()) {
+            return Err(PackError::Message(format!("refusing output name {name}")));
+        }
+        planned.push((src.clone(), name));
+    }
+    rename_two_phase(&planned)
+}
+
+fn raw_split_base_stem(src: &Path, split_ext: &str, fallback_base_stem: &str) -> String {
+    let file_name = src.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let without_num = match file_name.rsplit_once('.') {
+        Some((head, tail)) if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => file_name,
+    };
+    let without_ext = if !split_ext.is_empty() {
+        match without_num.rsplit_once('.') {
+            Some((head, tail)) if tail.eq_ignore_ascii_case(split_ext) => head,
+            _ => without_num,
+        }
+    } else {
+        without_num
+    };
+    if without_ext.is_empty() {
+        clean_output_stem(fallback_base_stem)
+    } else {
+        without_ext.to_string()
+    }
+}
+
 fn plan_rename(
     files: &[PathBuf],
     pattern: &RenamePattern,
@@ -831,30 +916,78 @@ fn plan_rename(
     base_stem: &str,
     first: usize,
     fallback_ext: &str,
+    split_naming: SplitNaming,
 ) -> Result<Vec<(PathBuf, String)>, PackError> {
     let mut planned = Vec::new();
     let mut seen_names = HashSet::new();
     for (i, src) in files.iter().enumerate() {
-        // RAR volumes stay `clip.part1.rar`. clean_output_stem would strip `.part1`
-        // and collapse every volume onto `clip.rar`.
-        let name = if matches!(pattern, RenamePattern::KeepStem)
-            && rar_volume_number_from_name(src).is_some()
+        let raw_split_ext = match split_naming {
+            SplitNaming::Raw(ext) if files.len() > 1 => Some(ext),
+            _ => None,
+        };
+        let name = if split_naming == SplitNaming::RarVolumes
+            && files.len() > 1
+            && matches!(pattern, RenamePattern::KeepStem)
+            && suffix.is_none()
         {
             src.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| format!("part{}.rar", i + 1))
+        } else if let Some(split_ext) = raw_split_ext.filter(|_| {
+            matches!(
+                pattern,
+                RenamePattern::KeepStem | RenamePattern::Custom { .. }
+            )
+        }) {
+            match pattern {
+                RenamePattern::KeepStem => match suffix {
+                    None => src
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| {
+                            raw_split_part_name(&clean_output_stem(base_stem), split_ext, i)
+                        }),
+                    Some("") => format!(
+                        "{}_{:03}",
+                        raw_split_base_stem(src, split_ext, base_stem),
+                        i + 1
+                    ),
+                    Some(ext) => {
+                        let full = src
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| {
+                                raw_split_part_name(&clean_output_stem(base_stem), split_ext, i)
+                            });
+                        format!("{full}.{ext}")
+                    }
+                },
+                RenamePattern::Custom { name } => {
+                    let cleaned = clean_output_stem(name);
+                    let base = if cleaned.is_empty() {
+                        "archive".to_string()
+                    } else {
+                        cleaned
+                    };
+                    match suffix {
+                        None => raw_split_part_name(&base, split_ext, i),
+                        Some("") => format!("{base}_{:02}", i + first),
+                        Some(ext) => format!("{base}_{:02}.{ext}", i + first),
+                    }
+                }
+                _ => unreachable!(),
+            }
         } else {
             let stem = match pattern {
                 RenamePattern::KeepStem => {
                     if files.len() == 1 {
                         clean_output_stem(base_stem)
                     } else {
-                        let own = src.file_stem().and_then(|s| s.to_str()).unwrap_or("part");
-                        let cleaned = clean_output_stem(own);
-                        if cleaned.is_empty() {
-                            format!("part_{i:04}")
+                        let own = src.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                        if own.is_empty() {
+                            format!("part_{:03}", i + 1)
                         } else {
-                            cleaned
+                            own.to_string()
                         }
                     }
                 }
@@ -887,10 +1020,12 @@ fn plan_rename(
             };
             match suffix {
                 None => {
-                    let ext = src
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .filter(|ext| !ext.is_empty())
+                    let ext = raw_split_ext
+                        .or_else(|| {
+                            src.extension()
+                                .and_then(|e| e.to_str())
+                                .filter(|ext| !ext.is_empty())
+                        })
                         .unwrap_or(fallback_ext);
                     format!("{stem}.{ext}")
                 }
@@ -932,27 +1067,14 @@ fn name_outputs(files: &[PathBuf], base_stem: &str) -> Result<Vec<PathBuf>, Pack
     if files.is_empty() {
         return Err(PackError::Message("no output".into()));
     }
-    // `clip.part1.rar` groups as one RAR. `clip.part_0000.rar` does not.
-    if files.len() > 1
-        && files
-            .iter()
-            .all(|path| rar_volume_number_from_name(path).is_some())
-    {
-        return Ok(files.to_vec());
-    }
     let stem = clean_output_stem(base_stem);
     let mut names = Vec::new();
     if files.len() == 1 {
         names.push(format!("{stem}.{}", sniff_ext(&files[0])));
     } else {
-        for (i, src) in files.iter().enumerate() {
-            let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("");
-            let name = if ext.is_empty() {
-                format!("{stem}.part_{i:04}")
-            } else {
-                format!("{stem}.part_{i:04}.{ext}")
-            };
-            names.push(name);
+        let ext = sniff_ext(&files[0]);
+        for i in 0..files.len() {
+            names.push(raw_split_part_name(&stem, ext, i));
         }
     }
     let mut seen = HashSet::new();
@@ -995,7 +1117,47 @@ fn retarget_stem(file_name: &str, old_stem: Option<&str>, new_stem: &str) -> Str
     }
 }
 
+fn is_raw_volume_digits(s: &str) -> bool {
+    s.len() >= 3 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_raw_payload_ext(s: &str) -> bool {
+    s.eq_ignore_ascii_case("zip")
+        || s.eq_ignore_ascii_case("7z")
+        || s.eq_ignore_ascii_case("bin")
+        || s.eq_ignore_ascii_case("rar")
+}
+
+fn split_raw_volume_tail(file_name: &str) -> Option<(&str, &str)> {
+    let (before_last, last) = file_name.rsplit_once('.')?;
+    if before_last.is_empty() || last.is_empty() {
+        return None;
+    }
+    let before_num = if is_raw_volume_digits(last) {
+        before_last
+    } else if !last.bytes().all(|b| b.is_ascii_digit()) {
+        let (head, num) = before_last.rsplit_once('.')?;
+        if head.is_empty() || !is_raw_volume_digits(num) {
+            return None;
+        }
+        head
+    } else {
+        return None;
+    };
+    let stem = match before_num.rsplit_once('.') {
+        Some((head, ext)) if !head.is_empty() && is_raw_payload_ext(ext) => head,
+        _ => before_num,
+    };
+    if stem.is_empty() {
+        return None;
+    }
+    Some((stem, &file_name[stem.len()..]))
+}
+
 fn suffix_own_stem(file_name: &str, n: u32) -> String {
+    if let Some((stem, tail)) = split_raw_volume_tail(file_name) {
+        return format!("{stem} ({n}){tail}");
+    }
     let (stem, ext) = match file_name.rfind('.') {
         Some(dot) if dot > 0 => (&file_name[..dot], &file_name[dot..]),
         _ => (file_name, ""),
@@ -1567,129 +1729,6 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     dig.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn raw_zip_comment_keeps_byte_len() {
-        let dir = std::env::temp_dir().join(format!("uz-cmt-{}", crate::models::new_id("c")));
-        std::fs::create_dir_all(&dir).unwrap();
-        let src = dir.join("a.txt");
-        std::fs::write(&src, b"hi").unwrap();
-        let comment = vec![0xFF, 0xFE, 0x80, 0x81];
-        let parts = write_zip(
-            &dir.join("layer"),
-            &[src],
-            CompressionLevel::Store,
-            None,
-            true,
-            false,
-            None,
-            None,
-            Some(comment.clone()),
-            &Arc::new(AtomicBool::new(false)),
-        )
-        .unwrap();
-        let bytes = std::fs::read(&parts[0]).unwrap();
-        assert!(
-            bytes.ends_with(&comment),
-            "comment was expanded away from {} bytes",
-            comment.len()
-        );
-        let n = bytes.len();
-        let len = u16::from_le_bytes([bytes[n - comment.len() - 2], bytes[n - comment.len() - 1]]);
-        assert_eq!(len as usize, comment.len());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn promote_refuses_to_unlink_outside_stage() {
-        use crate::recipes::builtin_presets;
-        let dir = std::env::temp_dir().join(format!("uz-prom-{}", crate::models::new_id("p")));
-        std::fs::create_dir_all(&dir).unwrap();
-        let stage = dir.join("stage");
-        std::fs::create_dir(&stage).unwrap();
-        let dest = dir.join("dest");
-        std::fs::create_dir(&dest).unwrap();
-        let data = dir.join("data");
-        std::fs::create_dir(&data).unwrap();
-        let src = dir.join("note.zip");
-        std::fs::write(&src, b"PK-keep").unwrap();
-        let recipe = builtin_presets().remove(0);
-        let settings = crate::models::EngineSettings::default();
-        let req = PackRequest {
-            recipe_id: Some(recipe.id.as_str()),
-            recipe: &recipe,
-            sources: std::slice::from_ref(&src),
-            dest_dir: &dest,
-            base_stem: "clip",
-            password: None,
-            layer_passwords: Vec::new(),
-            settings: &settings,
-            data_dir: &data,
-            vault: None,
-            start_mode: StartMode::FullPipeline,
-            payload_format: None,
-            cancel: Arc::new(AtomicBool::new(false)),
-        };
-        let err = promote_pack_layer(&req, &stage, std::slice::from_ref(&src), &[], None);
-        assert!(err.is_err(), "outside path was unlinked: {err:?}");
-        assert_eq!(std::fs::read(&src).unwrap(), b"PK-keep");
-        let inside = stage.join("clip.zip");
-        std::fs::write(&inside, b"PK-move").unwrap();
-        let moved =
-            promote_pack_layer(&req, &stage, std::slice::from_ref(&inside), &[], None).unwrap();
-        assert!(!inside.exists(), "a path inside the stage was not moved");
-        assert_eq!(moved.created.len(), 1);
-        assert_eq!(std::fs::read(&moved.created[0]).unwrap(), b"PK-move");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn autosuffix_retargets_fixed_parity_basename() {
-        let dir = std::env::temp_dir().join(format!("uz-par-{}", crate::models::new_id("p")));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("clip.zip"), b"zip").unwrap();
-        std::fs::write(dir.join("unveil-parity.par2"), b"par").unwrap();
-        std::fs::write(dir.join("unveil-parity.vol000+01.par2"), b"vol").unwrap();
-        assert_eq!(
-            retarget_stem("unveil-parity.par2", None, "clip"),
-            "clip.par2"
-        );
-        assert_eq!(
-            retarget_stem("unveil-parity.vol000+01.par2", None, "clip (2)"),
-            "clip (2).vol000+01.par2"
-        );
-        assert_eq!(
-            retarget_stem("clip.par2", Some("clip"), "clip (2)"),
-            "clip (2).par2"
-        );
-        assert_eq!(
-            retarget_stem("notes.par2", Some("clip"), "clip (2)"),
-            "notes.par2"
-        );
-        let names = [
-            "clip.zip".to_string(),
-            "unveil-parity.par2".to_string(),
-            "unveil-parity.vol000+01.par2".to_string(),
-        ];
-        let planned = output_names(
-            &dir,
-            "clip",
-            &names[..1],
-            &names[1..],
-            ConflictPolicy::AutoSuffix,
-        )
-        .unwrap();
-        assert_eq!(
-            planned,
-            ["clip (2).zip", "clip (2).par2", "clip (2).vol000+01.par2"]
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
 /// In-place edits are only for one ordinary zip. Disguised, split, nested,
 /// 7z, and RAR archives stay read-only here.
 pub fn zip_inplace_editable(job: &ArchiveJob) -> bool {
@@ -1908,4 +1947,127 @@ fn zip_entry_names<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Result<Vec<St
         names.push(name);
     }
     Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_zip_comment_keeps_byte_len() {
+        let dir = std::env::temp_dir().join(format!("uz-cmt-{}", crate::models::new_id("c")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("a.txt");
+        std::fs::write(&src, b"hi").unwrap();
+        let comment = vec![0xFF, 0xFE, 0x80, 0x81];
+        let parts = write_zip(
+            &dir.join("layer"),
+            &[src],
+            CompressionLevel::Store,
+            None,
+            true,
+            false,
+            None,
+            None,
+            Some(comment.clone()),
+            &Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let bytes = std::fs::read(&parts[0]).unwrap();
+        assert!(
+            bytes.ends_with(&comment),
+            "comment was expanded away from {} bytes",
+            comment.len()
+        );
+        let n = bytes.len();
+        let len = u16::from_le_bytes([bytes[n - comment.len() - 2], bytes[n - comment.len() - 1]]);
+        assert_eq!(len as usize, comment.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn promote_refuses_to_unlink_outside_stage() {
+        use crate::recipes::builtin_presets;
+        let dir = std::env::temp_dir().join(format!("uz-prom-{}", crate::models::new_id("p")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stage = dir.join("stage");
+        std::fs::create_dir(&stage).unwrap();
+        let dest = dir.join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        let data = dir.join("data");
+        std::fs::create_dir(&data).unwrap();
+        let src = dir.join("note.zip");
+        std::fs::write(&src, b"PK-keep").unwrap();
+        let recipe = builtin_presets().remove(0);
+        let settings = crate::models::EngineSettings::default();
+        let req = PackRequest {
+            recipe_id: Some(recipe.id.as_str()),
+            recipe: &recipe,
+            sources: std::slice::from_ref(&src),
+            dest_dir: &dest,
+            base_stem: "clip",
+            password: None,
+            layer_passwords: Vec::new(),
+            settings: &settings,
+            data_dir: &data,
+            vault: None,
+            start_mode: StartMode::FullPipeline,
+            payload_format: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let err = promote_pack_layer(&req, &stage, std::slice::from_ref(&src), &[], None);
+        assert!(err.is_err(), "outside path was unlinked: {err:?}");
+        assert_eq!(std::fs::read(&src).unwrap(), b"PK-keep");
+        let inside = stage.join("clip.zip");
+        std::fs::write(&inside, b"PK-move").unwrap();
+        let moved =
+            promote_pack_layer(&req, &stage, std::slice::from_ref(&inside), &[], None).unwrap();
+        assert!(!inside.exists(), "a path inside the stage was not moved");
+        assert_eq!(moved.created.len(), 1);
+        assert_eq!(std::fs::read(&moved.created[0]).unwrap(), b"PK-move");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autosuffix_retargets_fixed_parity_basename() {
+        let dir = std::env::temp_dir().join(format!("uz-par-{}", crate::models::new_id("p")));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("clip.zip"), b"zip").unwrap();
+        std::fs::write(dir.join("unveil-parity.par2"), b"par").unwrap();
+        std::fs::write(dir.join("unveil-parity.vol000+01.par2"), b"vol").unwrap();
+        assert_eq!(
+            retarget_stem("unveil-parity.par2", None, "clip"),
+            "clip.par2"
+        );
+        assert_eq!(
+            retarget_stem("unveil-parity.vol000+01.par2", None, "clip (2)"),
+            "clip (2).vol000+01.par2"
+        );
+        assert_eq!(
+            retarget_stem("clip.par2", Some("clip"), "clip (2)"),
+            "clip (2).par2"
+        );
+        assert_eq!(
+            retarget_stem("notes.par2", Some("clip"), "clip (2)"),
+            "notes.par2"
+        );
+        let names = [
+            "clip.zip".to_string(),
+            "unveil-parity.par2".to_string(),
+            "unveil-parity.vol000+01.par2".to_string(),
+        ];
+        let planned = output_names(
+            &dir,
+            "clip",
+            &names[..1],
+            &names[1..],
+            ConflictPolicy::AutoSuffix,
+        )
+        .unwrap();
+        assert_eq!(
+            planned,
+            ["clip (2).zip", "clip (2).par2", "clip (2).vol000+01.par2"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
