@@ -1729,129 +1729,6 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     dig.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn raw_zip_comment_keeps_byte_len() {
-        let dir = std::env::temp_dir().join(format!("uz-cmt-{}", crate::models::new_id("c")));
-        std::fs::create_dir_all(&dir).unwrap();
-        let src = dir.join("a.txt");
-        std::fs::write(&src, b"hi").unwrap();
-        let comment = vec![0xFF, 0xFE, 0x80, 0x81];
-        let parts = write_zip(
-            &dir.join("layer"),
-            &[src],
-            CompressionLevel::Store,
-            None,
-            true,
-            false,
-            None,
-            None,
-            Some(comment.clone()),
-            &Arc::new(AtomicBool::new(false)),
-        )
-        .unwrap();
-        let bytes = std::fs::read(&parts[0]).unwrap();
-        assert!(
-            bytes.ends_with(&comment),
-            "comment was expanded away from {} bytes",
-            comment.len()
-        );
-        let n = bytes.len();
-        let len = u16::from_le_bytes([bytes[n - comment.len() - 2], bytes[n - comment.len() - 1]]);
-        assert_eq!(len as usize, comment.len());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn promote_refuses_to_unlink_outside_stage() {
-        use crate::recipes::builtin_presets;
-        let dir = std::env::temp_dir().join(format!("uz-prom-{}", crate::models::new_id("p")));
-        std::fs::create_dir_all(&dir).unwrap();
-        let stage = dir.join("stage");
-        std::fs::create_dir(&stage).unwrap();
-        let dest = dir.join("dest");
-        std::fs::create_dir(&dest).unwrap();
-        let data = dir.join("data");
-        std::fs::create_dir(&data).unwrap();
-        let src = dir.join("note.zip");
-        std::fs::write(&src, b"PK-keep").unwrap();
-        let recipe = builtin_presets().remove(0);
-        let settings = crate::models::EngineSettings::default();
-        let req = PackRequest {
-            recipe_id: Some(recipe.id.as_str()),
-            recipe: &recipe,
-            sources: std::slice::from_ref(&src),
-            dest_dir: &dest,
-            base_stem: "clip",
-            password: None,
-            layer_passwords: Vec::new(),
-            settings: &settings,
-            data_dir: &data,
-            vault: None,
-            start_mode: StartMode::FullPipeline,
-            payload_format: None,
-            cancel: Arc::new(AtomicBool::new(false)),
-        };
-        let err = promote_pack_layer(&req, &stage, std::slice::from_ref(&src), &[], None);
-        assert!(err.is_err(), "outside path was unlinked: {err:?}");
-        assert_eq!(std::fs::read(&src).unwrap(), b"PK-keep");
-        let inside = stage.join("clip.zip");
-        std::fs::write(&inside, b"PK-move").unwrap();
-        let moved =
-            promote_pack_layer(&req, &stage, std::slice::from_ref(&inside), &[], None).unwrap();
-        assert!(!inside.exists(), "a path inside the stage was not moved");
-        assert_eq!(moved.created.len(), 1);
-        assert_eq!(std::fs::read(&moved.created[0]).unwrap(), b"PK-move");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn autosuffix_retargets_fixed_parity_basename() {
-        let dir = std::env::temp_dir().join(format!("uz-par-{}", crate::models::new_id("p")));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("clip.zip"), b"zip").unwrap();
-        std::fs::write(dir.join("unveil-parity.par2"), b"par").unwrap();
-        std::fs::write(dir.join("unveil-parity.vol000+01.par2"), b"vol").unwrap();
-        assert_eq!(
-            retarget_stem("unveil-parity.par2", None, "clip"),
-            "clip.par2"
-        );
-        assert_eq!(
-            retarget_stem("unveil-parity.vol000+01.par2", None, "clip (2)"),
-            "clip (2).vol000+01.par2"
-        );
-        assert_eq!(
-            retarget_stem("clip.par2", Some("clip"), "clip (2)"),
-            "clip (2).par2"
-        );
-        assert_eq!(
-            retarget_stem("notes.par2", Some("clip"), "clip (2)"),
-            "notes.par2"
-        );
-        let names = [
-            "clip.zip".to_string(),
-            "unveil-parity.par2".to_string(),
-            "unveil-parity.vol000+01.par2".to_string(),
-        ];
-        let planned = output_names(
-            &dir,
-            "clip",
-            &names[..1],
-            &names[1..],
-            ConflictPolicy::AutoSuffix,
-        )
-        .unwrap();
-        assert_eq!(
-            planned,
-            ["clip (2).zip", "clip (2).par2", "clip (2).vol000+01.par2"]
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
 /// In-place edits are only for one ordinary zip. Disguised, split, nested,
 /// 7z, and RAR archives stay read-only here.
 pub fn zip_inplace_editable(job: &ArchiveJob) -> bool {
@@ -2070,4 +1947,127 @@ fn zip_entry_names<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Result<Vec<St
         names.push(name);
     }
     Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_zip_comment_keeps_byte_len() {
+        let dir = std::env::temp_dir().join(format!("uz-cmt-{}", crate::models::new_id("c")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("a.txt");
+        std::fs::write(&src, b"hi").unwrap();
+        let comment = vec![0xFF, 0xFE, 0x80, 0x81];
+        let parts = write_zip(
+            &dir.join("layer"),
+            &[src],
+            CompressionLevel::Store,
+            None,
+            true,
+            false,
+            None,
+            None,
+            Some(comment.clone()),
+            &Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let bytes = std::fs::read(&parts[0]).unwrap();
+        assert!(
+            bytes.ends_with(&comment),
+            "comment was expanded away from {} bytes",
+            comment.len()
+        );
+        let n = bytes.len();
+        let len = u16::from_le_bytes([bytes[n - comment.len() - 2], bytes[n - comment.len() - 1]]);
+        assert_eq!(len as usize, comment.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn promote_refuses_to_unlink_outside_stage() {
+        use crate::recipes::builtin_presets;
+        let dir = std::env::temp_dir().join(format!("uz-prom-{}", crate::models::new_id("p")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stage = dir.join("stage");
+        std::fs::create_dir(&stage).unwrap();
+        let dest = dir.join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        let data = dir.join("data");
+        std::fs::create_dir(&data).unwrap();
+        let src = dir.join("note.zip");
+        std::fs::write(&src, b"PK-keep").unwrap();
+        let recipe = builtin_presets().remove(0);
+        let settings = crate::models::EngineSettings::default();
+        let req = PackRequest {
+            recipe_id: Some(recipe.id.as_str()),
+            recipe: &recipe,
+            sources: std::slice::from_ref(&src),
+            dest_dir: &dest,
+            base_stem: "clip",
+            password: None,
+            layer_passwords: Vec::new(),
+            settings: &settings,
+            data_dir: &data,
+            vault: None,
+            start_mode: StartMode::FullPipeline,
+            payload_format: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let err = promote_pack_layer(&req, &stage, std::slice::from_ref(&src), &[], None);
+        assert!(err.is_err(), "outside path was unlinked: {err:?}");
+        assert_eq!(std::fs::read(&src).unwrap(), b"PK-keep");
+        let inside = stage.join("clip.zip");
+        std::fs::write(&inside, b"PK-move").unwrap();
+        let moved =
+            promote_pack_layer(&req, &stage, std::slice::from_ref(&inside), &[], None).unwrap();
+        assert!(!inside.exists(), "a path inside the stage was not moved");
+        assert_eq!(moved.created.len(), 1);
+        assert_eq!(std::fs::read(&moved.created[0]).unwrap(), b"PK-move");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autosuffix_retargets_fixed_parity_basename() {
+        let dir = std::env::temp_dir().join(format!("uz-par-{}", crate::models::new_id("p")));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("clip.zip"), b"zip").unwrap();
+        std::fs::write(dir.join("unveil-parity.par2"), b"par").unwrap();
+        std::fs::write(dir.join("unveil-parity.vol000+01.par2"), b"vol").unwrap();
+        assert_eq!(
+            retarget_stem("unveil-parity.par2", None, "clip"),
+            "clip.par2"
+        );
+        assert_eq!(
+            retarget_stem("unveil-parity.vol000+01.par2", None, "clip (2)"),
+            "clip (2).vol000+01.par2"
+        );
+        assert_eq!(
+            retarget_stem("clip.par2", Some("clip"), "clip (2)"),
+            "clip (2).par2"
+        );
+        assert_eq!(
+            retarget_stem("notes.par2", Some("clip"), "clip (2)"),
+            "notes.par2"
+        );
+        let names = [
+            "clip.zip".to_string(),
+            "unveil-parity.par2".to_string(),
+            "unveil-parity.vol000+01.par2".to_string(),
+        ];
+        let planned = output_names(
+            &dir,
+            "clip",
+            &names[..1],
+            &names[1..],
+            ConflictPolicy::AutoSuffix,
+        )
+        .unwrap();
+        assert_eq!(
+            planned,
+            ["clip (2).zip", "clip (2).par2", "clip (2).vol000+01.par2"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
