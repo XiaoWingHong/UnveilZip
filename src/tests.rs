@@ -6890,12 +6890,10 @@ fn par2_suffix_split_does_not_promote_needs_order() {
     )
     .unwrap_or_else(|err| panic!("sequential .par2 split was rejected: {err:?}"));
     assert!(out.created.len() >= 3, "{:?}", out.created);
-    assert!(out.created.iter().all(|path| {
+    assert!(out.created.iter().enumerate().all(|(idx, path)| {
         path.extension().and_then(|ext| ext.to_str()) == Some("par2")
-            && path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.contains("part_"))
+            && path.file_name().and_then(|name| name.to_str())
+                == Some(format!("clip.zip.{:03}.par2", idx + 1).as_str())
     }));
     let jobs = ready_jobs(&dest);
     assert_eq!(jobs.len(), 1, "{jobs:?}");
@@ -11434,7 +11432,7 @@ fn rename_after_split_promotes_holiday_part_names() {
     names.sort();
     assert_eq!(
         names,
-        vec!["holiday_01.zip".to_string(), "holiday_02.zip".to_string()]
+        vec!["holiday.zip.001".to_string(), "holiday.zip.002".to_string()]
     );
     assert!(names.iter().all(|name| !name.contains("part_")));
 }
@@ -12471,7 +12469,7 @@ fn custom_rename_autosuffix_keeps_trailing_part_index_groupable() {
     fs::create_dir(&dest).unwrap();
 
     for idx in 1..=3 {
-        fs::write(dest.join(format!("holiday_{idx:02}.zip")), b"existing").unwrap();
+        fs::write(dest.join(format!("holiday.zip.{idx:03}")), b"existing").unwrap();
     }
     let mut recipe = recipe_stages(
         "holiday-parts-suffix",
@@ -12511,9 +12509,9 @@ fn custom_rename_autosuffix_keeps_trailing_part_index_groupable() {
     assert_eq!(
         names,
         vec![
-            "holiday (2)_01.zip",
-            "holiday (2)_02.zip",
-            "holiday (2)_03.zip",
+            "holiday (2).zip.001",
+            "holiday (2).zip.002",
+            "holiday (2).zip.003",
         ]
     );
     let parsed: Vec<(String, u64, String)> = names
@@ -12523,9 +12521,9 @@ fn custom_rename_autosuffix_keeps_trailing_part_index_groupable() {
                 .expect("promoted part must parse with split_trailing_number")
         })
         .collect();
-    assert_eq!(parsed[0], ("holiday (2)_".into(), 1, ".zip".into()));
-    assert_eq!(parsed[1], ("holiday (2)_".into(), 2, ".zip".into()));
-    assert_eq!(parsed[2], ("holiday (2)_".into(), 3, ".zip".into()));
+    assert_eq!(parsed[0], ("holiday (2).zip.".into(), 1, "".into()));
+    assert_eq!(parsed[1], ("holiday (2).zip.".into(), 2, "".into()));
+    assert_eq!(parsed[2], ("holiday (2).zip.".into(), 3, "".into()));
 }
 
 #[test]
@@ -12808,7 +12806,7 @@ fn preview_plan_matches_promotion_names_counts_and_remask() {
         .map(|n| n.name.as_str())
         .collect();
     assert_eq!(two_part_preview.output_count, 2);
-    assert_eq!(two_part_names, vec!["clip.part_0000", "clip.part_0001"]);
+    assert_eq!(two_part_names, vec!["clip.zip.001", "clip.zip.002"]);
 
     let jpeg_carrier = recipe_stages(
         "jpeg-carrier",
@@ -13018,7 +13016,7 @@ fn remask_7z_raw_split_keep_stem_uses_7z_extension_in_engine_and_preview() {
         "clip",
     );
     let preview_names: Vec<&str> = preview.names.iter().map(|n| n.name.as_str()).collect();
-    assert_eq!(preview_names, vec!["part_0000.7z", "part_0001.7z"]);
+    assert_eq!(preview_names, vec!["clip.7z.001", "clip.7z.002"]);
 
     let dest = tmp.join("out");
     fs::create_dir_all(&dest).unwrap();
@@ -13043,7 +13041,7 @@ fn remask_7z_raw_split_keep_stem_uses_7z_extension_in_engine_and_preview() {
         .iter()
         .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(promoted, vec!["part_0000.7z", "part_0001.7z"]);
+    assert_eq!(promoted, vec!["clip.7z.001", "clip.7z.002"]);
 }
 
 #[test]
@@ -13770,7 +13768,7 @@ fn bridge_preview_disguised_7z_reports_payload_format_and_names() {
         .iter()
         .filter_map(|item| item["name"].as_str())
         .collect();
-    assert_eq!(names, vec!["part_0000.7z", "part_0001.7z"]);
+    assert_eq!(names, vec!["clip.7z.001", "clip.7z.002"]);
 
     bridge
         .dispatch("set_pack_re_mask", vec![Value::Bool(false)])
@@ -14124,7 +14122,7 @@ fn remask_disguised_7z_clip_jpg_keep_stem_and_split_preview() {
         .iter()
         .map(|n| n.name.as_str())
         .collect();
-    assert_eq!(names_split, vec!["part_0000.7z", "part_0001.7z"]);
+    assert_eq!(names_split, vec!["clip.7z.001", "clip.7z.002"]);
 
     let out_split = tmp.join("out_split");
     fs::create_dir_all(&out_split).unwrap();
@@ -14149,7 +14147,7 @@ fn remask_disguised_7z_clip_jpg_keep_stem_and_split_preview() {
         .iter()
         .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(created_split, vec!["part_0000.7z", "part_0001.7z"]);
+    assert_eq!(created_split, vec!["clip.7z.001", "clip.7z.002"]);
 }
 
 #[test]
@@ -14693,7 +14691,6 @@ fn split_zip_raw_bytes_and_split_single_wrap_preset_standard_volume_names() {
     let settings = EngineSettings::default();
     let ctx = ValidateCtx::bare(&settings);
 
-    // RawBytes producing 3 volumes
     let small_payload = incompressible_bytes(180 * 1024, 0xB22D_0002);
     let small_src = tmp.join("small.bin");
     fs::write(&small_src, &small_payload).unwrap();
@@ -14766,7 +14763,6 @@ fn split_zip_raw_bytes_and_split_single_wrap_preset_standard_volume_names() {
         vec!["clip (2).zip.001", "clip (2).zip.002", "clip (2).zip.003"]
     );
 
-    // Built-in split-single-wrap preset (4 MiB RawBytes) with 5 MiB incompressible payload
     let preset = builtin_presets()
         .into_iter()
         .find(|r| r.id == "split-single-wrap")
@@ -14973,7 +14969,6 @@ fn split_rename_keep_stem_standard_volume_names() {
     let settings = EngineSettings::default();
     let ctx = ValidateCtx::bare(&settings);
 
-    // 1. Split + Rename(KeepStem, None) -> ["clip.zip.001", "clip.zip.002"]
     let keep_none = recipe_stages(
         "split-keep-none",
         vec![
@@ -15019,7 +15014,6 @@ fn split_rename_keep_stem_standard_volume_names() {
         vec!["clip.zip.001", "clip.zip.002"]
     );
 
-    // 2. Split + Rename(KeepStem, Some("jpg")) -> ["clip.zip.001.jpg", "clip.zip.002.jpg"]
     let keep_jpg = recipe_stages(
         "split-keep-jpg",
         vec![
@@ -15065,7 +15059,6 @@ fn split_rename_keep_stem_standard_volume_names() {
         vec!["clip.zip.001.jpg", "clip.zip.002.jpg"]
     );
 
-    // 3. Chaining a second Rename(KeepStem, None) after a disabled compress keeps ["clip.zip.001.jpg", "clip.zip.002.jpg"]
     let mut disabled_compress = store_stage(PackFormat::Zip);
     if let RecipeStage::Compress { enabled, .. } = &mut disabled_compress {
         *enabled = false;
@@ -15137,7 +15130,6 @@ fn split_rename_custom_and_sequential_standard_volume_names() {
     let settings = EngineSettings::default();
     let ctx = ValidateCtx::bare(&settings);
 
-    // 1. Split + Rename(Custom { name: "holiday" }, None) -> ["holiday.zip.001", "holiday.zip.002"]
     let custom_recipe = recipe_stages(
         "split-custom-holiday",
         vec![
@@ -15185,7 +15177,6 @@ fn split_rename_custom_and_sequential_standard_volume_names() {
         vec!["holiday.zip.001", "holiday.zip.002"]
     );
 
-    // 2. Chaining a second Rename(KeepStem, None) keeps ["holiday.zip.001", "holiday.zip.002"]
     let custom_chained = recipe_stages(
         "split-custom-holiday-chained",
         vec![
@@ -15238,7 +15229,6 @@ fn split_rename_custom_and_sequential_standard_volume_names() {
         vec!["holiday.zip.001", "holiday.zip.002"]
     );
 
-    // 3. Split + Rename(Sequential { prefix: "piece", pad: 2 }, None) -> ["piece01.zip", "piece02.zip"]
     let seq_recipe = recipe_stages(
         "split-sequential-piece",
         vec![

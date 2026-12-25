@@ -2833,6 +2833,10 @@
         const cleaned = cleanOutputStem(raw);
         return cleaned || `part_${String(index).padStart(4, "0")}`;
       };
+      const rawSplitName = (splitStem, payloadExt, index) => {
+        const num = String(index + 1).padStart(3, "0");
+        return payloadExt ? `${splitStem}.${payloadExt}.${num}` : `${splitStem}.${num}`;
+      };
       const splitFileStemExt = rawName => {
         const base = String(rawName || "").split(/[\\/]/).pop() || "";
         const lastDot = base.lastIndexOf(".");
@@ -2856,6 +2860,8 @@
         cls: "",
         ext: s.isDir ? "" : extOf(s.name || s.path || ""),
         ownStem: ownStemOf(s.name || s.path || "", si),
+        rawSplitExt: null,
+        rawSplitStem: null,
       }));
       let currentCount = current.length;
       let currentTotalBytes = hasPreviewBytes
@@ -2912,7 +2918,15 @@
             const pwPol = stage.password_policy || draft.password_policy || { type: "none" };
             const locked = Boolean(pwPol.type && pwPol.type !== "none");
             ops.push((locked ? "🔒 " : "") + ext.toUpperCase() + (stage.level === "store" ? " (Store)" : ""));
-            produced = [{ name: `${stem}.${ext}`, bytes: producedBytes, cls: idx === 0 ? "is-zip" : "is-wrap", ext, ownStem: stem }];
+            produced = [{
+              name: `${stem}.${ext}`,
+              bytes: producedBytes,
+              cls: idx === 0 ? "is-zip" : "is-wrap",
+              ext,
+              ownStem: stem,
+              rawSplitExt: null,
+              rawSplitStem: null,
+            }];
             producedCount = 1;
             node = { kind: idx === 0 ? "inner" : "outer", label: `${stem}.${ext}`, locked, bytes: producedBytes, child: node };
             drew = true;
@@ -2932,17 +2946,40 @@
             const shown = finite ? Math.min(24, realCount) : 0;
             const each = finite && realCount > 0 ? Math.round(producedBytes / realCount) : 0;
             const isRarVol = m.mode === "rar_volumes";
-            const singleExt = layerBin ? "bin" : ext;
+            const payloadExt = layerBin ? "bin" : ext;
             produced = realCount === 1
-              ? [{ name: `${stem}.${singleExt}`, bytes: each, cls: "is-split", ext: singleExt, ownStem: stem }]
-              : Array.from({ length: shown }, (_, pi) => ({
-                  name: isRarVol ? `${stem}.part${pi + 1}.rar` : `${stem}.part_${String(pi).padStart(4, "0")}`,
+              ? [{
+                  name: `${stem}.${payloadExt}`,
                   bytes: each,
                   cls: "is-split",
-                  ext: isRarVol ? "rar" : "",
-                  ownStem: isRarVol ? `${stem}.part${pi + 1}` : `part_${String(pi).padStart(4, "0")}`,
-                  isRarVol,
-                }));
+                  ext: payloadExt,
+                  ownStem: stem,
+                  rawSplitExt: null,
+                  rawSplitStem: null,
+                }]
+              : Array.from({ length: shown }, (_, pi) => (
+                  isRarVol
+                    ? {
+                        name: `${stem}.part${pi + 1}.rar`,
+                        bytes: each,
+                        cls: "is-split",
+                        ext: "rar",
+                        ownStem: `${stem}.part${pi + 1}`,
+                        isRarVol: true,
+                        rawSplitExt: null,
+                        rawSplitStem: null,
+                      }
+                    : {
+                        name: rawSplitName(stem, payloadExt, pi),
+                        bytes: each,
+                        cls: "is-split",
+                        ext: payloadExt,
+                        ownStem: stem,
+                        isRarVol: false,
+                        rawSplitExt: payloadExt,
+                        rawSplitStem: stem,
+                      }
+                ));
             producedCount = realCount;
             if (finite) ops.push(`×${realCount}`);
             node = {
@@ -2957,11 +2994,14 @@
             layerBin = true;
             const cname = stage.carrier_path.split(/[\\/]/).pop() || "cover";
             produced = produced.map((it, pi) => ({
-              name: producedCount > 1 ? `${stem}.part_${String(pi).padStart(4, "0")}` : `${stem}.bin`,
+              name: producedCount > 1 ? rawSplitName(stem, "bin", pi) : `${stem}.bin`,
               bytes: it.bytes,
               cls: "is-final",
-              ext: "",
-              ownStem: producedCount > 1 ? (it.ownStem || `part_${String(pi).padStart(4, "0")}`) : stem,
+              ext: "bin",
+              ownStem: stem,
+              isRarVol: false,
+              rawSplitExt: producedCount > 1 ? "bin" : null,
+              rawSplitStem: producedCount > 1 ? stem : null,
             }));
             ops.push(cname);
             node = { kind: "final", label: produced[0] ? produced[0].name : cname, child: node };
@@ -2969,11 +3009,14 @@
           } else if (stage.type === "strip_pk") {
             layerBin = true;
             produced = produced.map((it, pi) => ({
-              name: producedCount > 1 ? `${stem}.part_${String(pi).padStart(4, "0")}` : `${stem}.bin`,
+              name: producedCount > 1 ? rawSplitName(stem, "bin", pi) : `${stem}.bin`,
               bytes: it.bytes,
               cls: "is-final",
-              ext: "",
-              ownStem: producedCount > 1 ? (it.ownStem || `part_${String(pi).padStart(4, "0")}`) : stem,
+              ext: "bin",
+              ownStem: stem,
+              isRarVol: false,
+              rawSplitExt: producedCount > 1 ? "bin" : null,
+              rawSplitStem: producedCount > 1 ? stem : null,
             }));
             ops.push(t("pack.stageStrip"));
             node = { kind: "final", label: produced[0] ? produced[0].name : `${stem}.bin`, child: node };
@@ -2988,7 +3031,37 @@
               const curExt = it.ext || ext;
               let nm = it.name;
               let base = null;
-              if (pat.pattern === "sequential") {
+              let nextRawSplitExt = null;
+              let nextRawSplitStem = null;
+              if (it.isRarVol && producedCount > 1 && pat.pattern === "keep_stem") {
+                nm = it.name;
+              } else if (it.rawSplitExt && producedCount > 1 && (pat.pattern === "keep_stem" || pat.pattern === "custom")) {
+                const splitStem = it.rawSplitStem || stem;
+                const splitExt = it.rawSplitExt;
+                if (pat.pattern === "keep_stem") {
+                  if (!hasSuffix) {
+                    nm = rawSplitName(splitStem, splitExt, pi);
+                    nextRawSplitExt = splitExt;
+                    nextRawSplitStem = splitStem;
+                  } else if (noExt) {
+                    nm = `${splitStem}_${String(pi + 1).padStart(3, "0")}`;
+                  } else {
+                    nm = `${rawSplitName(splitStem, splitExt, pi)}.${end}`;
+                  }
+                } else {
+                  const rawCustom = (pat.name || "").trim();
+                  const cn = rawCustom ? (cleanOutputStem(rawCustom) || "archive") : "archive";
+                  if (!hasSuffix) {
+                    nm = rawSplitName(cn, splitExt, pi);
+                    nextRawSplitExt = splitExt;
+                    nextRawSplitStem = cn;
+                  } else if (noExt) {
+                    nm = `${cn}_${String(pi + 1).padStart(2, "0")}`;
+                  } else {
+                    nm = `${cn}_${String(pi + 1).padStart(2, "0")}.${end}`;
+                  }
+                }
+              } else if (pat.pattern === "sequential") {
                 const prefix = pat.prefix == null ? "part" : String(pat.prefix);
                 const pad = pat.pad == null ? 2 : Math.max(0, Number(pat.pad) || 0);
                 base = `${prefix}${String(pi + 1).padStart(pad, "0")}`;
@@ -3012,18 +3085,24 @@
                 const cn = rawCustom ? (cleanOutputStem(rawCustom) || "archive") : "archive";
                 base = producedCount > 1 ? `${cn}_${String(pi + 1).padStart(2, "0")}` : cn;
                 nm = fmtName(base, curExt);
-              } else if (it.isRarVol && producedCount > 1) {
-                nm = it.name;
               } else {
-                const cleaned = producedCount > 1 && it.ownStem ? cleanOutputStem(it.ownStem) : "";
                 base = producedCount > 1
-                  ? (cleaned || `part_${String(pi).padStart(4, "0")}`)
+                  ? (it.ownStem || `part_${String(pi + 1).padStart(3, "0")}`)
                   : stem;
                 nm = fmtName(base, curExt);
               }
               const { fileStem: nextStem, ext: nextExt } = splitFileStemExt(nm);
               const nextIsRarVol = Boolean(it.isRarVol && producedCount > 1 && pat.pattern === "keep_stem");
-              return { ...it, name: nm, cls: "is-final", ext: nextExt, ownStem: nextStem, isRarVol: nextIsRarVol };
+              return {
+                ...it,
+                name: nm,
+                cls: "is-final",
+                ext: nextExt,
+                ownStem: nextStem,
+                isRarVol: nextIsRarVol,
+                rawSplitExt: nextRawSplitExt,
+                rawSplitStem: nextRawSplitStem,
+              };
             });
             if (hasSuffix && !noExt) ops.push(`.${end}`);
             else if (pat.pattern === "custom" && (pat.name || "").trim()) ops.push(cleanOutputStem(pat.name) || "archive");

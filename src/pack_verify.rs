@@ -4,8 +4,8 @@ use crate::extractor::{clean_output_stem, inspect_job};
 use crate::grouper::group_paths_into_jobs;
 use crate::models::{ui_msg, EngineSettings, FileDigest, UiMessage};
 use crate::recipes::{
-    compress_inherits_recipe_password, output_name_ok, rename_token_ok, CompressionLevel,
-    PackFormat, PasswordPolicy, Recipe, RecipeStage, RenamePattern, SplitMode,
+    compress_inherits_recipe_password, output_name_ok, raw_split_part_name, rename_token_ok,
+    CompressionLevel, PackFormat, PasswordPolicy, Recipe, RecipeStage, RenamePattern, SplitMode,
 };
 use crate::sevenz::{find_seven_zip, BUILTIN_7Z_SUPPORTS_MHE};
 use crate::vault::{extract_passwords_from_text, PasswordVault, VaultResolveError};
@@ -491,14 +491,29 @@ fn projected_names(pattern: &RenamePattern, suffix: Option<&str>, count: u32) ->
     let count = count.clamp(1, 999);
     (0..count)
         .map(|i| {
-            let stem = match pattern {
-                RenamePattern::KeepStem => {
-                    if count == 1 {
-                        "clip".to_string()
-                    } else {
-                        format!("part_{i:04}")
+            if count > 1 {
+                match pattern {
+                    RenamePattern::KeepStem => {
+                        return match suffix {
+                            None => raw_split_part_name("clip", "bin", i as usize),
+                            Some("") => format!("clip_{:03}", i + 1),
+                            Some(ext) => {
+                                format!("{}.{ext}", raw_split_part_name("clip", "bin", i as usize))
+                            }
+                        };
                     }
+                    RenamePattern::Custom { name } => {
+                        return match suffix {
+                            None => raw_split_part_name(name, "bin", i as usize),
+                            Some("") => format!("{name}_{:02}", i + 1),
+                            Some(ext) => format!("{name}_{:02}.{ext}", i + 1),
+                        };
+                    }
+                    _ => {}
                 }
+            }
+            let stem = match pattern {
+                RenamePattern::KeepStem => "clip".to_string(),
                 RenamePattern::Sequential { prefix, pad } => {
                     format!("{prefix}{:0width$}", i + 1, width = *pad as usize)
                 }
@@ -510,13 +525,7 @@ fn projected_names(pattern: &RenamePattern, suffix: Option<&str>, count: u32) ->
                     }
                 }
                 RenamePattern::Uuid => format!("id{i:04}"),
-                RenamePattern::Custom { name } => {
-                    if count > 1 {
-                        format!("{name}_{:02}", i + 1)
-                    } else {
-                        name.clone()
-                    }
-                }
+                RenamePattern::Custom { name } => name.clone(),
             };
             match suffix {
                 None => format!("{stem}.bin"),
@@ -765,7 +774,7 @@ pub fn preview_plan(
         name: String::new(),
         stem: base_stem.clone(),
         ext: initial_ext,
-        is_rar_vol: false,
+        split_kind: PreviewSplitKind::None,
     }];
     let mut renamed = false;
     let mut enabled = 0u32;
@@ -794,7 +803,7 @@ pub fn preview_plan(
                 layer_strip_pk = false;
                 layer_carrier_len = 0;
                 renamed = false;
-                items = reset_preview_items(&base_stem, 1, false);
+                items = reset_preview_items(&base_stem, 1, PreviewSplitKind::None);
             }
             RecipeStage::Split { mode, .. } => {
                 match mode {
@@ -827,14 +836,29 @@ pub fn preview_plan(
                     }
                 }
                 renamed = false;
-                items = reset_preview_items(&base_stem, parts, is_rar_volumes);
+                let split_kind = if is_rar_volumes && parts > 1 {
+                    PreviewSplitKind::RarVolume
+                } else if parts > 1 {
+                    let payload_ext = if layer_carrier || layer_strip_pk {
+                        "bin"
+                    } else {
+                        ext.as_str()
+                    };
+                    PreviewSplitKind::Raw {
+                        payload_ext: payload_ext.to_string(),
+                        base_stem: base_stem.clone(),
+                    }
+                } else {
+                    PreviewSplitKind::None
+                };
+                items = reset_preview_items(&base_stem, parts, split_kind);
             }
             RecipeStage::Rename {
                 pattern, suffix, ..
             } => {
                 let count = parts.max(1);
                 for (index, item) in items.iter_mut().enumerate() {
-                    let name = apply_preview_rename(
+                    let (name, next_split_kind) = apply_preview_rename(
                         &base_stem,
                         &ext,
                         count,
@@ -854,8 +878,7 @@ pub fn preview_plan(
                         .and_then(|e| e.to_str())
                         .unwrap_or("")
                         .to_string();
-                    item.is_rar_vol =
-                        matches!(pattern, RenamePattern::KeepStem) && item.is_rar_vol && count > 1;
+                    item.split_kind = next_split_kind;
                     item.name = name;
                 }
                 renamed = true;
@@ -877,13 +900,29 @@ pub fn preview_plan(
                     layer_carrier_len = len;
                     total_carrier_len = total_carrier_len.saturating_add(len);
                     renamed = false;
-                    items = reset_preview_items(&base_stem, parts, false);
+                    let split_kind = if parts > 1 && !is_rar_volumes {
+                        PreviewSplitKind::Raw {
+                            payload_ext: "bin".to_string(),
+                            base_stem: base_stem.clone(),
+                        }
+                    } else {
+                        PreviewSplitKind::None
+                    };
+                    items = reset_preview_items(&base_stem, parts, split_kind);
                 }
             }
             RecipeStage::StripPk { .. } => {
                 layer_strip_pk = true;
                 renamed = false;
-                items = reset_preview_items(&base_stem, parts, false);
+                let split_kind = if parts > 1 && !is_rar_volumes {
+                    PreviewSplitKind::Raw {
+                        payload_ext: "bin".to_string(),
+                        base_stem: base_stem.clone(),
+                    }
+                } else {
+                    PreviewSplitKind::None
+                };
+                items = reset_preview_items(&base_stem, parts, split_kind);
             }
             RecipeStage::ParityPar2 { redundancy_pct, .. } => {
                 parity = u64::from(*redundancy_pct);
@@ -915,7 +954,7 @@ pub fn preview_plan(
             } else if is_rar_volumes {
                 format!("{base_stem}.part{}.rar", index + 1)
             } else {
-                format!("{base_stem}.part_{index:04}")
+                raw_split_part_name(&base_stem, sniffed_ext, index)
             };
             let bytes = if index == 0 { slice0 } else { part_bytes };
             PredictedName { name, bytes }
@@ -949,37 +988,58 @@ pub fn preview_plan(
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum PreviewSplitKind {
+    None,
+    Raw {
+        payload_ext: String,
+        base_stem: String,
+    },
+    RarVolume,
+}
+
 struct PreviewItem {
     name: String,
     stem: String,
     ext: String,
-    is_rar_vol: bool,
+    split_kind: PreviewSplitKind,
 }
 
-fn reset_preview_items(base_stem: &str, count: u32, is_rar_volumes: bool) -> Vec<PreviewItem> {
+fn reset_preview_items(
+    base_stem: &str,
+    count: u32,
+    split_kind: PreviewSplitKind,
+) -> Vec<PreviewItem> {
     let shown = count.clamp(1, 50);
     (0..shown)
-        .map(|index| {
-            if is_rar_volumes && count > 1 {
+        .map(|index| match &split_kind {
+            PreviewSplitKind::RarVolume if count > 1 => {
                 let stem = format!("{base_stem}.part{}", index + 1);
                 PreviewItem {
                     name: format!("{stem}.rar"),
                     stem,
                     ext: "rar".to_string(),
-                    is_rar_vol: true,
-                }
-            } else {
-                PreviewItem {
-                    name: String::new(),
-                    stem: if count == 1 {
-                        base_stem.to_string()
-                    } else {
-                        format!("part_{index:04}")
-                    },
-                    ext: String::new(),
-                    is_rar_vol: false,
+                    split_kind: PreviewSplitKind::RarVolume,
                 }
             }
+            PreviewSplitKind::Raw {
+                payload_ext,
+                base_stem: split_stem,
+            } if count > 1 => PreviewItem {
+                name: raw_split_part_name(split_stem, payload_ext, index as usize),
+                stem: split_stem.clone(),
+                ext: payload_ext.clone(),
+                split_kind: PreviewSplitKind::Raw {
+                    payload_ext: payload_ext.clone(),
+                    base_stem: split_stem.clone(),
+                },
+            },
+            _ => PreviewItem {
+                name: String::new(),
+                stem: base_stem.to_string(),
+                ext: String::new(),
+                split_kind: PreviewSplitKind::None,
+            },
         })
         .collect()
 }
@@ -992,21 +1052,79 @@ fn apply_preview_rename(
     item: &PreviewItem,
     pattern: &RenamePattern,
     suffix: Option<&str>,
-) -> String {
-    if matches!(pattern, RenamePattern::KeepStem) && item.is_rar_vol && count > 1 {
-        return format!("{base_stem}.part{}.rar", index + 1);
+) -> (String, PreviewSplitKind) {
+    if matches!(pattern, RenamePattern::KeepStem)
+        && item.split_kind == PreviewSplitKind::RarVolume
+        && count > 1
+    {
+        return (
+            format!("{base_stem}.part{}.rar", index + 1),
+            PreviewSplitKind::RarVolume,
+        );
+    }
+    if count > 1 {
+        if let PreviewSplitKind::Raw {
+            payload_ext,
+            base_stem: raw_stem,
+        } = &item.split_kind
+        {
+            match pattern {
+                RenamePattern::KeepStem => {
+                    return match suffix {
+                        None => (
+                            raw_split_part_name(raw_stem, payload_ext, index as usize),
+                            PreviewSplitKind::Raw {
+                                payload_ext: payload_ext.clone(),
+                                base_stem: raw_stem.clone(),
+                            },
+                        ),
+                        Some("") => (
+                            format!("{raw_stem}_{:03}", index + 1),
+                            PreviewSplitKind::None,
+                        ),
+                        Some(ext) => (
+                            format!(
+                                "{}.{ext}",
+                                raw_split_part_name(raw_stem, payload_ext, index as usize)
+                            ),
+                            PreviewSplitKind::None,
+                        ),
+                    };
+                }
+                RenamePattern::Custom { name } => {
+                    let cleaned = clean_output_stem(name);
+                    let base = if cleaned.is_empty() {
+                        "archive".to_string()
+                    } else {
+                        cleaned
+                    };
+                    return match suffix {
+                        None => (
+                            raw_split_part_name(&base, payload_ext, index as usize),
+                            PreviewSplitKind::Raw {
+                                payload_ext: payload_ext.clone(),
+                                base_stem: base,
+                            },
+                        ),
+                        Some("") => (format!("{base}_{:02}", index + 1), PreviewSplitKind::None),
+                        Some(ext) => (
+                            format!("{base}_{:02}.{ext}", index + 1),
+                            PreviewSplitKind::None,
+                        ),
+                    };
+                }
+                _ => {}
+            }
+        }
     }
     let body = match pattern {
         RenamePattern::KeepStem => {
             if count == 1 {
                 base_stem.to_string()
+            } else if item.stem.is_empty() {
+                format!("part_{:03}", index + 1)
             } else {
-                let cleaned = clean_output_stem(&item.stem);
-                if cleaned.is_empty() {
-                    format!("part_{index:04}")
-                } else {
-                    cleaned
-                }
+                item.stem.clone()
             }
         }
         RenamePattern::Sequential { prefix, pad } => {
@@ -1034,7 +1152,7 @@ fn apply_preview_rename(
             }
         }
     };
-    match suffix {
+    let name = match suffix {
         None => {
             let chosen_ext = if item.ext.is_empty() {
                 fallback_ext
@@ -1051,7 +1169,8 @@ fn apply_preview_rename(
                 format!("{body}.{ext}")
             }
         }
-    }
+    };
+    (name, PreviewSplitKind::None)
 }
 
 fn regular_len(path: &Path) -> Option<u64> {
